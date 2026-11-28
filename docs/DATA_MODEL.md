@@ -42,6 +42,9 @@ DEFAULT_RUNTIME = Runtime(dtype=torch.float64, device=torch.device("cpu"))
 | 构造 | 所有浮点张量经 `Runtime.tensor()`（或 `torch.empty(..., dtype=rt.dtype, device=rt.device)`）。 |
 | 禁止 | `torch.set_default_dtype(...)` 全局修改；函数内部 `.to(device)`；跨 dtype 隐式提升。 |
 
+算例文件里的字符串经 `Runtime.from_spec(dtype, device)` 解析；`Runtime` 的字段本身
+始终是已规范化的 `torch.dtype` / `torch.device`，不接受字符串。
+
 ## 4. 网格容器（`mesh/`）
 
 ### 4.1 `Faces` —— 面拓扑与几何

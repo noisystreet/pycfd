@@ -48,6 +48,17 @@
   `secrets` / `secrets-baseline`、`lint-docs` / `docs-baseline`；
   `check` 由 4 步扩为 6 步：`fmt lint complexity type secrets lint-docs test`。
 
+### Added（core 层）
+
+- **`core/runtime.py`**：`Runtime(dtype, device)` —— dtype/device 的唯一来源。
+  校验在构造时完成（只允许 f64/f32 与 cpu/cuda）。`tensor()` 是唯一张量构造入口，
+  dtype 按契约推导：bool 保持 bool、浮点用 runtime dtype、整数恒 `int64`，并保证 C 连续。
+  `from_spec(dtype, device)` 解析算例字符串；`DEFAULT_RUNTIME` = cpu + float64。
+- **`core/errors.py`**：`PyCfdError` 基类 + `CaseError` / `MeshError` / `SolverError` /
+  `IoError` / `MissingOptionalDependency`。后者把安装提示直接写进异常消息。
+- **`core/timing.py`**：`Timer.section()` 按名称累计耗时、`summary()` 输出毫秒摘要。
+- **测试**：`tests/test_runtime.py`、`tests/test_errors.py`、`tests/test_timing.py`。
+
 ### 说明
 
 - 上述文档定义的是**契约**，数值内核尚未实现。任何能力在实现并被 `just check` 或实际运行证实前，均视为「待实现」。
