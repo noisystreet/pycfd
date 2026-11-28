@@ -236,7 +236,7 @@ def test_check_detects_reversed_internal_normal() -> None:
     )
     cells = Cells(volume=_t([1.0, 1.0]), center=_t([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))
     with pytest.raises(MeshError, match="法向方向错误"):
-        check_face_orientation(reversed_face, cells)
+        check_face_orientation(reversed_face, cells, strict_geometric=True)
 
 
 def test_check_accepts_correctly_oriented_internal_normal() -> None:
@@ -256,7 +256,7 @@ def test_check_accepts_correctly_oriented_internal_normal() -> None:
         is_boundary=_t([False]),
     )
     cells = Cells(volume=_t([1.0, 1.0]), center=_t([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))
-    check_face_orientation(correct, cells)
+    check_face_orientation(correct, cells, strict_geometric=True)
 
 
 def test_check_detects_boundary_face_not_last() -> None:

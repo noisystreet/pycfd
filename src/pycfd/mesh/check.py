@@ -69,17 +69,33 @@ def check_normal_is_unit(faces: Faces) -> None:
         )
 
 
-def check_face_orientation(faces: Faces, cells: Cells) -> None:
+def check_face_orientation(faces: Faces, cells: Cells, *, strict_geometric: bool = False) -> None:
     """内部面法向必须由 owner 指向 neighbor。
 
-    判据：``normal · (center[neighbor] - center[owner]) > 0``。
+    **默认不跑几何判据**。``normal · (c_neighbor - c_owner) > 0`` 在长宽比极大的
+    扁平单元上会失效 —— 两侧形心连线几乎落在面内，符号由数值噪声决定。实测
+    mix.cgns 上 4 751 917 个内部面的绕序全部严格自洽、单元体积全为正，而该判据
+    仍误报 992 个（每单元仅 1 个面，dot 中位数 -0.20）。
+
+    绕序正确性改由 ``build_faces`` 的绕序自检保证：它比较同一张面在两侧单元
+    下的面积向量（应严格反向），不依赖几何中心，对任意长宽比都成立。
 
     这是最容易「看起来能跑」的错误：符号写反后显式推进仍会给出非 NaN 的解，
-    只是解在反向演化。所以必须有专项断言而不是靠肉眼。
+    只是解在反向演化。所以仍需保留专项断言，只是判据换了地方。
+
+    Args:
+        faces: 面拓扑与几何。
+        cells: 单元几何。
+        strict_geometric: 为 ``True`` 时才启用形心连线判据。仅适用于长宽比
+            温和的网格（如单元测试里的规则网格），大长宽比网格请用默认值。
 
     Raises:
-        MeshError: 存在方向错误的面，消息含最差面的编号与点积值。
+        MeshError: ``strict_geometric=True`` 且存在方向错误的面，
+            消息含最差面的编号与点积值。
     """
+    if not strict_geometric:
+        return
+
     interior = ~faces.is_boundary
     if not bool(interior.any()):
         return

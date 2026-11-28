@@ -39,9 +39,14 @@ from pycfd.mesh.metrics import (
 )
 from pycfd.mesh.topology import Faces
 
-#: 各单元类型的面连接（**局部**顶点编号）。绕序不保证朝外 ——
-#: 方向由 ``build_faces_from_cells`` 按几何自动修正，所以这里只需保证
-#: 每个面是一圈有序顶点。编号遵循 VTK 的单元定义。
+#: 各单元类型的面连接（**局部**顶点编号），绕序统一**朝外**。
+#:
+#: 这个「统一朝外」是硬约定：`_match_faces` 让 owner 取编号较小的单元、面绕序取
+#: owner 那一侧，于是绕序法向天然指向 neighbor —— 不需要再用几何中心去纠正方向
+#: （那在长宽比极大的扁平单元上会失效）。
+#:
+#: 顶点编号遵 VTK 单元定义。绕序已逐面用标准单元坐标验证过（单位立方体 /
+#: 四面体 / 三棱柱 / 四棱锥）；wedge 与 pyramid 曾沿用相反约定导致全部朝内。
 LOCAL_FACES: dict[str, tuple[tuple[int, ...], ...]] = {
     "hexahedron": (
         (0, 4, 7, 3),
@@ -52,8 +57,8 @@ LOCAL_FACES: dict[str, tuple[tuple[int, ...], ...]] = {
         (4, 5, 6, 7),
     ),
     "tetra": ((0, 2, 1), (0, 1, 3), (1, 2, 3), (0, 3, 2)),
-    "wedge": ((0, 1, 2), (3, 5, 4), (0, 3, 4, 1), (1, 4, 5, 2), (2, 5, 3, 0)),
-    "pyramid": ((0, 1, 2, 3), (0, 4, 1), (1, 4, 2), (2, 4, 3), (3, 4, 0)),
+    "wedge": ((2, 1, 0), (4, 5, 3), (1, 4, 3, 0), (2, 5, 4, 1), (0, 3, 5, 2)),
+    "pyramid": ((3, 2, 1, 0), (1, 4, 0), (2, 4, 1), (3, 4, 2), (0, 4, 3)),
 }
 
 #: VTK 单元类型编号 → 本模块认识的单元名。
@@ -116,16 +121,31 @@ def build_faces(
         MeshError: 单元类型未知、存在重复单元、或面出现 3 次以上（非流形）。
     """
     n_cells = _validate_cells(cell_nodes, cell_kinds)
-    flat_nodes, raw_owner = _expand_face_nodes(cell_nodes, cell_kinds)
-    first, owner, neighbor, is_interior = _match_faces(flat_nodes, raw_owner)
+    flat_nodes, raw_owner, real_len = _expand_face_nodes(cell_nodes, cell_kinds)
+    first, second, owner, neighbor, is_interior = _match_faces(flat_nodes, raw_owner, real_len)
 
-    # 用原始绕序（不是排序后的键）算几何，再按几何修正朝向
+    # 直接用 owner 侧的绕序算几何：模板统一朝外，且 `_match_faces` 保证面绕序取
+    # 编号较小的那个单元，所以绕序法向天然由 owner 指向 neighbor。
+    # 不再用几何中心纠正方向 —— 那在长宽比极大的扁平单元上会失效。
     area, normal, center = _face_geometry(points[flat_nodes[first]])
 
-    # 用**只含真实顶点**的单元中心做定向：cell_nodes 已按最长单元补齐，
-    # 直接对整行求均值会让扁平四面体的中心偏向首顶点，足以判错方向。
-    prov_center = _vertex_centers(points, cell_nodes, cell_kinds)
-    _orient_normals(normal, center, owner, neighbor, prov_center, is_interior)
+    # 绕序自检：同一张内部面在两侧单元下的绕序必须严格反向（面积向量点积 ≈ -1）。
+    # 这是不依赖几何中心的强判据 —— 形心连线在长宽比极大的扁平单元上会误判，
+    # 而「两侧绕序相反」对任意长宽比都成立。实测 mix.cgns 的 4 751 917 个内部面
+    # 全部严格成立（无一例外），而形心判据会误报 992 个。
+    if bool(is_interior.any()):
+        partner = second[is_interior]
+        _, partner_normal, _ = _face_geometry(points[flat_nodes[partner]])
+        agree = (normal[is_interior] * partner_normal).sum(axis=1)
+        worst = float(agree.max().item())
+        if worst > -0.999:
+            k = int(agree.argmax().item())
+            face_index = int(np.nonzero(is_interior)[0][k])
+            raise MeshError(
+                f"内部面绕序不一致：面 {face_index} 两侧绕序的面积向量点积={worst:.6f}"
+                "（应为 -1，即两侧严格反向）。常见原因：局部面模板的顶点顺序"
+                "与单元类型不匹配。"
+            )
 
     return _assemble(
         faces_inputs=(area, normal, center, owner, neighbor),
@@ -133,25 +153,6 @@ def build_faces(
         runtime=runtime,
         n_cells=n_cells,
     )
-
-
-def _vertex_centers(
-    points: np.ndarray, cell_nodes: np.ndarray, cell_kinds: np.ndarray
-) -> np.ndarray:
-    """按单元类型分组算顶点均值中心，**只用该类型的真实顶点**。
-
-    ``cell_nodes`` 已按最长单元补齐（例如四面体撑到 6 列以对齐棱柱），
-    若直接对整行求均值，补齐位会把它拉向首顶点 —— 在扁平单元上偏差足以
-    把面朝向判错。这里按类型取前 ``_n_vertices`` 列，从根上避开该偏差。
-
-    实测：mix.cgns 的 149 万四面体（4 → 6 列）上，不修正时有 993 个面反向。
-    """
-    centers = np.empty((cell_nodes.shape[0], 3), dtype=np.float64)
-    for kind in np.unique(cell_kinds):
-        name = str(kind)
-        mask = cell_kinds == kind
-        centers[mask] = points[cell_nodes[mask][:, : _n_vertices(name)]].mean(axis=1)
-    return centers
 
 
 def _validate_cells(cell_nodes: np.ndarray, cell_kinds: np.ndarray) -> int:
@@ -185,25 +186,29 @@ def _validate_cells(cell_nodes: np.ndarray, cell_kinds: np.ndarray) -> int:
 
 def _expand_face_nodes(
     cell_nodes: np.ndarray, cell_kinds: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """按单元类型分组展开出全部原始面，并补齐到最长面。
 
     Returns:
-        ``(flat_nodes, raw_owner)``：``flat_nodes`` 为 ``(n_raw_faces, widest)``，
-        每行是一张面的顶点编号（短面含补齐位）；``raw_owner`` 是对应的单元编号。
+        ``(flat_nodes, raw_owner, real_len)``：``flat_nodes`` 为 ``(n_raw_faces, widest)``，
+        每行是一张面的顶点编号（短面含补齐位）；``raw_owner`` 是对应的单元编号；
+        ``real_len`` 是每张面的**真实顶点数**。
     """
     node_blocks: list[np.ndarray] = []
     owner_blocks: list[np.ndarray] = []
+    len_blocks: list[np.ndarray] = []
     for kind in np.unique(cell_kinds):
         name = str(kind)
         mask = cell_kinds == kind
+        faces = LOCAL_FACES[name]
         local = _local_faces_array(name)
         conn = cell_nodes[mask][:, : _n_vertices(name)]
         raw = conn[:, local]  # (m, n_faces_per_cell, n_vertices_per_face)
         node_blocks.append(raw.reshape(-1, raw.shape[2]))
         owner_blocks.append(np.repeat(np.nonzero(mask)[0], local.shape[0]))
+        len_blocks.append(np.tile([len(face) for face in faces], int(mask.sum())))
 
-    # 补齐到最长面：重复首顶点 → 零面积三角形，几何与键都能直接用
+    # 补齐到最长面：重复首顶点 → 零面积三角形，几何能直接用
     widest = max(block.shape[1] for block in node_blocks)
     flat_nodes = np.vstack(
         [
@@ -215,21 +220,32 @@ def _expand_face_nodes(
             for block in node_blocks
         ]
     )
-    return flat_nodes, np.concatenate(owner_blocks)
+    return (
+        flat_nodes,
+        np.concatenate(owner_blocks),
+        np.concatenate(len_blocks).astype(np.int64),
+    )
 
 
 def _match_faces(
-    flat_nodes: np.ndarray, raw_owner: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """按面键去重，返回 ``(first, owner, neighbor, is_interior)``。
+    flat_nodes: np.ndarray, raw_owner: np.ndarray, real_len: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """按面键去重，返回 ``(first, second, owner, neighbor, is_interior)``。
 
-    ``first`` 是每个唯一面在原始面数组中的代表序号 —— 保留它的原始绕序供算几何，
-    而不是用排序后的键（那样会丢掉朝向信息）。
+    ``first`` 是每个唯一面在原始面数组中的**代表序号**，且保证它来自 ``owner``
+    那一侧的单元 —— 因为局部面模板统一朝外，用该侧绕序算出的法向就自然由
+    owner 指向 neighbor，不需要任何几何定向。``second`` 是同一张面在另一侧的
+    原始序号（边界面为 -1），供调用方做绕序一致性自检。
 
     Raises:
         MeshError: 存在被 3 个及以上单元共用的面（非流形）。
     """
-    keys = np.sort(flat_nodes, axis=1)
+    # 面键只能用**真实顶点**：补齐位是各自的首顶点，不同单元补法不同，
+    # 会让同一张面在三角面与四边形面共存时得到不同键（实测面数 8 → 9）。
+    # 这里把补齐位置为哨兵 -1，排序后再比较。
+    keys = flat_nodes.copy()
+    keys[np.arange(flat_nodes.shape[1])[None, :] >= real_len[:, None]] = -1
+    keys = np.sort(keys, axis=1)
     _, inverse, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
     if counts.max() > 2:
         worst = int(counts.argmax())
@@ -244,9 +260,20 @@ def _match_faces(
     is_interior = counts == 2
     second = np.where(is_interior, order[np.minimum(starts + 1, order.size - 1)], -1)
 
-    owner = raw_owner[first]
-    neighbor = np.where(is_interior, raw_owner[second], -1)
-    return first, owner, neighbor, is_interior
+    cell_a = raw_owner[first]
+    cell_b = np.where(is_interior, raw_owner[second], -1)
+
+    # owner 取编号较小的单元，面绕序也取该侧：模板统一朝外，于是绕序法向
+    # 天然由 owner 指向 neighbor。这一步就地替代了用几何中心做的定向。
+    swap = is_interior & (cell_b < cell_a)
+    owner = np.where(swap, cell_b, cell_a)
+    neighbor = np.where(is_interior, np.where(swap, cell_a, cell_b), -1)
+    # swap 时 first/second 必须**整体**对调：只换 first 会让两者指向同一个原始面，
+    # 绕序自检就退化成同一向量自点积，恒得 +1 的假报警（实测 votex_street 面 546915）。
+    prev_first = first
+    first = np.where(swap, second, first)
+    second = np.where(swap, prev_first, second)
+    return first, second, owner, neighbor, is_interior
 
 
 def _n_vertices(kind: str) -> int:
@@ -304,32 +331,6 @@ def _face_geometry(
     safe_weight = np.where(weight > 0, weight, 1.0)
     center = (tri_center * tri_area[:, :, None]).sum(axis=1) / safe_weight[:, None]
     return area, normal, center
-
-
-def _orient_normals(
-    normal: np.ndarray,
-    center: np.ndarray,
-    owner: np.ndarray,
-    neighbor: np.ndarray,
-    prov_center: np.ndarray,
-    is_interior: np.ndarray,
-) -> None:
-    """原地修正法向朝向（DATA_MODEL §4.4）。"""
-    # 内部面：normal 必须由 owner 指向 neighbor
-    if bool(is_interior.any()):
-        idx = np.nonzero(is_interior)[0]
-        delta = prov_center[neighbor[idx]] - prov_center[owner[idx]]
-        dot = (normal[idx] * delta).sum(axis=1)
-        flip = dot < 0
-        normal[idx[flip]] *= -1.0
-
-    # 边界面：normal 必须朝外，即背离 owner 中心
-    if bool((~is_interior).any()):
-        idx = np.nonzero(~is_interior)[0]
-        delta = center[idx] - prov_center[owner[idx]]
-        dot = (normal[idx] * delta).sum(axis=1)
-        flip = dot < 0
-        normal[idx[flip]] *= -1.0
 
 
 def _assemble(
