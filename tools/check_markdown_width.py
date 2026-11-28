@@ -21,7 +21,17 @@ from pathlib import Path
 BASELINE_VERSION = 1
 DEFAULT_MAX_WIDTH = 120
 ALLOW_MARKER = "<!-- md-width-ok -->"
-SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "output"}
+#: 扫描时跳过的目录。``agent_space`` 存放 Agent 的临时测试文件与草稿文档，
+#: 其中难免有超长行，不应让这类临时内容阻塞 lint-docs。
+SKIP_DIRS = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    "output",
+    "agent_space",
+}
 
 
 def display_width(line: str) -> int:

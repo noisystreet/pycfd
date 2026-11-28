@@ -26,3 +26,6 @@ output/
 .vscode/
 .idea/
 .DS_Store
+
+# Agent 临时工作区：临时测试文件与草稿文档，不入版本库
+agent_space/
