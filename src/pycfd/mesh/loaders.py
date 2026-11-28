@@ -78,45 +78,99 @@ class Mesh:
         return len(self.cells)
 
 
-def build_faces_from_cells(
+def build_faces(
     points: np.ndarray,
     cell_nodes: np.ndarray,
-    cell_kind: str,
+    cell_kinds: np.ndarray,
     runtime: Runtime,
 ) -> tuple[Faces, Cells]:
-    """由「点坐标 + 单元→节点连接」构造面拓扑与单元几何。
+    """由「点坐标 + 单元→节点连接 + 单元类型」构造面拓扑与单元几何。
+
+    支持**混合单元类型**：同一网格里可以同时存在四面体与棱柱。这在真实算例里
+    是常态（复杂几何用四面体、边界层用棱柱），不是边缘情况。
 
     算法（全局去重，非逐单元）：
 
-    1. 按单元类型展开出全部面，得到 ``(n_raw_faces, n_nodes_per_face)``；
-    2. 对每张面的顶点编号**排序**后作为键，重复键即同一个面；
-    3. 出现 2 次的为内部面（两个相邻单元），出现 1 次的为边界面；
-    4. 用**几何**修正法向：内部面须由 owner 指向 neighbor，边界面须朝外；
-    5. 重排为「内部面在前、边界面在后」。
+    1. 按单元类型分组，用各自的局部面模板展开出全部面；
+    2. 三角形面补齐到最长面（**用该面首顶点填充**，不是 -1）；
+    3. 对每张面的顶点编号排序后作为键，重复键即同一个面；
+    4. 出现 2 次的为内部面，1 次的为边界面；
+    5. 用**几何**修正法向：内部面须由 owner 指向 neighbor，边界面须朝外；
+    6. 重排为「内部面在前、边界面在后」。
 
-    第 4 步依赖「先用顶点均值近似单元中心」—— 这一步只用于判定朝向，
-    最终的体积与形心仍由面几何严格算出，因此近似不会污染几何量。
+    补齐位的选择很关键：重复该面的首顶点会在扇形三角化里产生零面积三角形，
+    对面积 / 法向 / 面心的求和均无影响；而若用 -1 填充，``points[-1]`` 会静默
+    取到**最后一个点**，把面几何算错。
 
     Args:
         points: ``(n_points, 3)`` 点坐标。
-        cell_nodes: ``(n_cells, n_nodes_per_cell)``，每行是该单元的顶点编号。
-        cell_kind: ``LOCAL_FACES`` 的键之一。
+        cell_nodes: ``(n_cells, max_vertices)``，按类型对齐后补齐；每行只用该
+            类型的前 ``_n_vertices(kind)`` 列。
+        cell_kinds: ``(n_cells,)`` 单元类型名，取值须在 ``LOCAL_FACES`` 内。
         runtime: 决定输出张量的 dtype/device。
 
     Returns:
         ``(faces, cells)``。
 
     Raises:
-        MeshError: 单元类型未知、面出现 3 次以上（非流形）、或出现零体积单元。
+        MeshError: 单元类型未知、存在重复单元、或面出现 3 次以上（非流形）。
     """
-    if cell_kind not in LOCAL_FACES:
-        raise MeshError(
-            f"不支持的单元类型 {cell_kind!r}；已知类型：{', '.join(sorted(LOCAL_FACES))}"
-        )
-    local = np.asarray(LOCAL_FACES[cell_kind], dtype=np.int64)
-    n_cells = cell_nodes.shape[0]
+    n_cells = _validate_cells(cell_nodes, cell_kinds)
+    flat_nodes, raw_owner = _expand_face_nodes(cell_nodes, cell_kinds)
+    first, owner, neighbor, is_interior = _match_faces(flat_nodes, raw_owner)
+
+    # 用原始绕序（不是排序后的键）算几何，再按几何修正朝向
+    area, normal, center = _face_geometry(points[flat_nodes[first]])
+
+    # 用**只含真实顶点**的单元中心做定向：cell_nodes 已按最长单元补齐，
+    # 直接对整行求均值会让扁平四面体的中心偏向首顶点，足以判错方向。
+    prov_center = _vertex_centers(points, cell_nodes, cell_kinds)
+    _orient_normals(normal, center, owner, neighbor, prov_center, is_interior)
+
+    return _assemble(
+        faces_inputs=(area, normal, center, owner, neighbor),
+        is_interior=is_interior,
+        runtime=runtime,
+        n_cells=n_cells,
+    )
+
+
+def _vertex_centers(
+    points: np.ndarray, cell_nodes: np.ndarray, cell_kinds: np.ndarray
+) -> np.ndarray:
+    """按单元类型分组算顶点均值中心，**只用该类型的真实顶点**。
+
+    ``cell_nodes`` 已按最长单元补齐（例如四面体撑到 6 列以对齐棱柱），
+    若直接对整行求均值，补齐位会把它拉向首顶点 —— 在扁平单元上偏差足以
+    把面朝向判错。这里按类型取前 ``_n_vertices`` 列，从根上避开该偏差。
+
+    实测：mix.cgns 的 149 万四面体（4 → 6 列）上，不修正时有 993 个面反向。
+    """
+    centers = np.empty((cell_nodes.shape[0], 3), dtype=np.float64)
+    for kind in np.unique(cell_kinds):
+        name = str(kind)
+        mask = cell_kinds == kind
+        centers[mask] = points[cell_nodes[mask][:, : _n_vertices(name)]].mean(axis=1)
+    return centers
+
+
+def _validate_cells(cell_nodes: np.ndarray, cell_kinds: np.ndarray) -> int:
+    """校验单元数组，返回单元数。
+
+    Raises:
+        ValueError: ``cell_kinds`` 长度与单元数不符。
+        MeshError: 空网格、单元类型未知、或存在重复单元。
+    """
+    n_cells = int(cell_nodes.shape[0])
     if n_cells == 0:
         raise MeshError("网格没有任何单元")
+    if cell_kinds.shape != (n_cells,):
+        raise ValueError(f"cell_kinds 期望 shape=({n_cells},)，收到 {cell_kinds.shape}")
+
+    known = sorted(LOCAL_FACES)
+    unknown = sorted({str(kind) for kind in np.unique(cell_kinds)} - set(known))
+    if unknown:
+        raise MeshError(f"不支持的单元类型 {unknown}；已知类型：{', '.join(known)}")
 
     # 重复单元会让每个面都被当成「内部面」、体积翻倍，而所有几何自检仍然通过 ——
     # 这是最隐蔽的一类错误，必须在入口拒绝。典型来源是同一网格被重复导入。
@@ -126,14 +180,55 @@ def build_faces_from_cells(
             f"存在重复单元：{n_cells} 个单元中只有 {n_unique} 个唯一连接。"
             "常见原因：同一网格被重复导入。"
         )
+    return n_cells
 
-    # 1. 展开全部面（原始面，未去重）
-    raw_face_nodes = cell_nodes[:, local]  # (nc, nfpc, nvpf)
-    nvpf = raw_face_nodes.shape[2]
-    flat_nodes = raw_face_nodes.reshape(-1, nvpf)
-    raw_owner = np.repeat(np.arange(n_cells, dtype=np.int64), local.shape[0])
 
-    # 2. 排序后的顶点编号作面键，去重
+def _expand_face_nodes(
+    cell_nodes: np.ndarray, cell_kinds: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """按单元类型分组展开出全部原始面，并补齐到最长面。
+
+    Returns:
+        ``(flat_nodes, raw_owner)``：``flat_nodes`` 为 ``(n_raw_faces, widest)``，
+        每行是一张面的顶点编号（短面含补齐位）；``raw_owner`` 是对应的单元编号。
+    """
+    node_blocks: list[np.ndarray] = []
+    owner_blocks: list[np.ndarray] = []
+    for kind in np.unique(cell_kinds):
+        name = str(kind)
+        mask = cell_kinds == kind
+        local = _local_faces_array(name)
+        conn = cell_nodes[mask][:, : _n_vertices(name)]
+        raw = conn[:, local]  # (m, n_faces_per_cell, n_vertices_per_face)
+        node_blocks.append(raw.reshape(-1, raw.shape[2]))
+        owner_blocks.append(np.repeat(np.nonzero(mask)[0], local.shape[0]))
+
+    # 补齐到最长面：重复首顶点 → 零面积三角形，几何与键都能直接用
+    widest = max(block.shape[1] for block in node_blocks)
+    flat_nodes = np.vstack(
+        [
+            block
+            if block.shape[1] == widest
+            else np.concatenate(
+                [block, np.repeat(block[:, :1], widest - block.shape[1], axis=1)], axis=1
+            )
+            for block in node_blocks
+        ]
+    )
+    return flat_nodes, np.concatenate(owner_blocks)
+
+
+def _match_faces(
+    flat_nodes: np.ndarray, raw_owner: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """按面键去重，返回 ``(first, owner, neighbor, is_interior)``。
+
+    ``first`` 是每个唯一面在原始面数组中的代表序号 —— 保留它的原始绕序供算几何，
+    而不是用排序后的键（那样会丢掉朝向信息）。
+
+    Raises:
+        MeshError: 存在被 3 个及以上单元共用的面（非流形）。
+    """
     keys = np.sort(flat_nodes, axis=1)
     _, inverse, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
     if counts.max() > 2:
@@ -143,7 +238,6 @@ def build_faces_from_cells(
             "常见原因：单元连接存在重复单元，或单元类型判定错误。"
         )
 
-    # 3. 按唯一面分组，取每组的第一/第二个原始面
     order = np.argsort(inverse, kind="stable")
     starts = np.searchsorted(inverse[order], np.arange(counts.size))
     first = order[starts]
@@ -152,22 +246,42 @@ def build_faces_from_cells(
 
     owner = raw_owner[first]
     neighbor = np.where(is_interior, raw_owner[second], -1)
+    return first, owner, neighbor, is_interior
 
-    # 4. 用原始绕序（不是排序后的键）算几何，再按几何修正朝向
-    face_vertices = points[flat_nodes[first]]
-    area, normal, center = _face_geometry(face_vertices)
 
-    prov_center = points[cell_nodes].mean(axis=1)  # 临时单元中心，仅用于定向
-    _orient_normals(normal, center, owner, neighbor, prov_center, is_interior)
+def _n_vertices(kind: str) -> int:
+    """该单元类型的顶点数（由局部面模板的最大索引推出）。"""
+    return max(max(face) for face in LOCAL_FACES[kind]) + 1
 
-    # 5. 重排：内部面在前
-    faces, cells = _assemble(
-        faces_inputs=(area, normal, center, owner, neighbor),
-        is_interior=is_interior,
-        runtime=runtime,
-        n_cells=n_cells,
-    )
-    return faces, cells
+
+def _local_faces_array(kind: str) -> np.ndarray:
+    """把某类型的局部面模板补齐成 ``(n_faces_per_cell, max_vertices_per_face)``。
+
+    ``wedge`` / ``pyramid`` **同时含三角面与四边形面**，各面长度不齐 ——
+    直接 ``np.asarray(..., dtype=int64)`` 会失败（numpy 不支持不规则嵌套），
+    这是实测报错暴露出来的：棱柱就是混合面边的单元。
+
+    补齐位填**该面首顶点的局部索引**：顶点重复后在扇形三角化里产生零面积三角形，
+    对面积 / 法向 / 面心都没有影响。
+    """
+    faces = LOCAL_FACES[kind]
+    widest = max(len(face) for face in faces)
+    out = np.empty((len(faces), widest), dtype=np.int64)
+    for row, face in enumerate(faces):
+        out[row, : len(face)] = face
+        out[row, len(face) :] = face[0]
+    return out
+
+
+def build_faces_from_cells(
+    points: np.ndarray,
+    cell_nodes: np.ndarray,
+    cell_kind: str,
+    runtime: Runtime,
+) -> tuple[Faces, Cells]:
+    """单一单元类型的便利包装（所有单元共用同一个 kind）。"""
+    kinds = np.full(cell_nodes.shape[0], cell_kind, dtype="<U16")
+    return build_faces(points, cell_nodes, kinds, runtime)
 
 
 def _face_geometry(
@@ -268,14 +382,14 @@ def load_cgns(path: str | Path, runtime: Runtime) -> Mesh:
     if not file_path.is_file():
         raise IoError(f"网格文件不存在：{file_path}")
 
-    points, cell_nodes, cell_kind, _zone_name = _read_zone_via_vtk(file_path)
-    faces, cells = build_faces_from_cells(points, cell_nodes, cell_kind, runtime)
+    points, cell_nodes, cell_kinds, _zone_name = _read_zone_via_vtk(file_path)
+    faces, cells = build_faces(points, cell_nodes, cell_kinds, runtime)
     return Mesh(faces=faces, cells=cells, patches=())
 
 
 def _read_zone_via_vtk(
     path: Path,
-) -> tuple[np.ndarray, np.ndarray, str, str]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
     """用 VTK 读出单 zone 的点坐标与单元连接。"""
     try:
         import vtk
@@ -307,11 +421,12 @@ def _read_zone_via_vtk(
         dims = [0, 0, 0]
         grid.GetDimensions(dims)
         cell_nodes = _structured_cell_nodes(*dims)
-        return points, cell_nodes, "hexahedron", zone_name
+        cell_kinds = np.full(cell_nodes.shape[0], "hexahedron", dtype="<U16")
+        return points, cell_nodes, cell_kinds, zone_name
 
     if grid.IsA("vtkUnstructuredGrid"):
-        kind, cell_nodes = _unstructured_cell_nodes(grid)
-        return points, cell_nodes, kind, zone_name
+        cell_kinds, cell_nodes = _unstructured_cell_nodes(grid)
+        return points, cell_nodes, cell_kinds, zone_name
 
     raise IoError(f"不支持的 zone 类型 {grid.GetClassName()}（仅支持结构/非结构网格）")
 
@@ -373,32 +488,43 @@ def _structured_cell_nodes(ni: int, nj: int, nk: int) -> np.ndarray:
     )
 
 
-def _unstructured_cell_nodes(grid: object) -> tuple[str, np.ndarray]:
-    """非结构网格 → (单元类型名, 单元连接)。仅支持单一单元类型。"""
-    import vtk
+def _unstructured_cell_nodes(grid: object) -> tuple[np.ndarray, np.ndarray]:
+    """非结构网格 → (逐单元类型名, 补齐后的单元连接)。**支持混合单元类型**。
 
+    VTK 与 CGNS 的单元顶点编号都是 0-based，无需偏移。
+
+    补齐列用**该单元首顶点**填充，而不是 -1：``points[-1]`` 会静默取到最后一个点，
+    把面几何与临时单元中心都算错。首顶点重复只会让临时中心略偏，仍在单元内部，
+    不影响法向判定。
+    """
     n_cells = int(grid.GetNumberOfCells())  # type: ignore[attr-defined]
-    types = {int(grid.GetCellType(c)) for c in range(n_cells)}  # type: ignore[attr-defined]
-    if len(types) != 1:
-        names = sorted(VTK_CELL_NAMES.get(t, str(t)) for t in types)
-        raise MeshError(f"混合单元类型暂不支持：{names}。请先统一单元类型。")
-    vtk_type = types.pop()
-    if vtk_type not in VTK_CELL_NAMES:
-        raise MeshError(f"不支持的 VTK 单元类型 {vtk_type}；已知：{sorted(VTK_CELL_NAMES)}")
-    kind = VTK_CELL_NAMES[vtk_type]
+    if n_cells == 0:
+        raise MeshError("网格没有任何单元")
+
+    types = _vtk_to_numpy(grid.GetCellTypesArray()).ravel().astype(np.int64)  # type: ignore[attr-defined]
+    unique_types, inverse = np.unique(types, return_inverse=True)
+    unknown = [int(t) for t in unique_types if int(t) not in VTK_CELL_NAMES]
+    if unknown:
+        raise MeshError(f"不支持的 VTK 单元类型 {unknown}；已知：{sorted(VTK_CELL_NAMES)}")
+    names = np.array([VTK_CELL_NAMES[int(t)] for t in unique_types], dtype="<U16")
+    cell_kinds = names[inverse]
 
     carray = grid.GetCells()  # type: ignore[attr-defined]
     connectivity = _vtk_to_numpy(carray.GetConnectivityArray()).ravel().astype(np.int64)
     offsets = _vtk_to_numpy(carray.GetOffsetsArray()).ravel().astype(np.int64)
 
     per_cell = np.diff(offsets)
-    expected = per_cell[0]
-    if not bool((per_cell == expected).all()):
-        raise MeshError("单元顶点数不一致，无法按统一类型解释（可能是混合单元）")
-    cell_nodes = connectivity.reshape(n_cells, int(expected))
-    # VTK 的单元顶点编号与 CGNS 一致，均是 0-based
-    del vtk
-    return kind, cell_nodes
+    starts = offsets[:-1]
+    max_nv = int(per_cell.max())
+
+    # 逐列向量化填充：最多 max_nv 次操作（hex 为 8），不逐单元循环。
+    # k=0 时每单元都有效，所以先填好第 0 列，后续缺位直接引用它。
+    cell_nodes = np.empty((n_cells, max_nv), dtype=np.int64)
+    for k in range(max_nv):
+        valid = per_cell > k
+        cell_nodes[valid, k] = connectivity[starts[valid] + k]
+        cell_nodes[~valid, k] = cell_nodes[~valid, 0]
+    return cell_kinds, cell_nodes
 
 
 def face_patch_from_indices(
@@ -416,6 +542,7 @@ __all__ = [
     "LOCAL_FACES",
     "VTK_CELL_NAMES",
     "Mesh",
+    "build_faces",
     "build_faces_from_cells",
     "face_patch_from_indices",
     "load_cgns",

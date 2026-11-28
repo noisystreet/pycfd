@@ -24,7 +24,7 @@ from pycfd.mesh.check import (
     check_normal_is_unit,
     check_total_volume,
 )
-from pycfd.mesh.loaders import build_faces_from_cells
+from pycfd.mesh.loaders import build_faces, build_faces_from_cells
 
 # 单位立方体 [0,1]^3，顶点编号按 VTK hexahedron 顺序：
 # 底面 0-1-2-3 逆时针，顶面 4-5-6-7 逆时针
@@ -162,3 +162,80 @@ def test_faces_are_ordered_interior_first() -> None:
     n_interior = faces.n_interior
     assert not bool(faces.is_boundary[:n_interior].any())
     assert bool(faces.is_boundary[n_interior:].all())
+
+
+# ---------------------------------------------------------------------------
+# 混合单元类型（真实算例里 TET / WEDGE / HEX 混用是常态）
+# ---------------------------------------------------------------------------
+
+# 一个四面体 + 一个棱柱，共享三角形面 {0,1,2}
+MIXED_POINTS = np.array(
+    [
+        [0.0, 0.0, 0.0],  # 0 ┐
+        [1.0, 0.0, 0.0],  # 1 ├ 共享三角面
+        [0.0, 1.0, 0.0],  # 2 ┘
+        [0.0, 0.0, 1.0],  # 3 ┐
+        [1.0, 0.0, 1.0],  # 4 ├ 棱柱顶面
+        [0.0, 1.0, 1.0],  # 5 ┘
+        [0.0, 0.0, -1.0],  # 6 四面体顶点（朝下）
+    ],
+    dtype=np.float64,
+)
+
+# 棱柱 6 顶点、四面体 4 顶点；后两列是补齐位，按 _n_vertices 规则不参与。
+MIXED_CELLS = np.array(
+    [
+        [0, 1, 2, 6, 0, 0],
+        [0, 1, 2, 3, 4, 5],
+    ],
+    dtype=np.int64,
+)
+MIXED_KINDS = np.array(["tetra", "wedge"], dtype="<U16")
+
+
+def test_mixed_cells_share_one_triangle_face() -> None:
+    """四面体与棱柱可以共用同一个三角面。
+
+    面数 = 4（四面体）+ 5（棱柱）− 1（共享面去重）= 8。
+    """
+    faces, _ = build_faces(MIXED_POINTS, MIXED_CELLS, MIXED_KINDS, DEFAULT_RUNTIME)
+    assert len(faces) == 8
+    assert faces.n_interior == 1
+
+
+def test_mixed_cells_volume_is_sum_of_parts() -> None:
+    """体积分别为 1/6（四面体）与 1/2（棱柱）。"""
+    _, cells = build_faces(MIXED_POINTS, MIXED_CELLS, MIXED_KINDS, DEFAULT_RUNTIME)
+    assert torch.allclose(cells.volume, DEFAULT_RUNTIME.tensor([1.0 / 6.0, 0.5]))
+
+
+def test_mixed_cells_pass_all_geometric_checks() -> None:
+    """混合网格同样要通过全部几何自检 —— 这是 loader 的验收口径。"""
+    faces, cells = build_faces(MIXED_POINTS, MIXED_CELLS, MIXED_KINDS, DEFAULT_RUNTIME)
+    check_cell_volumes(cells)
+    check_face_areas(faces)
+    check_normal_is_unit(faces)
+    check_face_orientation(faces, cells)
+    check_boundary_faces_are_last(faces)
+    check_neighbor_matches_is_boundary(faces)
+    check_total_volume(cells, expected=2.0 / 3.0)
+
+
+def test_padding_does_not_distort_triangle_geometry() -> None:
+    """三角形面的补齐位不得改变其面积。
+
+    补齐用首顶点重复 → 零面积三角形，求和时被忽略；
+    若改用 -1 填充，``points[-1]`` 会静默取到最后一个点，面积就算错了。
+    """
+    faces, _ = build_faces(MIXED_POINTS, MIXED_CELLS, MIXED_KINDS, DEFAULT_RUNTIME)
+    interior = ~faces.is_boundary
+    # 共享面是直角边为 1 的直角三角形 → 面积 0.5
+    assert torch.allclose(faces.area[interior], DEFAULT_RUNTIME.tensor([0.5]))
+
+
+def test_mixed_cell_kinds_are_reported_for_unknown_vtk_type() -> None:
+    """未知类型仍要报错并列出合法取值（混合不等于放行一切）。"""
+    kinds = np.array(["tetra", "dodecahedron"], dtype="<U16")
+    cells = np.array([[0, 1, 2, 3, 0, 0], [0, 1, 2, 3, 4, 5]], dtype=np.int64)
+    with pytest.raises(MeshError, match="不支持的单元类型"):
+        build_faces(MIXED_POINTS, cells, kinds, DEFAULT_RUNTIME)
