@@ -1,0 +1,256 @@
+# pycfd 数据模型与张量契约
+
+> 状态：M0（契约先行，实现待补）。本文档定义的形状、dtype、单位与不变量**属于契约**，变更需人工确认（见 [AGENTS.md](../AGENTS.md) §4）。
+> 相关：[ARCHITECTURE.md](ARCHITECTURE.md) · [CASE_FORMAT.md](CASE_FORMAT.md) · [TESTING.md](TESTING.md)
+
+---
+
+## 1. 三条铁律
+
+Python 没有编译期的内存布局约束，**本文档就是这里的类型系统**。三条不可绕过：
+
+1. **SoA 且布局固定**：场量一律 `shape = (n_cells, n_vars)`，C 连续。禁止 `(n_vars, n_cells)`。理由：`index_add_` 与稀疏算子沿第 0 维散射/切片，布局换了就会静默退化成跨步访存。
+2. **边界只传冻结容器**：模块间只传本文定义的 `@dataclass(frozen=True, slots=True)`；禁止裸 `dict` / `tuple` / `np.ndarray`。
+3. **dtype / device 显式**：不读全局默认值，不在函数内部偷偷 `.to(...)`。唯一来源是 `Runtime`。
+
+## 2. 单位与量纲
+
+- **长度** m，**时间** s，**密度** kg/m³，**速度** m/s，**压力** Pa，**能量密度** J/m³。
+- 内部统一**有量纲 SI**。无量纲化在 M1–M4 **不启用**；若将来引入，必须新增 ADR 并说明所有容器的量纲切换方式。
+- 温度 K，气体常数 J/(kg·K)，`gamma` 无量纲。
+- **禁止隐式单位换算**：算例 TOML 用 SI 输入，输出用 SI。若某算例需要缩放，在 `case/` 层显式转换并在日志中打印。
+
+## 3. `Runtime` —— 精度与设备的唯一来源
+
+```python
+# core/runtime.py
+@dataclass(frozen=True, slots=True)
+class Runtime:
+    dtype: torch.dtype          # torch.float64（默认）或 torch.float32
+    device: torch.device        # cpu（默认）或 cuda:N
+
+    def tensor(self, data, *, dtype: torch.dtype | None = None) -> torch.Tensor:
+        """唯一允许的张量构造入口：统一 dtype/device，保证 C 连续。"""
+
+DEFAULT_RUNTIME = Runtime(dtype=torch.float64, device=torch.device("cpu"))
+```
+
+| 属性 | 规则 |
+|------|------|
+| `dtype` | 只允许 `torch.float64` / `torch.float32`。整数张量一律 `torch.int64`，**不受** `dtype` 影响。 |
+| `device` | `cpu` 或 `cuda:N`。所有浮点张量、索引张量必须同 device。 |
+| 构造 | 所有浮点张量经 `Runtime.tensor()`（或 `torch.empty(..., dtype=rt.dtype, device=rt.device)`）。 |
+| 禁止 | `torch.set_default_dtype(...)` 全局修改；函数内部 `.to(device)`；跨 dtype 隐式提升。 |
+
+## 4. 网格容器（`mesh/`）
+
+### 4.1 `Faces` —— 面拓扑与几何
+
+| 字段 | shape | dtype | 单位 | 不变量 |
+|------|-------|-------|------|--------|
+| `owner` | `(n_faces,)` | int64 | — | `0 <= owner < n_cells` |
+| `neighbor` | `(n_faces,)` | int64 | — | 内部面 `0 <= neighbor < n_cells`；边界面**恒为 `-1`** |
+| `area` | `(n_faces,)` | real | m² | `> 0` |
+| `normal` | `(n_faces, 3)` | real | —（单位法向） | `‖n‖ = 1`；方向定义见 §4.4 |
+| `center` | `(n_faces, 3)` | real | m | 面心坐标 |
+| `is_boundary` | `(n_faces,)` | bool | — | 等价于 `neighbor == -1`，为便于掩码预计算而冗余存储 |
+
+```python
+@dataclass(frozen=True, slots=True)
+class Faces:
+    owner: torch.Tensor       # (nf,)    int64
+    neighbor: torch.Tensor    # (nf,)    int64, 边界面为 -1
+    area: torch.Tensor        # (nf,)    real
+    normal: torch.Tensor      # (nf, 3)  real
+    center: torch.Tensor      # (nf, 3)  real
+    is_boundary: torch.Tensor # (nf,)    bool
+```
+
+**约定**：
+- 面按「内部面在前、边界面在后」排序。此约定是**性能契约**：内部面可以用 `[:n_interior]` 无掩码切片处理，避免每步生成布尔掩码。`mesh/check.py` 负责校验该顺序。
+- 2D 问题仍用 3 分量 `normal`，`z` 分量为 0。**不做 2D/3D 两套结构**，避免代码分叉。
+
+### 4.2 `Cells` —— 单元几何
+
+| 字段 | shape | dtype | 单位 | 不变量 |
+|------|-------|-------|------|--------|
+| `volume` | `(n_cells,)` | real | m³ | `> 0` |
+| `center` | `(n_cells, 3)` | real | m | 单元形心 |
+
+### 4.3 `BoundaryPatch` —— 边界分组
+
+| 字段 | shape | dtype | 说明 |
+|------|-------|-------|------|
+| `name` | — | `str` | 与算例 TOML 的 `[boundary.<name>]` 对应 |
+| `kind` | — | `BoundaryKind` | `wall` / `farfield` / `inlet` / `outlet` / `symmetry` / `periodic` |
+| `face_index` | `(n_patch_faces,)` | int64 | 指向 `Faces` 的全局面编号 |
+
+`mesh/boundary.py` **只做分类与几何**；`kind` 对应的 ghost 构造与通量处理在 `solver/`（属于离散格式，见 ARCHITECTURE.md §4.3）。
+
+### 4.4 法向方向约定（易错，单独强调）
+
+- **内部面**：`normal` 从 `owner` 指向 `neighbor`，即满足
+  `normal · (center[neighbor] - center[owner]) > 0`。
+- **边界面**：`normal` **朝外**（离开计算域），即满足
+  `normal · (center[face] - center[owner]) > 0`。
+- 检查函数：`mesh.check_face_orientation(faces, cells)`；违规时报告 worst 面的编号与点积值，不只报「失败」。
+- 这两条一旦写反，残差符号会整体翻错，且**显式推进仍可能「看起来能跑」**（只是结果发散或不物理），因此必须有专项测试。
+
+### 4.5 `StructuredMesh` / `UnstructuredMesh`
+
+- 结构化网格提供逻辑索引 ↔ 全局编号的映射：`index(i, j, k) -> cell_id`，用于按面方向批量生成 `Faces`。
+- 非结构网格直接持有 `Faces` + `Cells` + patch 列表。
+- **共同点**：构造完成后，`solver/` 只看见 `Faces`/`Cells`，不再区分结构/非结构。这是三模块划分能成立的前提。
+
+## 5. 求解器容器（`solver/`）
+
+### 5.1 `Conserved` —— 守恒量
+
+| 字段 | shape | dtype | 单位 | 分量顺序 |
+|------|-------|-------|------|----------|
+| `q` | `(n_cells, 5)` | real | 见下 | `[rho, rho*u, rho*v, rho*w, E]` |
+
+- 分量 0：密度 `rho`，kg/m³，**必须 > 0**
+- 分量 1–3：动量密度 `rho*V`，kg/(m²·s)
+- 分量 4：总能量密度 `E`，J/m³，**必须 > 0**
+
+```python
+@dataclass(frozen=True, slots=True)
+class Conserved:
+    q: torch.Tensor        # (nc, 5) real
+    volume: torch.Tensor   # (nc,)   real, 与 q 同 device/dtype
+```
+
+**「体积随状态走」**：`volume` 放在 `Conserved` 里而不是每次从 `Cells` 取，是为了让残差装配、正性修正、输出都只需要这一个对象，减少参数穿透。代价是构造时多做一次引用，不复制数据。
+
+### 5.2 `Primitive` —— 原始量（派生，不缓存）
+
+| 字段 | shape | 单位 |
+|------|-------|------|
+| `rho` | `(nc,)` | kg/m³ |
+| `vel` | `(nc, 3)` | m/s |
+| `p` | `(nc,)` | Pa |
+| `T` | `(nc,)` | K |
+
+- **派生量不做常驻缓存**：由 `eos.primitive(conserved, eos)` 按需计算。原因是缓存需要失效管理，而失效遗漏是静默错误的主要来源。
+- 例外：迭代内核中确实需要复用时，函数内部持有局部变量，**不放进冻结容器**。
+
+### 5.3 `Residual`
+
+| 字段 | shape | 单位 | 说明 |
+|------|-------|------|------|
+| `dudt` | `(nc, 5)` | kg/(m³·s) 等 | 已除以体积的 `dU/dt` |
+
+`Residual` 与 `Conserved` **是不同类型**，不能互相传参——防止「把残差当状态用」这类静默错误。
+
+### 5.4 `SolverState`
+
+```python
+@dataclass(frozen=True, slots=True)
+class SolverState:
+    conserved: Conserved
+    step: int                    # 已完成的时间步数
+    time: float                  # 物理时间，s
+    dt: float                    # 本步时间步长，s
+    residual_norm: dict[str, float]  # {"rho": ..., "E": ...} L2 范数，仅用于日志/收敛
+```
+
+`residual_norm` 是**纯标量诊断**，允许是 `dict`——它是日志输出而非数值路径。这是 §1 铁律 2 的唯一例外，且只允许出现在 `SolverState` 这一处。
+
+### 5.5 `SolverConfig` —— 数值配置
+
+由 `case/` 构建，来自 TOML 的 `[time]` / `[numerics]` / `[compute]`。字段定义见 [CASE_FORMAT.md](CASE_FORMAT.md)。
+
+**配置对象必须在构造时完成校验**（`cfl > 0`、`gamma > 1`、枚举值合法），不允许在时间循环内部发现非法值。
+
+## 6. 残差装配约定（符号 + 散射）
+
+对单元 `i`：
+
+```
+dU_i/dt = -(1/V_i) * Σ_{f∈faces(i)} (F·n)_f * A_f
+```
+
+其中 `normal` 按 §4.4 定向。实现：
+
+```python
+# solver/assemble.py（示意，M1 实现）
+flux_f = inviscid_flux(ql, qr, normal, area)        # (nf, 5)，已含 A_f
+
+acc = torch.zeros_like(conserved.q)                 # (nc, 5)
+acc.index_add_(0, faces.owner, flux_f)
+acc.index_add_(0, faces.neighbor, -flux_f)          # 边界面 neighbor == -1 会落到最后一格，必须掩码
+res = -acc / conserved.volume.unsqueeze(1)
+```
+
+**三个易错点**：
+
+1. **边界面掩码**：`neighbor == -1` 会散射到索引 `-1`（即最后一个单元），必须写成
+   `acc.index_add_(0, nei_internal, -flux_internal)` 先按内部面切片。若面已按「内部面在前」排序（§4.1），可直接 `[:n_interior]` 全段操作，无需掩码。
+2. **符号**：`owner` 得 `+flux`、`neighbor` 得 `-flux`，最后整体取负、除体积。符号写反会得到「守恒但符号相反」的残差，显式推进表现为反向演化。
+3. **除体积的位置**：先散射后除体积。若先除体积，`owner` 与 `neighbor` 需要各自的体积，散射就退化成两次不同的向量操作，失去单次 `index_add_` 的收益。
+
+## 7. dtype / device 策略（附实测）
+
+### 7.1 实测数据
+
+散射基准：`n_faces = 1e6`、`n_cells = 5e5`、5 分量，`index_add_` 两次（owner + neighbor），3 次预热 + 20 次平均。
+
+| 后端 | f64 | f32 |
+|------|-----|-----|
+| CPU | 21.95 ms | 14.81 ms |
+| GPU | 1.32 ms | 0.49 ms |
+
+**测量条件**：torch 2.12.1+cu130，RTX 4060 Laptop（sm_89，8GB），Linux x86_64。
+**未验证项**：更大规模（1e7 面）下是否受显存带宽限制而偏离此比例，尚未测量。
+
+### 7.2 结论
+
+- **访存受限算子**（散射、面几何、通用拷贝）：GPU 即使跑 f64 也比 CPU 快一个量级——因为瓶颈是带宽，不是浮点单元。
+- **计算受限算子**（Riemann 求解器、GMRES matvec、LU-SGS 双扫）：消费级 Ada 的 fp64:fp32 FLOPs 比例约为 1:64，GPU-f64 与 CPU-f64 处于同一量级，**GPU 只有跑 f32 才有明显收益**。
+- 因此：
+  - **默认 `cpu + float64`**：保证精度与可复现。
+  - **`cuda + float32` 是显式开启的加速档**，非默认；且必须以「残差收敛性测试通过」为可用前提。
+  - f32 在细网格上残差可能停滞在 1e-4 量级，属已知现象，由后端矩阵测试守住，不靠注释承诺。
+
+### 7.3 实现要求
+
+| 要求 | 说明 |
+|------|------|
+| 拓扑常驻 | `Faces`/`Cells` 在初始化时一次性 `.to(rt.device)`，时间步内不再迁移 |
+| 无隐式转换 | 禁止依赖 `torch` 的 dtype 提升规则；显式 `.to(rt.dtype)` 只允许出现在构造期 |
+| 整数张量 | 索引（`owner`/`neighbor`/`face_index`）恒为 `int64`，与 `rt.dtype` 无关 |
+| 规范化检查 | 调试模式下 `mesh/check.py` 断言 `q.dtype == rt.dtype` 且 `q.device == rt.device` |
+
+## 8. 自动微分与 Jacobian（M3）
+
+```python
+# solver/jacobian.py（目标设计）
+def cell_jacobians(residual_fn, q, rt) -> torch.Tensor:
+    """返回 (nc, 5, 5) 的 ∂R_i/∂U_i（块对角）。"""
+    J = torch.func.jacrev(torch.func.vmap(residual_fn))(q)   # (nc,5,5)
+```
+
+**约定**：
+- autograd 是**第一实现**；解析 Jacobian 只在性能热点手写，并作为 autograd 结果的交叉验证对象。
+- 交叉验证断言：`assert_close(J_analytic, J_autograd, rtol=1e-8, atol=1e-10)`（f64 下）。
+- autograd 结果**不得**用于需要 f32 性能的生产路径而不做精度评估——f32 的有限差分/自动微分误差会放大。
+- 新增任何离散算子时，若它参与隐式求解，必须能通过 `jacrev` 求导；否则在 ADR 中说明为何不可微以及替代方案。
+
+## 9. 缓存与失效
+
+| 原则 | 说明 |
+|------|------|
+| 默认不缓存派生量 | `Primitive`、面积权重、梯度权重按需计算 |
+| 允许缓存的对象 | 纯几何量（`Faces`/`Cells` 本身）、稀疏结构（CSR 行指针）、预条件器分解 |
+| 失效责任 | 缓存若依赖可变状态，必须由持有者在状态变更时显式 `invalidate()`；无自动失效机制 |
+| 禁止 | 用 `lru_cache` 缓存在张量上（张量不可哈希且 device 会变） |
+
+## 10. 变更流程
+
+修改本文档任一条目时：
+
+1. 说明动机与影响范围（哪些容器、哪些调用方）。
+2. 若涉及形状/分量顺序/单位，**必须人工确认**并同步更新 `schema_version`（见 CASE_FORMAT.md）。
+3. 同步更新受影响的 golden 数据与测试断言；不得为「让测试过」而放宽断言。
+4. 在 `CHANGELOG.md` 的 `[Unreleased]` 记录。

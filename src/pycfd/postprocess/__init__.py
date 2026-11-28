@@ -1,0 +1,6 @@
+"""postprocess：VTU/VTS/PVD 写出、残差曲线、探针、守恒统计。
+
+只读上游容器，不得 import solver 的求解函数，不得影响解的计算。
+"""
+
+from __future__ import annotations

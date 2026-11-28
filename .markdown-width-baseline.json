@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "max_width": 120,
+  "note": "历史文档的超长行豁免清单。用 tools/check_markdown_width.py --write-baseline 更新。",
+  "files": {
+    "AGENTS.md": [
+      "29a783714cb32849",
+      "316ea1f13eebd20a",
+      "60c35b34e745577a",
+      "621c21ada76cbc60",
+      "6d15eb4b3d2c1c59",
+      "7243f1d6089699af",
+      "880a3af98f6df24a",
+      "9ef3fa554abeb745"
+    ],
+    "CHANGELOG.md": [
+      "2b39f0418dfbfa76",
+      "33b070a34bbebb8e",
+      "379ebefa3ff9c4f5",
+      "51c31ce794944546",
+      "6ce5a62f0218b497",
+      "74d8255b8926142c",
+      "78292139626149a1",
+      "9409fda339163acd",
+      "a12443e6209e9a76",
+      "a8471f76a717c428",
+      "b4dfff348de8bc2a",
+      "bb08f694a24a4380",
+      "c37ff2bb8b51d605",
+      "d77275a2f2a3a1d0",
+      "e78cc2579c0e50db",
+      "e7ace3a8374f7da6"
+    ],
+    "CONTRIBUTING.md": [
+      "0720eb20b8facdba"
+    ],
+    "README.md": [
+      "398de764d3947e6d",
+      "5c48965864da29cd",
+      "b1704f218136b567",
+      "b8188a9a1beafd07",
+      "e62e693f564b6b8f"
+    ],
+    "SECURITY.md": [
+      "02598ff1adf7ebba",
+      "1447e863a662bbbc",
+      "2845003b5352349a",
+      "72b4ade0a1cc00dc"
+    ],
+    "docs/ARCHITECTURE.md": [
+      "2046d298968fd35b",
+      "2dc98142aaa5d3c0",
+      "33894bb73f4b83a5",
+      "3a9d7b1b6c762c37",
+      "3b27625d288d6d0b",
+      "3f65e990845df9df",
+      "4cbb6dd12b308ec4",
+      "51f6a6c78dabea9c",
+      "6f3fd1705880ffb2",
+      "797feec878b57aa8",
+      "a3f2ed2ea09e3dfd",
+      "a7f185e15cb1fc26",
+      "b40d12223bde7641",
+      "b4a71f868208de93",
+      "b5a2049fb8ea2c0b",
+      "b748715e38d5cdab",
+      "bcf717ca9e878bf6",
+      "d51ee5be7f523db4",
+      "e2e74b4077b452cc",
+      "ecebfd7af0b24b14"
+    ],
+    "docs/CASE_FORMAT.md": [
+      "5a9eb354f8c6d5ab",
+      "785c33af2649cb4d",
+      "db02baeeb159714a",
+      "fcde1c4ec3e1ee24"
+    ],
+    "docs/DATA_MODEL.md": [
+      "0ee7fc11a644a931",
+      "1ff465ff7c1eefe6",
+      "21b36456af5eaad2",
+      "33074e17c344a60b",
+      "4f47805d7ec32633",
+      "549d8748cdb28ad5",
+      "ba7a78f2b7e81904",
+      "c922eb581baba541",
+      "cd8f4a72abd73e1b",
+      "dc61da0948c3a07c",
+      "e8fee7f2202ac584",
+      "fdfce981e680004f"
+    ],
+    "docs/README.md": [
+      "28879b1b60f3a175",
+      "407a15274c23353b",
+      "5d18aa0e0c759f16",
+      "b31aa7d0e9992124"
+    ],
+    "docs/TESTING.md": [
+      "0765a2a90e09faa1",
+      "0b9527895c561b8c",
+      "962caf08bf00cfcb",
+      "9da6e76a763a0e6d",
+      "a5719caf2f1094d1",
+      "ec1ebe60f41f66a1"
+    ],
+    "docs/adr/0001-pytorch-backend.md": [
+      "08eb13bc46e11009",
+      "2ea2dbb6680567e8",
+      "35c69d490e9af6c6",
+      "44de1deab936e813",
+      "530df1d522a8ae34",
+      "64677b12a7426fa3",
+      "81a64316b3317612",
+      "8d8362fc6b913093",
+      "bc6998d9c98d323a",
+      "c5f62ccc1f1958b2",
+      "ce8ed7af6a496478",
+      "f1a0a79f879e5c97",
+      "f4aef0c01d28dffc",
+      "fbfeb21ea724159e",
+      "fece750e39360608"
+    ],
+    "docs/adr/0002-three-module-split.md": [
+      "1368b7ce059e7ed0",
+      "324bd45d3fe8dc0b",
+      "41474ba80b93b306",
+      "63f4bb5e7219b0c0",
+      "a048a4fb39fc83d0",
+      "bee02b9b39402c85",
+      "c4a88aeb37dfab76",
+      "cc75375b01f575c5"
+    ],
+    "docs/theory/README.md": [
+      "ed6330addfbd5480"
+    ]
+  }
+}

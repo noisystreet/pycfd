@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# 虚拟环境
+.venv/
+venv/
+
+# 工具缓存
+.pytest_cache/
+.ruff_cache/
+.pyright/
+.coverage
+coverage.xml
+htmlcov/
+
+# 运行产物（算例输出目录，见 docs/CASE_FORMAT.md [output].dir）
+output/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store

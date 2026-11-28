@@ -1,0 +1,76 @@
+# pre-commit 钩子。全部使用 repo: local，不克隆任何远端 hook 仓库。
+#
+# 两个理由：
+# 1. 本机 HTTP 代理（127.0.0.1:8118）会使 pre-commit 拉取远端仓库超时；
+#    local hook 直接调用已装工具，零网络依赖。
+# 2. 本项目已有 justfile 作为唯一质量入口（AGENTS.md §5）。若这里再固定一套
+#    工具版本，就会出现「pre-commit 用 ruff A、just check 用 ruff B」的分叉。
+#    因此所有 hook 都委托 `just` 配方，两边永远同一套规则。
+#
+# 安装：pre-commit install
+#   （default_install_hook_types 会自动装 pre-commit / commit-msg / pre-push 三类）
+# 手动全量跑：pre-commit run --all-files
+# 跳过（仅在确有必要时）：git commit --no-verify
+
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  - repo: local
+    hooks:
+      - id: ruff
+        name: ruff format + ruff check --fix
+        entry: just fmt
+        language: system
+        pass_filenames: false
+        types: [python]
+
+      - id: ruff-verify
+        name: ruff 只读校验（确认 fmt 后无残留）
+        entry: just lint
+        language: system
+        pass_filenames: false
+        types: [python]
+
+      - id: lizard
+        name: 圈复杂度 / 函数长度 / 参数个数（lizard）
+        entry: just complexity
+        language: system
+        pass_filenames: false
+        types: [python]
+
+      - id: detect-secrets
+        name: 密钥扫描（detect-secrets）
+        entry: just secrets
+        language: system
+        pass_filenames: false
+
+      - id: markdown-width
+        name: Markdown 行宽（≤120 显示列）
+        entry: just lint-docs
+        language: system
+        pass_filenames: false
+        types: [markdown]
+
+      - id: commit-msg
+        name: commit-msg 符合 Conventional Commits
+        entry: python3 tools/check_commit_msg.py
+        language: system
+        stages: [commit-msg]
+
+      # 类型检查与测试较慢，放到 push 前，不阻塞每次 commit。
+      - id: basedpyright
+        name: basedpyright 类型检查
+        entry: just type
+        language: system
+        pass_filenames: false
+        types: [python]
+        stages: [pre-push]
+
+      - id: pytest
+        name: pytest
+        entry: just test
+        language: system
+        pass_filenames: false
+        types: [python]
+        stages: [pre-push]

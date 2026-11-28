@@ -1,0 +1,78 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pycfd"
+version = "0.0.0"
+description = "基于 PyTorch 的有限体积 CFD 求解器"
+readme = "README.md"
+requires-python = ">=3.12"
+keywords = ["cfd", "finite-volume", "pytorch"]
+# 许可证尚未选定（见 README「许可证」一节）。确定后再补 license 字段与 LICENSE 文件。
+dependencies = [
+    "torch>=2.4",
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+post = [
+    "pyvista>=0.44",
+    "matplotlib>=3.9",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "ruff>=0.6",
+    "basedpyright>=1.18",
+    "lizard>=1.17",
+    "pre-commit>=3.7",
+    "detect-secrets>=1.5",
+]
+
+[project.scripts]
+pycfd = "pycfd.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pycfd"]
+
+# ---------------------------------------------------------------------------
+# ruff：格式与 lint。规则集与 AGENTS.md §5 一致。
+# ---------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "PERF", "NPY", "ANN", "RUF"]
+# RUF001/002/003 提示全角标点「歧义」。本项目注释与文档字符串以中文为主，
+# 全角标点是刻意用法（见 AGENTS.md §9 写作口径），故在配置层关闭。
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+# ---------------------------------------------------------------------------
+# basedpyright：数值容器与内核按 strict 检查，其余层 standard。
+# ---------------------------------------------------------------------------
+[tool.basedpyright]
+include = ["src", "tests"]
+typeCheckingMode = "standard"
+extraPaths = ["src"]
+strict = ["src/pycfd/core", "src/pycfd/mesh", "src/pycfd/solver"]
+
+# ---------------------------------------------------------------------------
+# pytest：标记见 docs/TESTING.md。pythonpath 让 src 布局免安装即可导入。
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-markers --strict-config"
+markers = [
+    "gpu: 需要 CUDA 设备的测试",
+    "slow: 长耗时测试",
+    "oracle: 依赖 golden 数据或外部参考解的测试",
+]
+
+[tool.coverage.run]
+source = ["pycfd"]
+branch = true

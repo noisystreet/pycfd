@@ -1,0 +1,62 @@
+# 变更日志
+
+格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
+版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+当前阶段为 **M0（文档与契约）**，尚无发布版本。所有条目暂列于 `[Unreleased]`。
+
+## [Unreleased]
+
+### Added
+
+- **文档骨架**：确立 `pycfd` 为基于 PyTorch 的有限体积 CFD 求解器，采用 `mesh` / `solver` / `postprocess` 三主干 + `core` / `case` 两薄支撑的分层。
+- **`README.md`**：定位、四条不可让渡的设计选择（一套代码多后端 / 自动微分先行 / 契约优先 / 可验证）、M1–M4 能力规划、明确非目标、目录结构、文档索引。
+- **`AGENTS.md`**：硬约束入口——依赖方向、张量契约（SoA、`(n_cells, n_vars)`、守恒量分量顺序）、数值内核写法（禁逐单元循环 / 禁 `solver/` 内 import numpy / 禁每步 H2D）、精度策略、依赖策略、目录职责、需人工确认的 6 类变更、工作流、文档同步义务、验证纪律。
+- **`docs/ARCHITECTURE.md`**：分层依赖图与 5 条硬规则、三模块职责与目标文件布局、5 条关键设计决策（D1 PyTorch 后端 / D2 三主干 / D3 精度运行期参数 / D4 自动微分先行 / D5 面-单元散射装配）、端到端数据流、模块状态表、M0–M4 演进路线、扩展点对照表、已知风险与措施。
+- **`docs/DATA_MODEL.md`**：三条铁律、单位与量纲（SI，无量纲化不启用）、`Runtime`（dtype/device 唯一来源）、网格容器（`Faces` / `Cells` / `BoundaryPatch` / `StructuredMesh` / `UnstructuredMesh`）、求解器容器（`Conserved` / `Primitive` / `Residual` / `SolverState` / `SolverConfig`）、残差装配的符号与 `index_add_` 散射约定及三个易错点、dtype/device 策略（含散射实测数据）、autograd Jacobian 约定、缓存与失效、契约变更流程。
+- **`docs/CASE_FORMAT.md`**：算例 TOML v1 schema（`compute` / `mesh` / `physics` / `initial` / `boundary` / `time` / `numerics` / `output` / `restart`）、`sod.toml` 与 `channel2d.toml` 两份完整示例、12 条校验规则与报错优先级、版本演进规则。
+- **`docs/TESTING.md`**：按「能发现哪类错误」排序的测试优先级、目录与 pytest 标记、收敛阶测试范式（含容差取值理由）、守恒性测试、Jacobian 自校验、架构约束测试（`ast` 扫描 import 图）、后端矩阵、golden `.npz` 约定、CI 五 job 矩阵、性能基线门槛。
+- **`docs/theory/README.md`**：统一符号表（含代码标识与单位）、方程形式与约定（守恒形式、理想气体 EOS、时间离散、无量纲化立场）、11 条理论条目索引与撰写时机、验证算例表、写作要求。
+- **`docs/adr/0001-pytorch-backend.md`**：记录以 PyTorch 作为唯一计算后端的决策——三条理由（一套代码覆盖 cpu/cuda × f64/f32、autograd 提供 Jacobian 第一实现、`index_add_` 散射可复现）、五种备选方案的放弃理由、正负后果（含依赖体积与消费级 GPU fp64 比例限制）、验证方式、重审条件。
+- **`docs/adr/0002-three-module-split.md`**：记录三主干 + 两薄支撑的划分决策——两种极端切分的失效模式、`solver/` 内部允许细分子包的理由（跨主干是契约、主干内是组织手段）、四个被否决方案、负面后果与应对、执行方式、重审条件。
+- **`docs/README.md`**：文档索引（按角色读的入口表、文档清单与状态、写作约定、待补清单）。
+- **`CONTRIBUTING.md`**：环境准备（复用既有 torch 环境、非交互式 shell 的 `python` 不可用问题及处理方式）、常用命令、分支与 Conventional Commits 规范、代码要求、测试最低要求矩阵、文档同步义务、PR 描述要求、禁止事项。
+- **`SECURITY.md`**：适用范围（本地计算库，无网络服务）、支持版本、私有上报渠道、依赖审计（`pip-audit` 阻塞合并）、不可信输入的已知风险（网格文件 / 算例路径越界 / 资源耗尽，均如实标注「当前不阻止」）、凭据管理、不在范围内的事项。
+
+### Added（工程骨架，步骤 0–1）
+
+- **`git init`**：仓库初始化于 `main` 分支。提交规范（Conventional Commits）自此可执行。
+- **`pyproject.toml`**：hatchling 构建后端；`requires-python >= 3.12`；必需依赖 `torch` / `numpy`；extras `post`（pyvista/matplotlib）与 `dev`（pytest/pytest-cov/ruff/basedpyright/lizard）；ruff（line-length 100，`E,F,I,UP,B,SIM,PERF,NPY,ANN,RUF`）、basedpyright（`standard` + `core`/`mesh`/`solver` 局部 `strict`）、pytest（`gpu`/`slow`/`oracle` 标记、`pythonpath = ["src"]`）。
+- **`justfile`**：`fmt` / `lint` / `type` / `test` / `check`，与 CI 同源；解释器按 `$PYCFD_PYTHON` → `./.venv` → 本机既有 torch 环境 → `python3` 依次解析。
+- **`.gitignore`**：Python 产物、工具缓存、`output/` 运行产物。
+- **`src/pycfd/` 包骨架**：`core` / `mesh` / `solver` / `postprocess` / `case` 五个子包；`cli.py` 仅提供 `--version`，`run` / `check-mesh` 待 `case/` 与 `solver/` 落地后接入（不提供「能跑但什么都没做」的占位子命令）。
+- **`tests/test_architecture.py`**：以 `ast` 扫描 `src/pycfd` 的 import 图，断言 4 条依赖规则——`mesh` 不得依赖 `solver`/`case`/`postprocess`/`cli`；`core` 不得依赖任何领域模块；`postprocess` 仅允许消费 `solver.state`；`solver` 内不得 import `numpy`。另为扫描器本身写了 6 条「注入违例必须被捕获」的元测试，避免扫描器写错时断言静默空转。
+- **`tests/test_cli.py`**：`--version` 与无参兜底的冒烟测试。
+
+### Added（提交钩子与文档检查）
+
+- **`.pre-commit-config.yaml`**：钩子全部用 `repo: local` 并委托 `just` 配方，不克隆远端 hook 仓库
+  （本机 HTTP 代理会使拉取超时），同时保证 pre-commit 与 `just check` 永远同一套规则。
+  已安装 `pre-commit` / `commit-msg` / `pre-push` 三类钩子。
+- **`tools/check_commit_msg.py`**：commit-msg 校验 Conventional Commits，只拒绝并给出格式提示，不自动改写。
+- **`tools/check_markdown_width.py`**：Markdown 行宽检查，按**显示宽度**计量（东亚宽字符算 2 列），
+  支持基线豁免与行尾 `<!-- md-width-ok -->` 单行豁免。
+- **`.editorconfig`**：统一编码、换行符、缩进；Markdown 不裁剪行尾空白（CommonMark 硬换行语义）。
+- **基线文件**：`.secrets.baseline`（密钥扫描，当前扫描结果为空）、
+  `.markdown-width-baseline.json`（历史文档 118 行超长豁免）。
+- **`justfile` 新增配方**：`complexity`（lizard，CCN>15 / 函数长度>100 / 参数>6）、
+  `secrets` / `secrets-baseline`、`lint-docs` / `docs-baseline`；
+  `check` 由 4 步扩为 6 步：`fmt lint complexity type secrets lint-docs test`。
+
+### 说明
+
+- 上述文档定义的是**契约**，数值内核尚未实现。任何能力在实现并被 `just check` 或实际运行证实前，均视为「待实现」。
+- 工程配置 `pyproject.toml` / `justfile` / `.gitignore` / `.pre-commit-config.yaml` 与 `src/pycfd/` 骨架
+  **已创建**，`just check` 已跑通。CI workflow **仍未创建**。
+- `mesh` 数值实现**尚未开始**：当前 `src/pycfd/mesh/` 只有包骨架，无任何几何或拓扑代码。
+
+### 待定
+
+- 开源许可证未选定（候选：Apache-2.0 / MIT）。
+- golden 数据来源未定（自建解析解 / 文献基准 / 外部参考解导入）。
+- f32 GPU 路径的定位未定（实验档 vs 正式验收项）。

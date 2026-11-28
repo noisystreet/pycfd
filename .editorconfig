@@ -1,0 +1,30 @@
+# 统一编辑器基础约定（见 https://editorconfig.org）
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{py,pyi}]
+indent_size = 4
+max_line_length = 100
+
+[*.{toml,json,jsonc}]
+indent_size = 2
+
+[*.{yaml,yml}]
+indent_size = 2
+
+[*.md]
+# Markdown 行尾两空格在 CommonMark 中是硬换行语义，不能自动裁剪。
+trim_trailing_whitespace = false
+
+[justfile]
+indent_size = 4
+
+[Makefile]
+indent_style = tab

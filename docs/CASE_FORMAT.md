@@ -1,0 +1,352 @@
+# pycfd 算例格式（v1）
+
+> 状态：M0（schema 已定，解析器待实现）。对应 `src/pycfd/case/`。
+> 相关：[DATA_MODEL.md](DATA_MODEL.md)（字段对应的张量契约）· [ARCHITECTURE.md](ARCHITECTURE.md)（数据流）
+
+---
+
+## 1. 总则
+
+| 项 | 规定 |
+|----|------|
+| 格式 | TOML，用标准库 `tomllib` 解析（无第三方依赖） |
+| 单位 | **有量纲 SI**：m / s / kg / Pa / K。不做隐式换算（见 DATA_MODEL §2） |
+| 编码 | UTF-8 |
+| **未知键** | **报错**（`CaseError`），不静默忽略。拼错的键必须被拒绝，否则用户改了参数却没生效 |
+| 缺失键 | 无默认值的必填键缺失即报错；有默认值的在 §4 表中标注「默认」 |
+| 版本 | 顶层必填 `schema_version`，当前唯一合法值 `1` |
+
+## 2. 顶层结构
+
+```toml
+schema_version = 1
+name = "sod"                      # 可选，仅用于日志与输出目录命名
+
+[compute]                         # 精度与设备
+[mesh]                            # 网格来源与几何
+[physics]                         # 物性与 EOS
+[initial]                         # 初场
+[boundary.<patch_name>]           # 每个边界面组一段
+[time]                            # 时间推进
+[numerics]                        # 空间离散
+[output]                          # 输出
+[restart]                         # 可选，续算
+```
+
+段落顺序不影响语义；同名字段重复出现由 TOML 自身报错。
+
+## 3. `[compute]` —— 精度与设备
+
+| 键 | 类型 | 默认 | 合法值 | 说明 |
+|----|------|------|--------|------|
+| `device` | str | `"cpu"` | `cpu` / `cuda` / `cuda:N` | 映射到 `Runtime.device` |
+| `dtype` | str | `"float64"` | `float64` / `float32` | 映射到 `Runtime.dtype` |
+
+```toml
+[compute]
+device = "cpu"      # 默认；"cuda" 需显式指定
+dtype  = "float64"  # f32 为加速档，残差收敛性需自行确认
+```
+
+> `cuda + float64` 合法但通常无收益（消费级显卡 fp64 比例限制，见 DATA_MODEL §7.2）。解析器**不阻止**该组合，但在日志中打印提示。
+
+## 4. `[mesh]` —— 网格
+
+### 4.1 结构化（内联生成）
+
+| 键 | 类型 | 默认 | 约束 |
+|----|------|------|------|
+| `kind` | str | 必填 | `"structured"` |
+| `dim` | int | 必填 | `1` / `2` / `3` |
+| `nx` | int | 必填 | `>= 2` |
+| `ny` | int | dim>=2 必填 | `>= 2` |
+| `nz` | int | dim==3 必填 | `>= 2` |
+| `x_min`,`x_max` | float | 必填 | `x_max > x_min` |
+| `y_min`,`y_max` | float | dim>=2 必填 | `y_max > y_min` |
+| `z_min`,`z_max` | float | dim==3 必填 | `z_max > z_min` |
+
+均匀划分。非均匀分布（拉伸网格）在 M2 之后通过 `grading` 键引入。
+
+### 4.2 文件读取
+
+| 键 | 类型 | 默认 | 约束 |
+|----|------|------|------|
+| `kind` | str | 必填 | `"file"` |
+| `path` | str | 必填 | 相对路径，相对算例文件所在目录 |
+| `format` | str | `"auto"` | `auto` / `vts` / `vtu` |
+
+`auto` 按扩展名推断。读取失败抛 `IoError` 并指明文件与所需可选依赖。
+
+## 5. `[physics]` —— 物性
+
+| 键 | 类型 | 默认 | 约束 |
+|----|------|------|------|
+| `model` | str | 必填 | `"euler"`（M1） / `"navier_stokes"`（M3+） |
+| `gamma` | float | `1.4` | `> 1.0` |
+| `gas_constant` | float | `287.0` | `> 0`，单位 J/(kg·K) |
+| `mu` | float | — | 动力粘度 Pa·s；`navier_stokes` 必填 |
+| `prandtl` | float | `0.72` | `> 0`；粘性流动使用 |
+
+**不提供**「空气/水」之类预设名。物性一律显式写数值——预设会隐藏单位与量级假设。
+
+## 6. `[initial]` —— 初场
+
+| `kind` | 需要的键 | 说明 |
+|--------|----------|------|
+| `uniform` | `[initial.state]` | 全场同一状态 |
+| `piecewise` | `split` + `[initial.left]` + `[initial.right]` | 沿 x 分割的两段初值（激波管用） |
+| `file` | `path` | 从 `.npz` 读取 `q`，形状须为 `(n_cells, 5)` |
+
+状态表 `[initial.state]` / `[initial.left]` / `[initial.right]` 的键：
+
+| 键 | 类型 | 约束 | 说明 |
+|----|------|------|------|
+| `rho` | float | `> 0` | 密度 kg/m³ |
+| `u` | float | 必需 | x 速度 m/s |
+| `v` | float | 默认 `0.0` | y 速度 |
+| `w` | float | 默认 `0.0` | z 速度 |
+| `p` | float | `> 0` | 静压 Pa |
+
+```toml
+[initial]
+kind  = "piecewise"
+split = 0.5
+
+[initial.left]
+rho = 1.0
+u   = 0.0
+p   = 1.0
+
+[initial.right]
+rho = 0.125
+u   = 0.0
+p   = 0.1
+```
+
+**只接受原始量输入**（`rho, u, v, w, p`），不接受守恒量。用户写错分量的概率远低于写错 `rho*E` 的换算。
+
+## 7. `[boundary.<name>]` —— 边界条件
+
+`<name>` 必须与网格中实际存在的边界 patch 名一致；解析后做**双向核对**：TOML 里有而网格里没有、或网格里有而 TOML 里没配，均报错。
+
+| 键 | 类型 | 默认 | 说明 |
+|----|------|------|------|
+| `kind` | str | 必填 | `wall` / `farfield` / `inlet` / `outlet` / `symmetry` / `periodic` |
+
+按 `kind` 追加的必填键：
+
+| `kind` | 追加键 |
+|--------|--------|
+| `wall` | 无（M1 为无滑移绝热壁） |
+| `farfield` | `[boundary.<name>.state]`：`rho, u, v, w, p` |
+| `inlet` | `[boundary.<name>.state]`：同上 |
+| `outlet` | `p`（静压） |
+| `symmetry` | 无 |
+| `periodic` | `pair`（字符串，指向配对的另一个 patch 名） |
+
+```toml
+[boundary.x_min]
+kind = "wall"
+
+[boundary.x_max]
+kind = "outlet"
+p    = 1.0
+```
+
+## 8. `[time]` —— 时间推进
+
+| 键 | 类型 | 默认 | 约束 |
+|----|------|------|------|
+| `scheme` | str | 必填 | `euler` / `rk4`（M1） / `dual_time`（M3） |
+| `cfl` | float | 必填 | `> 0`，`<= 10` 警告 |
+| `t_end` | float | 与 `max_steps` 二选一 | `> 0`，单位 s |
+| `max_steps` | int | 与 `t_end` 二选一 | `> 0` |
+| `residual_tol` | float | `1e-8` | `> 0`，L2 相对残差收敛判据 |
+| `output_interval` | int | `100` | `> 0`，每 N 步输出一次 |
+
+`t_end` 与 `max_steps` **至少给一个**；同时给出时以先到者为准。
+
+## 9. `[numerics]` —— 空间离散
+
+| 键 | 类型 | 默认 | 合法值 |
+|----|------|------|--------|
+| `flux` | str | `"hllc"` | `roe` / `hllc` / `hanel` |
+| `reconstruction` | str | `"first_order"` | `first_order` / `muscl` |
+| `limiter` | str | `"minmod"` | `minmod` / `van_leer` / `van_albada`（仅 `muscl` 时生效） |
+
+`reconstruction = "first_order"` 时给 `limiter` 抛警告性质的日志（不报错）。
+
+## 10. `[output]` —— 输出
+
+| 键 | 类型 | 默认 | 说明 |
+|----|------|------|------|
+| `dir` | str | `"output/<name>"` | 相对算例文件目录 |
+| `format` | str | `"vts"` | `vts` / `vtu` / `both` |
+| `fields` | list[str] | `["rho","u","p"]` | 合法项：`rho` `u` `v` `w` `p` `T` `Mach` `E` |
+| `residual_csv` | bool | `true` | 写 `residual.csv` |
+| `pvd` | bool | `true` | 写 ParaView 时序索引 `series.pvd` |
+
+`format` 与网格维度耦合：结构化网格写 `vts`，非结构写 `vtu`；不匹配时 `both` 只写合法的一种并记日志。
+
+## 11. `[restart]` —— 可选续算
+
+| 键 | 类型 | 默认 | 说明 |
+|----|------|------|------|
+| `path` | str | — | 从 `.npz` 读取 `q`，形状须匹配当前网格 |
+
+给 `restart.path` 时，`[initial]` 被忽略（不报错，记日志说明）。
+
+## 12. 完整示例
+
+### 12.1 `cases/sod.toml` —— 1D 激波管
+
+```toml
+schema_version = 1
+name = "sod"
+
+[compute]
+device = "cpu"
+dtype  = "float64"
+
+[mesh]
+kind  = "structured"
+dim   = 1
+nx    = 400
+x_min = 0.0
+x_max = 1.0
+
+[physics]
+model        = "euler"
+gamma        = 1.4
+gas_constant = 287.0
+
+[initial]
+kind  = "piecewise"
+split = 0.5
+
+[initial.left]
+rho = 1.0
+u   = 0.0
+p   = 1.0
+
+[initial.right]
+rho = 0.125
+u   = 0.0
+p   = 0.1
+
+[boundary.x_min]
+kind = "wall"
+
+[boundary.x_max]
+kind = "wall"
+
+[time]
+scheme     = "rk4"
+cfl        = 0.5
+t_end      = 0.2
+residual_tol = 1e-10
+
+[numerics]
+flux           = "hllc"
+reconstruction = "muscl"
+limiter        = "minmod"
+
+[output]
+dir    = "output/sod"
+format = "vts"
+fields = ["rho", "u", "p", "Mach"]
+```
+
+### 12.2 `cases/channel2d.toml` —— 2D 结构化（M2）
+
+```toml
+schema_version = 1
+name = "channel2d"
+
+[compute]
+device = "cuda"
+dtype  = "float32"
+
+[mesh]
+kind  = "structured"
+dim   = 2
+nx    = 200
+ny    = 80
+x_min = 0.0
+x_max = 2.0
+y_min = 0.0
+y_max = 0.5
+
+[physics]
+model        = "euler"
+gamma        = 1.4
+gas_constant = 287.0
+
+[initial]
+kind = "uniform"
+
+[initial.state]
+rho = 1.0
+u   = 30.0
+p   = 1.0
+
+[boundary.x_min]
+kind = "inlet"
+[boundary.x_min.state]
+rho = 1.0
+u   = 30.0
+p   = 1.0
+
+[boundary.x_max]
+kind = "outlet"
+p    = 1.0
+
+[boundary.y_min]
+kind = "wall"
+
+[boundary.y_max]
+kind = "wall"
+
+[time]
+scheme     = "euler"
+cfl        = 0.4
+max_steps  = 20000
+residual_tol = 1e-6
+
+[numerics]
+flux = "roe"
+reconstruction = "first_order"
+
+[output]
+dir    = "output/channel2d"
+format = "vts"
+```
+
+## 13. 校验规则（实现清单）
+
+`case/validate.py` 必须逐条实现，顺序即报错优先级：
+
+| # | 规则 | 失败类型 |
+|---|------|----------|
+| 1 | TOML 可解析 | `CaseError` |
+| 2 | `schema_version == 1` | `CaseError` |
+| 3 | 顶层无未知段；每段无未知键 | `CaseError`（附键名与段落） |
+| 4 | 必填键齐全 | `CaseError` |
+| 5 | 枚举值合法 | `CaseError`（附合法值列表） |
+| 6 | 数值区间（`cfl>0`、`gamma>1`、`nx>=2`、`rho>0`、`p>0`） | `CaseError` |
+| 7 | `dim` 与所需 `n*` / `x_min/x_max` 一致 | `CaseError` |
+| 8 | `t_end` 与 `max_steps` 至少一个 | `CaseError` |
+| 9 | `limiter` 仅在 `muscl` 下生效 | 日志警告 |
+| 10 | 网格 patch 名与 `[boundary.*]` 双向一致 | `CaseError`（列出缺失与多余） |
+| 11 | `periodic.pair` 互相指向对方 | `CaseError` |
+| 12 | `format` 与网格维度匹配 | 日志警告 |
+
+**错误信息要求**：必须包含 `文件:行号`（`tomllib` 提供行号）、键路径（如 `time.cfl`）、非法值与合法范围。**禁止**只报「配置无效」。
+
+## 14. 版本演进
+
+| `schema_version` | 变更 |
+|------------------|------|
+| 1 | 本文件定义的初始版本 |
+
+**破坏性变更**（删除键、改语义、改单位）必须升 `schema_version` 并保留对旧版本的显式拒绝消息（提示迁移方式）。**新增可选键不升版本**，但需在本文档与 `CHANGELOG.md` 记录。
