@@ -57,7 +57,19 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 include = ["src", "tests"]
 typeCheckingMode = "standard"
 extraPaths = ["src"]
-strict = ["src/pycfd/core", "src/pycfd/mesh", "src/pycfd/solver"]
+# strict 覆盖「承载契约的容器与数值内核」——这几处一旦类型漂移就是静默错误。
+# `mesh/loaders.py` 刻意不在列：它依赖 numpy 泛型与**无类型存根**的 VTK，
+# strict 只会产出 `reportMissingTypeStubs` 之类的噪声，掩盖真问题；
+# 其拓扑算法由 tests/test_mesh_loaders.py 直接验证行为，而非靠类型。
+strict = [
+    "src/pycfd/core",
+    "src/pycfd/mesh/metrics.py",
+    "src/pycfd/mesh/topology.py",
+    "src/pycfd/mesh/cells.py",
+    "src/pycfd/mesh/boundary.py",
+    "src/pycfd/mesh/check.py",
+    "src/pycfd/solver",
+]
 
 # ---------------------------------------------------------------------------
 # pytest：标记见 docs/TESTING.md。pythonpath 让 src 布局免安装即可导入。

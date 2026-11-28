@@ -110,3 +110,43 @@ def cell_volume_from_faces(faces: Faces, n_cells: int) -> torch.Tensor:
         acc.index_add_(0, faces.neighbor[interior], -flux[interior])
 
     return acc / 3.0
+
+
+def cell_centroid_from_faces(faces: Faces, volume: torch.Tensor, n_cells: int) -> torch.Tensor:
+    """用散度定理由面几何算单元形心。
+
+    把单元看作「以坐标原点为锥顶、各面为底面」的锥体集合后求和，对平面面**精确**：
+
+    .. math:: C_i = \\frac{1}{V_i} \\sum_f \\frac{1}{4} A_f (x_f \\cdot n_f) x_f
+
+    这样 ``Cells`` 可以完全由 ``Faces`` 推出，不必保留单元顶点数组 ——
+    少一份数据就少一个可能与之不一致的来源。
+
+    注意形心 ≠ 顶点平均。对扭曲单元两者差别显著，而梯度重构与面插值都依赖形心。
+
+    Args:
+        faces: 面容器。
+        volume: ``(n_cells,)``，须来自 :func:`cell_volume_from_faces`（同一套面几何）。
+        n_cells: 单元数。
+
+    Returns:
+        ``(n_cells, 3)`` 形心。
+
+    Raises:
+        ValueError: ``volume`` 形状与 ``n_cells`` 不符。
+    """
+    if volume.shape != (n_cells,):
+        raise ValueError(f"volume 期望 shape=({n_cells},)，收到 {tuple(volume.shape)}")
+    safe_volume = torch.where(volume > 0, volume, torch.ones_like(volume))
+
+    flux = (faces.center * faces.normal).sum(dim=-1) * faces.area
+    weighted = faces.center * (0.25 * flux).unsqueeze(-1)
+
+    acc = torch.zeros((n_cells, 3), dtype=weighted.dtype, device=weighted.device)
+    acc.index_add_(0, faces.owner, weighted)
+
+    interior = ~faces.is_boundary
+    if bool(interior.any()):
+        acc.index_add_(0, faces.neighbor[interior], -weighted[interior])
+
+    return acc / safe_volume.unsqueeze(-1)
