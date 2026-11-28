@@ -59,6 +59,19 @@
 - **`core/timing.py`**：`Timer.section()` 按名称累计耗时、`summary()` 输出毫秒摘要。
 - **测试**：`tests/test_runtime.py`、`tests/test_errors.py`、`tests/test_timing.py`。
 
+### Added（mesh 基础容器与几何度量）
+
+- **`mesh/topology.py`**：`Faces(owner, neighbor, area, normal, center, is_boundary)`，
+  构造时校验六个字段形状；`n_interior` 按「内部面在前」的排序契约切片。
+- **`mesh/cells.py`**：`Cells(volume, center)`，校验形状与单元数一致。
+- **`mesh/boundary.py`**：`BoundaryKind`（`StrEnum`，取值与 CASE_FORMAT §7 一致）+ `BoundaryPatch`。
+- **`mesh/metrics.py`**：`polygon_area_normal_center`（扇形三角化，三角形与四边形同一路径）、
+  `cell_volume_from_faces`（散度定理逐面累加；边界面必须切片排除，否则 -1 会散射到末单元）。
+- **`mesh/check.py`**：七条几何自检——体积正性、面积正性、法向归一、法向定向、
+  内部面在前、`is_boundary` 与 `neighbor` 一致、总体积守恒；每条都给出最差单元/面的编号与数值。
+- **测试**：`tests/test_mesh_geometry.py` 以可手算的单位立方体为基准（体积 1、面积 1、
+  法向沿坐标轴），并含「该报错 / 该放行」双向对照，避免恒抛异常的假检查通过测试。
+
 ### 说明
 
 - 上述文档定义的是**契约**，数值内核尚未实现。任何能力在实现并被 `just check` 或实际运行证实前，均视为「待实现」。

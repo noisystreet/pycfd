@@ -190,6 +190,8 @@ case/
 |------|------|------|
 | 文档与契约 | 进行中 | 本目录 |
 | `core/` | **已实现（M0）** | `Runtime`、错误层级、计时；无物理逻辑 |
+| `mesh/` 容器与几何度量 | **已实现（M0）** | `Faces`/`Cells`/`BoundaryPatch`、面积/法向/体积、七条几何自检 |
+| `mesh/` CGNS 读取 | 进行中（M0） | 几何经 VTK；BC 需另读 SIDS（ADF 格式读不到 BC） |
 | `mesh/` 结构化 1D | 待实现（M0–M1） | 扩散算例需要 |
 | `mesh/` 非结构 2D | 待实现（M2） | |
 | `solver/` 通量与重构 | 待实现（M1） | Roe / HLLC / Hanel；一阶 + MUSCL |
