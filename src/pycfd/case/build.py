@@ -24,6 +24,7 @@ from pycfd.core.runtime import Runtime
 from pycfd.mesh.boundary import BoundaryKind
 from pycfd.mesh.loaders import build_structured
 from pycfd.mesh.structured import StructuredMesh
+from pycfd.solver.bc import BoundaryRegion
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.state import Conserved, Primitive
 
@@ -34,9 +35,15 @@ _ACTIVE_AXES: dict[int, tuple[str, ...]] = {
     3: ("x", "y", "z"),
 }
 
-#: M1 能正确实现的边界类型。``outlet`` 与 ``symmetry`` 在零梯度下语义成立
-#: （后者仅限退化方向：那里法向速度恒为 0，零梯度等价于镜像）。
-_M1_SUPPORTED: tuple[BoundaryKind, ...] = (BoundaryKind.OUTLET, BoundaryKind.SYMMETRY)
+#: M1 能实现的边界类型。``periodic`` 未实现 —— 它需要面配对信息，而
+#: ``BoundaryPatch`` 只存面号、不存「哪张面配哪张面」，待 2D 算例真正需要时再做。
+_M1_SUPPORTED: tuple[BoundaryKind, ...] = (
+    BoundaryKind.WALL,
+    BoundaryKind.SYMMETRY,
+    BoundaryKind.INLET,
+    BoundaryKind.OUTLET,
+    BoundaryKind.FARFIELD,
+)
 
 
 def _is_degenerate(patch_name: str, dim: int) -> bool:
@@ -127,6 +134,41 @@ def build_initial(case: Case, mesh: StructuredMesh, runtime: Runtime) -> Conserv
 
     prim = Primitive(rho=rho, vel=vel, p=p, T=p / rho)
     return IdealGas(gamma=case.physics.gamma).conserved_from_primitive(prim, mesh.cells.volume)
+
+
+def build_boundary_regions(case: Case, mesh: StructuredMesh) -> tuple[BoundaryRegion, ...]:
+    """把校验后的边界表映射成 solver 侧的数值条件。
+
+    Args:
+        case: 已校验的算例。
+        mesh: 与算例匹配的网格。
+
+    Returns:
+        覆盖全部边界面的 :class:`BoundaryRegion`，可直接交给 ``integrate``。
+
+    Raises:
+        CaseError: patch 名不匹配，或使用了未实现的边界类型（由
+            :func:`check_boundaries` 抛出）。
+    """
+    specs = check_boundaries(case, mesh)
+    patches = {patch.name: patch for patch in mesh.patches}
+
+    regions: list[BoundaryRegion] = []
+    for spec in specs:
+        state = (
+            None
+            if spec.state is None
+            else (spec.state.rho, spec.state.u, spec.state.v, spec.state.w, spec.state.p)
+        )
+        regions.append(
+            BoundaryRegion(
+                kind=spec.kind.value,
+                face_index=patches[spec.name].face_index,
+                state=state,
+                pressure=spec.pressure,
+            )
+        )
+    return tuple(regions)
 
 
 def check_boundaries(case: Case, mesh: StructuredMesh) -> tuple[BoundarySpec, ...]:

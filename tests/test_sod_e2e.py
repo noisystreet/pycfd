@@ -14,7 +14,13 @@ from pathlib import Path
 import pytest
 import torch
 
-from pycfd.case import build_initial, build_mesh, check_boundaries, load_case
+from pycfd.case import (
+    build_boundary_regions,
+    build_initial,
+    build_mesh,
+    check_boundaries,
+    load_case,
+)
 from pycfd.core.runtime import Runtime
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.time.integrate import IntegrateOptions, integrate
@@ -29,7 +35,7 @@ def _run_sod() -> tuple[torch.Tensor, torch.Tensor, int]:
     case = load_case(SOD_TOML)
     runtime = Runtime.from_spec(case.compute.dtype, case.compute.device)
     mesh = build_mesh(case, runtime)
-    check_boundaries(case, mesh)
+    regions = build_boundary_regions(case, mesh)
     conserved = build_initial(case, mesh, runtime)
 
     t_end = case.time.t_end
@@ -44,7 +50,7 @@ def _run_sod() -> tuple[torch.Tensor, torch.Tensor, int]:
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
     )
-    final, report = integrate(conserved, mesh.faces, options, mesh=mesh)
+    final, report = integrate(conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions)
 
     assert report.steps > 0, "积分器没有推进任何一步"
     assert report.time == pytest.approx(t_end, rel=1e-12)
@@ -69,6 +75,7 @@ def test_sod_solution_stays_physical() -> None:
     case = load_case(SOD_TOML)
     runtime = Runtime.from_spec(case.compute.dtype, case.compute.device)
     mesh = build_mesh(case, runtime)
+    regions = build_boundary_regions(case, mesh)
     conserved = build_initial(case, mesh, runtime)
 
     t_end = case.time.t_end
@@ -82,7 +89,7 @@ def test_sod_solution_stays_physical() -> None:
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
     )
-    final, _ = integrate(conserved, mesh.faces, options, mesh=mesh)
+    final, _ = integrate(conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions)
 
     assert bool((final.q[:, 0] > 0.0).all()), "密度出现非正值"
     prim = IdealGas(gamma=case.physics.gamma).primitive(final)

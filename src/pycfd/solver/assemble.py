@@ -20,11 +20,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 
 from pycfd.mesh.topology import Faces
-from pycfd.solver.flux.hllc import face_states, hllc_flux
+from pycfd.solver.bc import GhostStatesFn
+from pycfd.solver.flux.hllc import face_states as first_order_states
+from pycfd.solver.flux.hllc import hllc_flux
 from pycfd.solver.state import Conserved, Residual
 
 #: 高阶重构：给定当前守恒量，返回**内部面**的左右状态 ``(n_interior, 5)``。
@@ -34,12 +37,26 @@ from pycfd.solver.state import Conserved, Residual
 FaceStatesFn = Callable[[Conserved], "tuple[torch.Tensor, torch.Tensor]"]
 
 
+@dataclass(frozen=True, slots=True)
+class FaceStates:
+    """面状态的来源。字段为 ``None`` 表示走一阶 / 零梯度的缺省路径。
+
+    打包成对象而不是两个平铺参数，是因为 ``assemble`` 的调用方（各 stepper）
+    自身已经占满参数预算，再拆开就会撞上「参数不得超过 6」的复杂度门禁。
+    """
+
+    #: 内部面的高阶重构。
+    interior: FaceStatesFn | None = None
+    #: 边界面的 ghost 状态。
+    ghost: GhostStatesFn | None = None
+
+
 def assemble(
     conserved: Conserved,
     faces: Faces,
     *,
     gamma: float,
-    face_states_fn: FaceStatesFn | None = None,
+    face_states: FaceStates | None = None,
 ) -> Residual:
     """由守恒量与面拓扑装配残差 ``dU/dt``。
 
@@ -64,10 +81,11 @@ def assemble(
     if n_interior:
         owner = faces.owner[:n_interior]
         neighbor = faces.neighbor[:n_interior]
-        if face_states_fn is None:
-            q_left, q_right = face_states(q, owner, neighbor)
+        interior_fn = face_states.interior if face_states is not None else None
+        if interior_fn is None:
+            q_left, q_right = first_order_states(q, owner, neighbor)
         else:
-            q_left, q_right = face_states_fn(conserved)
+            q_left, q_right = interior_fn(conserved)
         flux = hllc_flux(
             q_left,
             q_right,
@@ -80,11 +98,12 @@ def assemble(
 
     if n_faces > n_interior:
         owner_boundary = faces.owner[n_interior:]
-        # 零梯度：外部状态就是 owner 自己。静止均匀流下两侧 p·n 在闭合面积分里
-        # 恰好抵消，因此不会凭空给流场加力（这一条由单测钉住）。
-        q_ghost = q[owner_boundary]
+        ghost_fn = face_states.ghost if face_states is not None else None
+        # ghost_fn 为 None 时走零梯度：外部状态取 owner 的拷贝。静止均匀流下两侧
+        # p·n 在闭合面积分里恰好抵消，因此不会凭空给流场加力（这一条由单测钉住）。
+        q_ghost = q[owner_boundary] if ghost_fn is None else ghost_fn(conserved)
         flux_boundary = hllc_flux(
-            q_ghost,
+            q[owner_boundary],
             q_ghost,
             faces.normal[n_interior:],
             faces.area[n_interior:],

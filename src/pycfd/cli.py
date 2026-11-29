@@ -120,7 +120,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     ``--cfl`` / ``--t-end`` / ``--max-steps`` 三个覆盖项是给调试用的 —— 想先用
     小步长快跑一遍看是否稳定，不必改算例文件。
     """
-    from pycfd.case import build_initial, build_mesh, check_boundaries, load_case
+    from pycfd.case import build_boundary_regions, build_initial, build_mesh, load_case
     from pycfd.core.runtime import Runtime
     from pycfd.postprocess import FieldSelection, write_residual_csv, write_vts
     from pycfd.solver.eos import IdealGas
@@ -129,7 +129,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     case = load_case(args.case)
     runtime = Runtime.from_spec(case.compute.dtype, case.compute.device)
     mesh = build_mesh(case, runtime)
-    check_boundaries(case, mesh)
+    regions = build_boundary_regions(case, mesh)
     conserved = build_initial(case, mesh, runtime)
 
     t_end = args.t_end if args.t_end is not None else case.time.t_end
@@ -149,7 +149,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
     )
-    final, report = integrate(conserved, mesh.faces, options, mesh=mesh)
+    final, report = integrate(conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions)
 
     primitive = IdealGas(gamma=case.physics.gamma).primitive(final)
     vts_path = write_vts(

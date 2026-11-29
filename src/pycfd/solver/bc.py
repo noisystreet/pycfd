@@ -1,0 +1,193 @@
+"""边界条件：ghost 状态构造。
+
+有限体积里边界条件并不需要单独的通量格式 —— 它只是给边界面一个「外部状态」，
+然后走与内部面相同的 HLLC。这样边界与内部的离散保持一致，也不会出现两套通量
+实现彼此漂移。
+
+**M1 实现的类型**：``wall`` / ``symmetry`` / ``inlet`` / ``outlet`` / ``farfield``。
+``periodic`` 未实现 —— 它需要面配对信息，而 ``BoundaryPatch`` 目前只存面号，
+不存「哪张面配哪张面」。这一项留待 2D 算例真正需要时再做。
+
+各类型的 ghost 语义：
+
+- ``wall`` / ``symmetry``：法向速度取反、切向保留（滑移壁）。法向质量通量恰为 0，
+  动量通量只剩压力项。
+- ``inlet``：ghost 直接取给定状态。
+- ``outlet``：密度与速度零梯度外推，只把静压钉到给定值。
+- ``farfield``：法向速度朝内（``u·n < 0``）视为入流，取远场状态；否则零梯度。
+  这是**简化判断** —— 严格做法要按 1D Riemann 不变量区分声波方向，亚声速出口在
+  强逆压梯度下会与严格解有偏差。M1 的算例（Sod、均匀来流）都用不到这个边界。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+import torch
+
+from pycfd.mesh.topology import Faces
+from pycfd.solver.eos import IdealGas
+from pycfd.solver.state import Conserved
+
+#: 边界面 ghost 状态：给定当前守恒量，返回 ``(n_boundary_faces, 5)``。
+GhostStatesFn = Callable[[Conserved], torch.Tensor]
+
+_IMPLEMENTED_KINDS: tuple[str, ...] = ("wall", "symmetry", "inlet", "outlet", "farfield")
+
+#: 需要给定状态的类型。
+_NEED_STATE: frozenset[str] = frozenset({"inlet", "farfield"})
+
+
+@dataclass(frozen=True, slots=True)
+class BoundaryRegion:
+    """一个边界 patch 的数值条件。
+
+    Attributes:
+        kind: 边界类型，须在 ``_IMPLEMENTED_KINDS`` 内。
+        face_index: ``(n_patch_faces,)``，指向 ``Faces`` 的全局面号。
+        state: ``(rho, u, v, w, p)``；``inlet`` / ``farfield`` 必填。
+        pressure: 静压；``outlet`` 必填。
+    """
+
+    kind: str
+    face_index: torch.Tensor
+    state: tuple[float, float, float, float, float] | None = None
+    pressure: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in _IMPLEMENTED_KINDS:
+            raise ValueError(f"未知的边界类型 {self.kind!r}；已实现：{list(_IMPLEMENTED_KINDS)}")
+        if self.kind in _NEED_STATE and self.state is None:
+            raise ValueError(f"{self.kind} 边界必须给出 state")
+        if self.kind == "outlet" and self.pressure is None:
+            raise ValueError("outlet 边界必须给出 pressure")
+
+
+def _pack(rho: torch.Tensor, vel: torch.Tensor, p: torch.Tensor, gamma: float) -> torch.Tensor:
+    """``(rho, vel, p)`` → 守恒量 ``(n, 5)``。"""
+    momentum = rho.unsqueeze(-1) * vel
+    energy = p / (gamma - 1.0) + 0.5 * rho * (vel * vel).sum(dim=-1)
+    return torch.cat([rho.unsqueeze(-1), momentum, energy.unsqueeze(-1)], dim=1)
+
+
+def _reflective(
+    conserved: Conserved, eos: IdealGas, owner: torch.Tensor, normal: torch.Tensor
+) -> torch.Tensor:
+    """滑移壁 / 对称面：法向速度取反，密度与压力保持。
+
+    ``u_ghost = u - 2(u·n)n`` 使 ``(u·n)_ghost = -(u·n)_owner``，于是 HLLC 在
+    界面处的质量通量恰为 0 —— 壁面不传质。
+    """
+    prim = eos.primitive(conserved)
+    velocity = prim.vel[owner]
+    normal_speed = (velocity * normal).sum(dim=-1)
+    mirrored = velocity - 2.0 * normal_speed.unsqueeze(-1) * normal
+    return _pack(prim.rho[owner], mirrored, prim.p[owner], eos.gamma)
+
+
+def _extruded(
+    conserved: Conserved, eos: IdealGas, owner: torch.Tensor, pressure: float
+) -> torch.Tensor:
+    """出口：密度与速度零梯度外推，静压钉到给定值。"""
+    prim = eos.primitive(conserved)
+    pinned = torch.full_like(prim.p[owner], pressure)
+    return _pack(prim.rho[owner], prim.vel[owner], pinned, eos.gamma)
+
+
+def _uniform(
+    conserved: Conserved, state: tuple[float, float, float, float, float], gamma: float
+) -> torch.Tensor:
+    """把给定状态包成 ``(1, 5)``；调用方再 ``expand`` 到该 patch 的面数。"""
+    rho_value, u_value, v_value, w_value, p_value = state
+    q = conserved.q
+    rho = torch.full((1,), rho_value, dtype=q.dtype, device=q.device)
+    vel = torch.tensor([[u_value, v_value, w_value]], dtype=q.dtype, device=q.device)
+    p = torch.full((1,), p_value, dtype=q.dtype, device=q.device)
+    return _pack(rho, vel, p, gamma)
+
+
+def make_ghost_states_fn(
+    regions: Sequence[BoundaryRegion],
+    faces: Faces,
+    gamma: float,
+) -> GhostStatesFn:
+    """把各 patch 的条件合成「当前状态 → 边界面 ghost 状态」函数。
+
+    Args:
+        regions: 覆盖**全部**边界面且互不重叠的 patch 条件。
+        faces: 面拓扑，须满足「内部面在前」。
+        gamma: 比热比。
+
+    Returns:
+        返回 ``(n_boundary_faces, 5)``，顺序与 ``faces.owner[n_interior:]`` 一致。
+
+    Raises:
+        ValueError: 某个 region 引用了非边界面，或边界面未被完全覆盖。
+    """
+    n_interior = faces.n_interior
+    n_faces = len(faces)
+    n_boundary = n_faces - n_interior
+
+    # 全局面号 → 边界面子集内的槽位；非边界面填 -1 以便校验
+    slot = torch.full((n_faces,), -1, dtype=torch.long, device=faces.owner.device)
+    slot[n_interior:] = torch.arange(n_boundary, device=faces.owner.device)
+
+    covered = torch.zeros(n_boundary, dtype=torch.bool, device=faces.owner.device)
+    prepared: list[tuple[torch.Tensor, BoundaryRegion, torch.Tensor, torch.Tensor]] = []
+    for region in regions:
+        local = slot[region.face_index]
+        if bool((local < 0).any()):
+            raise ValueError(f"boundary region（kind={region.kind}）引用了非边界面")
+        covered[local] = True
+        prepared.append(
+            (
+                local,
+                region,
+                faces.owner[region.face_index],
+                faces.normal[region.face_index],
+            )
+        )
+
+    if n_boundary and not bool(covered.all()):
+        missing = int((~covered).sum().item())
+        raise ValueError(f"有 {missing} 张边界面没有对应的 boundary region")
+
+    eos = IdealGas(gamma=gamma)
+
+    def ghost_states(conserved: Conserved) -> torch.Tensor:
+        out = torch.zeros(
+            (n_boundary, conserved.q.shape[1]),
+            dtype=conserved.q.dtype,
+            device=conserved.q.device,
+        )
+        for local, region, owner, normal in prepared:
+            out[local] = _ghost_for(region, conserved, eos, owner, normal)
+        return out
+
+    return ghost_states
+
+
+def _ghost_for(
+    region: BoundaryRegion,
+    conserved: Conserved,
+    eos: IdealGas,
+    owner: torch.Tensor,
+    normal: torch.Tensor,
+) -> torch.Tensor:
+    """按类型算一个 patch 的 ghost 状态。"""
+    if region.kind in ("wall", "symmetry"):
+        return _reflective(conserved, eos, owner, normal)
+    if region.kind == "outlet":
+        assert region.pressure is not None  # __post_init__ 已校验
+        return _extruded(conserved, eos, owner, region.pressure)
+
+    assert region.state is not None  # __post_init__ 已校验
+    uniform = _uniform(conserved, region.state, eos.gamma).expand(owner.shape[0], -1)
+    if region.kind == "inlet":
+        return uniform
+
+    # farfield：法向速度朝内是入流，取远场；朝外是出流，零梯度
+    prim = eos.primitive(conserved)
+    incoming = ((prim.vel[owner] * normal).sum(dim=-1) < 0.0).unsqueeze(-1)
+    return torch.where(incoming, uniform, conserved.q[owner])

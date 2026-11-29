@@ -26,7 +26,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tests"))
 
-from pycfd.case import build_initial, build_mesh, check_boundaries, load_case  # noqa: E402
+from pycfd.case import build_boundary_regions, build_initial, build_mesh, load_case  # noqa: E402
 from pycfd.core.runtime import Runtime  # noqa: E402
 from pycfd.solver.eos import IdealGas  # noqa: E402
 from pycfd.solver.time.integrate import IntegrateOptions, integrate  # noqa: E402
@@ -40,7 +40,7 @@ def main() -> int:
     case = load_case(CASE_PATH)
     runtime = Runtime.from_spec(case.compute.dtype, case.compute.device)
     mesh = build_mesh(case, runtime)
-    check_boundaries(case, mesh)
+    regions = build_boundary_regions(case, mesh)
     conserved = build_initial(case, mesh, runtime)
 
     t_end = case.time.t_end
@@ -56,7 +56,9 @@ def main() -> int:
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
     )
-    final, report = integrate(conserved, mesh.faces, options, mesh=mesh)
+    final, report = integrate(
+        conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions
+    )
 
     primitive = IdealGas(gamma=case.physics.gamma).primitive(final)
     x = mesh.cells.center[:, 0].cpu().numpy()

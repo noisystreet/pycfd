@@ -1,0 +1,153 @@
+"""边界条件 ghost 状态的测试。
+
+不测「算出来的场对不对」（那是端到端的事），只测每种边界给出的外部状态
+是否满足它该有的性质：
+
+- ``wall`` / ``symmetry``：法向速度取反（这直接决定壁面不传质）
+- ``inlet``：ghost 就是给定状态
+- ``outlet``：静压被钉到给定值
+- ``farfield``：按法向流动方向在「远场」与「零梯度」之间切换
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from pycfd.core.runtime import DEFAULT_RUNTIME
+from pycfd.mesh.loaders import build_structured
+from pycfd.mesh.structured import StructuredMesh
+from pycfd.solver.bc import BoundaryRegion, make_ghost_states_fn
+from pycfd.solver.eos import IdealGas
+from pycfd.solver.state import Conserved, Primitive
+
+_GAMMA = 1.4
+
+
+def _setup(*, rho: float = 1.0, u: float = 0.0, p: float = 1.0) -> tuple[StructuredMesh, Conserved]:
+    """4 单元 1D 网格 + 均匀流场。"""
+    mesh = build_structured((4,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    n = len(mesh.cells)
+    prim = Primitive(
+        rho=DEFAULT_RUNTIME.tensor([rho] * n),
+        vel=DEFAULT_RUNTIME.tensor([[u, 0.0, 0.0] for _ in range(n)]),
+        p=DEFAULT_RUNTIME.tensor([p] * n),
+        T=DEFAULT_RUNTIME.tensor([1.0] * n),
+    )
+    conserved = IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, mesh.cells.volume)
+    return mesh, conserved
+
+
+def _all_patches(mesh: StructuredMesh, kind: str, **kwargs: object) -> tuple[BoundaryRegion, ...]:
+    """给每个 patch 都配一份同类型条件 —— make_ghost_states_fn 要求全覆盖。"""
+    return tuple(
+        BoundaryRegion(kind=kind, face_index=patch.face_index, **kwargs)  # type: ignore[arg-type]
+        for patch in mesh.patches
+    )
+
+
+def _ghost(
+    mesh: StructuredMesh, conserved: Conserved, regions: tuple[BoundaryRegion, ...]
+) -> torch.Tensor:
+    return make_ghost_states_fn(regions, mesh.faces, _GAMMA)(conserved)
+
+
+def test_wall_mirrors_normal_velocity() -> None:
+    """壁面 ghost 的法向速度必须是法向速度的相反数。
+
+    ``(u·n)_ghost = -(u·n)_owner`` 使界面处质量通量恰为 0 —— 壁面不传质。
+    均匀来流 u=1 时，x 方向两面得到 -1，退化方向两面法向速度本就是 0。
+    """
+    mesh, conserved = _setup(u=1.0)
+    ghost = _ghost(mesh, conserved, _all_patches(mesh, "wall"))
+
+    eos = IdealGas(gamma=_GAMMA)
+    prim = eos.primitive(conserved)
+    n_interior = mesh.faces.n_interior
+    owner = mesh.faces.owner[n_interior:]
+    normal = mesh.faces.normal[n_interior:]
+
+    rho_ghost = ghost[:, 0]
+    vel_ghost = ghost[:, 1:4] / rho_ghost.unsqueeze(-1)
+    speed_ghost = (vel_ghost * normal).sum(dim=-1)
+    speed_owner = (prim.vel[owner] * normal).sum(dim=-1)
+
+    assert torch.allclose(speed_ghost, -speed_owner, atol=1e-12)
+    assert torch.allclose(rho_ghost, prim.rho[owner], atol=1e-12)
+
+
+def test_wall_keeps_pressure() -> None:
+    """壁面不改压力 —— 否则会在壁面凭空产生一个压力阶跃。"""
+    mesh, conserved = _setup(p=2.0)
+    ghost = _ghost(mesh, conserved, _all_patches(mesh, "wall"))
+
+    eos = IdealGas(gamma=_GAMMA)
+    prim = eos.primitive(conserved)
+    owner = mesh.faces.owner[mesh.faces.n_interior :]
+    pressure = eos.pressure(ghost)
+    assert torch.allclose(pressure, prim.p[owner], atol=1e-12)
+
+
+def test_inlet_uses_given_state() -> None:
+    mesh, conserved = _setup()
+    ghost = _ghost(mesh, conserved, _all_patches(mesh, "inlet", state=(2.0, 0.5, 0.0, 0.0, 3.0)))
+
+    eos = IdealGas(gamma=_GAMMA)
+    assert torch.allclose(ghost[:, 0], torch.full_like(ghost[:, 0], 2.0), atol=1e-12)
+    pressure = eos.pressure(ghost)
+    assert torch.allclose(pressure, torch.full_like(pressure, 3.0), atol=1e-12)
+
+
+def test_outlet_pins_pressure() -> None:
+    """出口只钉压力，密度与速度零梯度外推。"""
+    mesh, conserved = _setup(p=1.0)
+    ghost = _ghost(mesh, conserved, _all_patches(mesh, "outlet", pressure=0.5))
+
+    eos = IdealGas(gamma=_GAMMA)
+    prim = eos.primitive(conserved)
+    owner = mesh.faces.owner[mesh.faces.n_interior :]
+    pressure = eos.pressure(ghost)
+    assert torch.allclose(pressure, torch.full_like(pressure, 0.5), atol=1e-12)
+    assert torch.allclose(ghost[:, 0], prim.rho[owner], atol=1e-12)
+
+
+def test_farfield_switches_on_flow_direction() -> None:
+    """法向朝内取远场，朝外取零梯度。u=1 时 x_min 入流、x_max 出流。"""
+    mesh, conserved = _setup(u=1.0)
+    far_state = (0.5, 0.0, 0.0, 0.0, 0.5)
+    ghost = _ghost(mesh, conserved, _all_patches(mesh, "farfield", state=far_state))
+
+    eos = IdealGas(gamma=_GAMMA)
+    prim = eos.primitive(conserved)
+    n_interior = mesh.faces.n_interior
+    owner = mesh.faces.owner[n_interior:]
+    normal = mesh.faces.normal[n_interior:]
+    incoming = (prim.vel[owner] * normal).sum(dim=-1) < 0.0
+
+    assert bool(incoming.any()), "构造的流场应当存在入流面"
+    assert bool((~incoming).any()), "构造的流场应当存在出流面"
+    assert torch.allclose(ghost[incoming, 0], torch.full_like(ghost[incoming, 0], 0.5), atol=1e-12)
+    assert torch.allclose(ghost[~incoming, 0], prim.rho[owner[~incoming]], atol=1e-12)
+
+
+def test_uncovered_boundary_face_is_rejected() -> None:
+    """少给一个 patch 必须报错 —— 否则那些面的 ghost 会是全零。"""
+    mesh, _ = _setup()
+    partial = _all_patches(mesh, "outlet", pressure=1.0)[:1]
+
+    with pytest.raises(ValueError, match="没有对应的 boundary region"):
+        make_ghost_states_fn(partial, mesh.faces, _GAMMA)
+
+
+def test_unknown_kind_is_rejected() -> None:
+    mesh, _ = _setup()
+    with pytest.raises(ValueError, match="未知的边界类型"):
+        BoundaryRegion(kind="periodic", face_index=mesh.patches[0].face_index)
+
+
+def test_missing_required_field_is_rejected() -> None:
+    mesh, _ = _setup()
+    with pytest.raises(ValueError, match="必须给出 state"):
+        BoundaryRegion(kind="inlet", face_index=mesh.patches[0].face_index)
+    with pytest.raises(ValueError, match="必须给出 pressure"):
+        BoundaryRegion(kind="outlet", face_index=mesh.patches[0].face_index)
