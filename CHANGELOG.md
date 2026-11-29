@@ -7,6 +7,41 @@
 
 ## [Unreleased]
 
+### Added（`wall_no_slip` 无滑移壁，壁面摩擦首次存在）
+
+`TODO.md` 的 T1。此前 `viscous_flux` 在边界面上把法向导数置零，等价于零梯度 ghost ——
+用它算 Couette，**壁面摩擦恒为零**，而计算结果看起来"跑完了"。这是放开 `navier_stokes`
+的前置条件。
+
+**两种壁面是两种物理条件，不是一个开关：**
+
+| | `wall`（滑移） | `wall_no_slip`（无滑移） |
+|---|---|---|
+| ghost 速度 | `u − 2(u·n)n`，只反法向 | `−u`，全分量取反 |
+| 面心速度 | 只有法向为 0 | **恰为 0** |
+| 切向速度的法向差商 | 0 | `−2u_c/d` ≠ 0 |
+| 壁面剪应力 | 恒为 0 | 非零 |
+
+Euler 继续用 `wall`（无粘时不存在切向应力，约束切向速度会凭空造摩擦）；NS 必须用
+`wall_no_slip`。温度按**绝热**（零梯度）处理，等温壁（`T_wall`）未实现。
+
+**`viscous_flux` 新增 `ghost` 参数**：给出时边界面改用 ghost 与 owner 的真实法向差商
+（ghost 单元中心按面镜像，法向距离是「面心到 owner 中心」的两倍）；不给则维持原行为。
+两者差别就是"有没有摩擦"，所以对照也写成了测试。
+
+**测试**（+9 条）：
+
+- `bc`：`test_no_slip_mirrors_all_velocity_components`、`test_no_slip_face_velocity_is_zero`、
+  `test_no_slip_keeps_density_and_pressure`、`test_no_slip_mass_flux_is_zero`。
+- `viscous`：`test_no_slip_ghost_produces_wall_friction` —— 均匀流 + 双壁面，剪应力精确等于
+  `mu·2u_c/d`；`test_without_ghost_wall_friction_is_missing` 作对照。
+
+**实测推翻了一个先验**：我原以为两张壁面的通量应随法向反号，实际**同号**。它们都在阻滞
+同向流动，都是阻力；"流出为正"口径下同号才对。测试第一次跑就否掉了我的期望公式。
+
+**顺带修文档**：CASE_FORMAT §7 原先把 `wall` 写成「无滑移绝热壁」，与实现（滑移）矛盾，
+已改正并补上两种壁面的对照表。
+
 ### Docs（新增 `docs/TODO.md`：粘性链路的剩余接线）
 
 把「Sutherland / `[physics]` 字段 / `viscous_flux` 三块零件已就位但互不连接」这件事写成

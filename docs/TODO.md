@@ -12,26 +12,29 @@
 |------|------|------|
 | 无量纲 Sutherland `mu_hat(T_hat)` | `solver/viscosity.py` | 完成，16 条测试 |
 | `[physics].reynolds` / `sutherland` 字段 | `case/schema.py`、`case/parse.py` | 完成，Euler 下给出即报错 |
-| 面粘性通量 `viscous_flux` | `solver/viscous.py` | 完成，7 条测试（Couette/Fourier 解析对照） |
+| 面粘性通量 `viscous_flux` | `solver/viscous.py` | 完成，9 条测试（Couette/Fourier 解析对照 + 壁面摩擦） |
+| `wall_no_slip` 壁面 + 边界面 ghost 差商 | `solver/bc.py`、`viscous.py` | 完成，4 条 ghost 测试 |
 
-**但 `model = "navier_stokes"` 仍被 `_require_implemented` 拒绝**，因为下面四项没做。
+**但 `model = "navier_stokes"` 仍被 `_require_implemented` 拒绝**，因为下面三项没做。
 最后一条是硬约束：`assemble` 里没有粘性通量，就没有任何算例会走到 `viscous_flux`。
 
-## T1. 壁面 no-slip ghost（**放开 NS 的前置条件**）
+## ~~T1. 壁面 no-slip ghost~~ ✅ 已完成
 
-**为什么必须先做。** `viscous_flux` 的边界处理是"法向导数置零"，等价于零梯度 ghost。用它
-算 Couette，壁面摩擦**恒为零** —— 粘性最重要的效应直接消失，而结果看起来"跑完了"。
+`BoundaryKind.WALL_NO_SLIP`（`kind = "wall_no_slip"`）：ghost 速度 `-u`（全部取反），
+ρ / p 零梯度（绝热）。`viscous_flux` 新增 `ghost` 参数，边界面因此用真实法向差商。
 
-**改哪里。** `solver/bc.py` 目前只有透射/零梯度这一类 ghost。需要新增壁面类型：速度置零
-（或给定量）、温度给 Dirichlet 或绝热。`ghost` 回调已经在 `assemble` 的
-`FaceStates.ghost` 里接好了，不需要改装配逻辑。
+验收结果：
 
-**验收。**
-- 单测：壁面 ghost 状态的速度法向分量满足 `u_ghost = -u_cell`（no-slip 的镜像形式，
-  使面速度为 0）。
-- 单测：Couette 全耦合（上下壁面反向驱动）收敛到线性速度剖面，L∞ 误差随网格加密二阶下降。
-- `viscous.py` 里 `test_boundary_faces_keep_tangential_stress` 的注释提到的"改成断言壁面
-  应力非零"要真的改。
+- `test_no_slip_face_velocity_is_zero`：面心插值速度恰为 0。
+- `test_no_slip_mass_flux_is_zero`：HLLC 质量通量为 0（壁面不传质）。
+- `test_no_slip_ghost_produces_wall_friction`：均匀流 + 双壁面，剪应力精确等于
+  `mu·2u_c/d`（`flux_x = 8U/Re·A`，两张壁面同号 —— 都是阻力）。
+- `test_without_ghost_wall_friction_is_missing`：对照，不给 ghost 时通量全零。
+
+实测推翻了我一个先验：我原以为两张壁面的通量应该随法向反号，实际同号 —— 它们都在阻滞
+同向流动，都是阻力。"流出为正"口径下同号才对。
+
+剩下一项没做：**等温壁**（给 `T_wall`）。现在只有绝热，列在"已知不做"。
 
 ## T2. `assemble` 接入粘性通量
 

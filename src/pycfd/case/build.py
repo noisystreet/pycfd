@@ -41,6 +41,7 @@ _ACTIVE_AXES: dict[int, tuple[str, ...]] = {
 #: ``BoundaryPatch`` 只存面号、不存「哪张面配哪张面」，待 2D 算例真正需要时再做。
 _M1_SUPPORTED: tuple[BoundaryKind, ...] = (
     BoundaryKind.WALL,
+    BoundaryKind.WALL_NO_SLIP,
     BoundaryKind.SYMMETRY,
     BoundaryKind.INLET,
     BoundaryKind.OUTLET,

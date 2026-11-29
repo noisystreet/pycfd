@@ -18,7 +18,9 @@ import torch
 from pycfd.core.runtime import DEFAULT_RUNTIME
 from pycfd.mesh.loaders import build_structured
 from pycfd.mesh.structured import StructuredMesh
-from pycfd.solver.state import Primitive
+from pycfd.solver.bc import BoundaryRegion, make_ghost_states_fn
+from pycfd.solver.eos import IdealGas
+from pycfd.solver.state import Conserved, Primitive
 from pycfd.solver.viscosity import SUTHERLAND_AIR, Sutherland
 from pycfd.solver.viscous import ViscousModel, viscous_flux
 
@@ -60,6 +62,34 @@ def _upward_faces(mesh: StructuredMesh) -> torch.Tensor:
     """法向 ``(0, 1, 0)`` 的**内部**面掩码。"""
     n_interior = mesh.faces.n_interior
     return mesh.faces.normal[:n_interior, 1] > 0.5
+
+
+def _uniform_stream(mesh: StructuredMesh, speed: float) -> Primitive:
+    """全场均匀速度 ``u = (speed, 0, 0)``、温度 1 的原始量。
+
+    均匀场是关键：内部面没有任何梯度，所以只要看到非零通量，它就一定来自壁面 ghost。
+    """
+    y = mesh.cells.center[:, 1]
+    zero = torch.zeros_like(y)
+    return Primitive(
+        rho=torch.ones_like(y),
+        vel=torch.stack([torch.full_like(y, speed), zero, zero], dim=1),
+        p=torch.ones_like(y) / _GAMMA,
+        T=torch.ones_like(y),
+    )
+
+
+def _no_slip_ghost(mesh: StructuredMesh, prim: Primitive) -> Primitive:
+    """用 ``bc`` 的无滑移壁构造边界面 ghost 原始量（全部 patch 都设为壁面）。"""
+    eos = IdealGas(gamma=_GAMMA)
+    conserved = eos.conserved_from_primitive(prim, mesh.cells.volume)
+    regions = tuple(
+        BoundaryRegion(kind="wall_no_slip", face_index=patch.face_index) for patch in mesh.patches
+    )
+    ghost_q = make_ghost_states_fn(regions, mesh.faces, _GAMMA)(conserved)
+    # volume 只是 Conserved 的必填字段；这里只借它转成 Primitive，不与物理体积有关。
+    placeholder = torch.ones(ghost_q.shape[0], dtype=ghost_q.dtype, device=ghost_q.device)
+    return eos.primitive(Conserved(q=ghost_q, volume=placeholder))
 
 
 def test_uniform_field_gives_zero_flux() -> None:
@@ -181,3 +211,47 @@ def test_momentum_and_energy_shapes_and_dtype() -> None:
     assert flux.shape == (len(mesh.faces), 5)
     assert flux.dtype == prim.rho.dtype
     assert flux.device == prim.rho.device
+
+
+def test_no_slip_ghost_produces_wall_friction() -> None:
+    """有 no-slip ghost 时，壁面剪应力精确等于 ``mu * 2*u_c/d``。
+
+    均匀流 ``u = (U,0,0)`` 的内部面没有任何梯度，所以通量全部来自壁面。对 y 法向的两张
+    壁面，法向距离是单元中心到面心距离的两倍（``2*0.125 = 0.25``），故
+
+        du/dn = (-U - U)/0.25 = -8U
+
+    注意两张壁面的通量**同号**（都是 ``+8U/Re*A``）：y=0 壁的法向朝内、y=1 壁朝外，
+    但两者都在阻滞 ``+x`` 方向的流动，所以对流体都是阻力。"流出为正"的口径下阻力表现为
+    ``flux_x > 0``，符号一致才是对的 —— 一开始我按 ``n_y`` 乘了一次，实测立刻否掉。
+    """
+    speed = 2.0
+    mesh = _mesh()
+    prim = _uniform_stream(mesh, speed)
+    ghost = _no_slip_ghost(mesh, prim)
+    faces = mesh.faces
+    n_interior = faces.n_interior
+
+    flux = viscous_flux(prim, faces, mesh.cells, _model(), ghost=ghost)
+
+    # 内部面必须是零：均匀场没有梯度，通量只可能来自壁面。
+    assert torch.allclose(flux[:n_interior], torch.zeros_like(flux[:n_interior]), atol=1e-14)
+    # 两张 y 壁面的阻力同号：flux_x = +8*U/Re*A
+    is_y = faces.normal[n_interior:, 1].abs() > 0.5
+    boundary = flux[n_interior:]
+    expected = 8.0 * speed / _RE * faces.area[n_interior:][is_y]
+    assert torch.allclose(boundary[is_y, 1], expected, rtol=1e-10, atol=1e-12)
+
+
+def test_without_ghost_wall_friction_is_missing() -> None:
+    """对照：不给 ghost 时壁面剪应力为零 —— 这就是必须做 no-slip ghost 的理由。
+
+    同一均匀流、同一网格，只差 ``ghost`` 参数：有它时壁面有摩擦，没它时通量全零。
+    把这个对比写成测试，是为了让「忘了传 ghost」这种接线错误有一个确定的失败信号。
+    """
+    mesh = _mesh()
+    prim = _uniform_stream(mesh, 2.0)
+
+    without = viscous_flux(prim, mesh.faces, mesh.cells, _model())
+
+    assert torch.allclose(without, torch.zeros_like(without), atol=1e-14)

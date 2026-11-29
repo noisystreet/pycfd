@@ -151,3 +151,72 @@ def test_missing_required_field_is_rejected() -> None:
         BoundaryRegion(kind="inlet", face_index=mesh.patches[0].face_index)
     with pytest.raises(ValueError, match="必须给出 pressure"):
         BoundaryRegion(kind="outlet", face_index=mesh.patches[0].face_index)
+
+
+def test_no_slip_mirrors_all_velocity_components() -> None:
+    """无滑移壁：**全部**速度分量取反，不只是法向。
+
+    这条与 ``test_wall_mirrors_normal_velocity`` 成对存在：滑移壁只反法向，切向照抄；
+    无滑移壁连切向也反。差别就是「有没有摩擦」。
+    """
+    mesh, conserved = _setup(u=1.0)
+    ghost = _ghost(mesh, conserved, _all_patches(mesh, "wall_no_slip"))
+
+    eos = IdealGas(gamma=_GAMMA)
+    prim = eos.primitive(conserved)
+    n_interior = mesh.faces.n_interior
+    owner = mesh.faces.owner[n_interior:]
+
+    vel_ghost = ghost[:, 1:4] / ghost[:, 0].unsqueeze(-1)
+
+    assert torch.allclose(vel_ghost, -prim.vel[owner], atol=1e-12)
+
+
+def test_no_slip_face_velocity_is_zero() -> None:
+    """面心插值速度恰为 0 —— 这才是「无滑移」的定义，也是壁面剪应力的来源。"""
+    mesh, conserved = _setup(u=0.7)
+    ghost = _ghost(mesh, conserved, _all_patches(mesh, "wall_no_slip"))
+
+    eos = IdealGas(gamma=_GAMMA)
+    prim = eos.primitive(conserved)
+    n_interior = mesh.faces.n_interior
+    owner = mesh.faces.owner[n_interior:]
+
+    vel_ghost = ghost[:, 1:4] / ghost[:, 0].unsqueeze(-1)
+    face_velocity = 0.5 * (prim.vel[owner] + vel_ghost)
+
+    assert torch.allclose(face_velocity, torch.zeros_like(face_velocity), atol=1e-12)
+
+
+def test_no_slip_keeps_density_and_pressure() -> None:
+    """无滑移壁（绝热）不改密度与压力 —— 否则会在壁面凭空产生阶跃。"""
+    mesh, conserved = _setup(rho=1.3, p=0.8)
+    ghost = _ghost(mesh, conserved, _all_patches(mesh, "wall_no_slip"))
+
+    eos = IdealGas(gamma=_GAMMA)
+    prim = eos.primitive(conserved)
+    n_interior = mesh.faces.n_interior
+    owner = mesh.faces.owner[n_interior:]
+
+    assert torch.allclose(ghost[:, 0], prim.rho[owner], atol=1e-12)
+    pressure_ghost = eos.pressure(ghost)
+    assert torch.allclose(pressure_ghost, prim.p[owner], atol=1e-12)
+
+
+def test_no_slip_mass_flux_is_zero() -> None:
+    """面速度为 0 ⇒ HLLC 质量通量为 0：无滑移壁同样不传质。"""
+    from pycfd.solver.flux.hllc import hllc_flux
+
+    mesh, conserved = _setup(u=0.9)
+    ghost = _ghost(mesh, conserved, _all_patches(mesh, "wall_no_slip"))
+    n_interior = mesh.faces.n_interior
+
+    flux = hllc_flux(
+        conserved.q[mesh.faces.owner[n_interior:]],
+        ghost,
+        mesh.faces.normal[n_interior:],
+        mesh.faces.area[n_interior:],
+        gamma=_GAMMA,
+    )
+
+    assert torch.allclose(flux[:, 0], torch.zeros_like(flux[:, 0]), atol=1e-12)

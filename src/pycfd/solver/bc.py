@@ -12,6 +12,9 @@
 
 - ``wall`` / ``symmetry``：法向速度取反、切向保留（滑移壁）。法向质量通量恰为 0，
   动量通量只剩压力项。
+- ``wall_no_slip``：**全部**速度分量取反（无滑移壁），面心插值速度恰为 0。密度与压力
+  零梯度（绝热）。这是 NS 粘性通量能算出壁面剪应的前提 —— 用滑移壁算 Couette，壁面
+  摩擦恒为零。等温壁（给 ``T_wall``）尚未实现。
 - ``inlet``：ghost 直接取给定状态。
 - ``outlet``：密度与速度零梯度外推，只把静压钉到给定值。
 - ``farfield``：法向速度朝内（``u·n < 0``）视为入流，取远场状态；否则零梯度。
@@ -33,7 +36,14 @@ from pycfd.solver.state import Conserved
 #: 边界面 ghost 状态：给定当前守恒量，返回 ``(n_boundary_faces, 5)``。
 GhostStatesFn = Callable[[Conserved], torch.Tensor]
 
-_IMPLEMENTED_KINDS: tuple[str, ...] = ("wall", "symmetry", "inlet", "outlet", "farfield")
+_IMPLEMENTED_KINDS: tuple[str, ...] = (
+    "wall",
+    "wall_no_slip",
+    "symmetry",
+    "inlet",
+    "outlet",
+    "farfield",
+)
 
 #: 需要给定状态的类型。
 _NEED_STATE: frozenset[str] = frozenset({"inlet", "farfield"})
@@ -84,6 +94,22 @@ def _reflective(
     normal_speed = (velocity * normal).sum(dim=-1)
     mirrored = velocity - 2.0 * normal_speed.unsqueeze(-1) * normal
     return _pack(prim.rho[owner], mirrored, prim.p[owner], eos.gamma)
+
+
+def _no_slip(conserved: Conserved, eos: IdealGas, owner: torch.Tensor) -> torch.Tensor:
+    """无滑移壁（绝热）：**全部**速度分量取反，密度与压力零梯度。
+
+    ``u_ghost = -u_owner`` 让面心插值速度恰为 0：``(u_c + u_ghost)/2 = 0``。于是面法向
+    差商 ``(u_ghost - u_c)/d = -2u_c/d`` **不为零** —— 壁面剪应力因此存在。
+
+    与 :func:`_reflective` 的差别只有一处，但后果完全不同：滑移壁只反法向分量，切向
+    分量照抄，所以切向速度的法向差商为零，无摩擦。
+
+    温度按绝热处理（零梯度）→ 面热流为零。等温壁需要给定 ``T_wall`` 并按其定压力，
+    属独立议题（见 docs/TODO.md）。
+    """
+    prim = eos.primitive(conserved)
+    return _pack(prim.rho[owner], -prim.vel[owner], prim.p[owner], eos.gamma)
 
 
 def _extruded(
@@ -176,6 +202,8 @@ def _ghost_for(
     normal: torch.Tensor,
 ) -> torch.Tensor:
     """按类型算一个 patch 的 ghost 状态。"""
+    if region.kind == "wall_no_slip":
+        return _no_slip(conserved, eos, owner)
     if region.kind in ("wall", "symmetry"):
         return _reflective(conserved, eos, owner, normal)
     if region.kind == "outlet":

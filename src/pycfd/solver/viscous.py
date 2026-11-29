@@ -102,6 +102,7 @@ def viscous_flux(
     cells: Cells,
     model: ViscousModel,
     *,
+    ghost: Primitive | None = None,
     gradient_method: str = "green_gauss",
 ) -> torch.Tensor:
     """面粘性通量，``(n_faces, N_VARS)``，**已乘面积**，沿 ``+n``（owner → neighbor）。
@@ -111,6 +112,10 @@ def viscous_flux(
         faces: 面拓扑，须满足「内部面在前」。
         cells: 单元几何（体积与中心）。
         model: 粘性参数。
+        ghost: 边界面外侧的原始量（``(n_boundary_faces,)``，顺序同
+            ``faces.owner[n_interior:]``）。给出时边界面用**真实法向差商**
+            ``(phi_ghost - phi_owner)/d``，无滑移壁因此产生剪应力；不给时边界面退回
+            「法向导数置零」（无摩擦）。这是 ``wall`` 与 ``wall_no_slip`` 的分水岭。
         gradient_method: 传给 :func:`cell_gradient` 的算子名。
 
     Returns:
@@ -119,9 +124,9 @@ def viscous_flux(
         直接与 :func:`pycfd.solver.assemble.assemble` 里的 HLLC 通量**相加**即得总通量。
 
     Note:
-        边界面（``neighbor == -1``）用 owner 单元梯度外推、法向导数置零：法向应力为零、
-        切向应力保留。这与 ``assemble`` 的零梯度 ghost 自洽，但**不适用于壁面**
-        （见模块文档局限 2）。
+        边界面（``neighbor == -1``）在没有 ``ghost`` 时用 owner 单元梯度外推、法向导数
+        置零（无摩擦）；给了 ``ghost`` 则改用 ghost 与 owner 之间的差商，壁面摩擦恢复。
+        ghost 单元中心按面镜像取，故法向距离是「面心到 owner 中心」的两倍。
     """
     grad_vel = cell_gradient(prim.vel, faces, cells, method=gradient_method)
     grad_temperature = cell_gradient(
@@ -140,12 +145,16 @@ def viscous_flux(
     # 闭合面积分只积到一半，线性场的梯度被压成 1/2（实测 1.76 → 0.88）。这个误差会
     # 经插值污染**相邻内部面**的应力，而内部面才是主体。法向差商 (u_R-u_L)/(Δ·n)
     # 对线性场是精确的，替换后 Couette 应力处处解析可对。
+    ghost_velocity = None if ghost is None else ghost.vel
+    ghost_temperature = None if ghost is None else ghost.T.unsqueeze(1)
     grad_vel_face = _set_normal_derivative(
-        grad_vel_face, _normal_difference(prim.vel, faces, cells), faces.normal
+        grad_vel_face,
+        _normal_difference(prim.vel, faces, cells, ghost=ghost_velocity),
+        faces.normal,
     )
     grad_temperature_face = _set_normal_derivative(
         grad_temperature_face,
-        _normal_difference(prim.T.unsqueeze(1), faces, cells).squeeze(-1),
+        _normal_difference(prim.T.unsqueeze(1), faces, cells, ghost=ghost_temperature).squeeze(-1),
         faces.normal,
     )
 
@@ -166,15 +175,32 @@ def viscous_flux(
     return flux
 
 
-def _normal_difference(field: torch.Tensor, faces: Faces, cells: Cells) -> torch.Tensor:
+def _normal_difference(
+    field: torch.Tensor,
+    faces: Faces,
+    cells: Cells,
+    *,
+    ghost: torch.Tensor | None = None,
+) -> torch.Tensor:
     """面法向差商 ``(phi_R - phi_L)/(Δ·n)``，与面数同序。
 
-    对线性场 ``phi`` 精确。边界面取 **0**：零梯度 ghost 意味着 ``phi_ghost = phi_c``，
-    分子为零 —— 与 ``assemble`` 的边界语义一致。
+    对线性场 ``phi`` 精确。边界面分两种：给了 ``ghost`` 时用 ghost 与 owner 的差商
+    （ghost 单元中心按面镜像，故法向距离是「面心到 owner 中心」的两倍）；不给时取 **0**，
+    即零梯度 ghost 语义（分子为零）。
     """
     n_interior = faces.n_interior
     flat = field.reshape(field.shape[0], -1)
     out = torch.zeros((len(faces), flat.shape[1]), dtype=field.dtype, device=field.device)
+    if ghost is not None:
+        owner_boundary = faces.owner[n_interior:]
+        face_center = faces.center[n_interior:]
+        boundary_normal = faces.normal[n_interior:]
+        distance = 2.0 * ((face_center - cells.center[owner_boundary]) * boundary_normal).sum(
+            dim=-1
+        )
+        safe_distance = torch.where(distance.abs() > 0.0, distance, torch.ones_like(distance))
+        ghost_flat = ghost.reshape(ghost.shape[0], -1)
+        out[n_interior:] = (ghost_flat - flat[owner_boundary]) / safe_distance.unsqueeze(1)
     if n_interior:
         owner = faces.owner[:n_interior]
         neighbor = faces.neighbor[:n_interior]

@@ -19,9 +19,17 @@ class BoundaryKind(StrEnum):
 
     继承 ``StrEnum`` 是为了 TOML 里写 ``"wall"`` 就能直接比较，
     不必在 case 层维护一张字符串到枚举的映射表。
+
+    ``wall`` 与 ``wall_no_slip`` 是**两种不同的物理条件**，不是一个带开关的：
+
+    - ``wall``：只约束法向速度（滑移壁）。Euler 方程的正确边界 —— 无粘时不存在切向
+      应力，约束切向速度反而会凭空产生摩擦。
+    - ``wall_no_slip``：约束全部速度分量（无滑移壁）。NS 方程用 —— 粘性通量需要壁面
+      速度为零，才能算出非零的壁面剪应力。
     """
 
     WALL = "wall"
+    WALL_NO_SLIP = "wall_no_slip"
     FARFIELD = "farfield"
     INLET = "inlet"
     OUTLET = "outlet"
