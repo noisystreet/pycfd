@@ -25,10 +25,8 @@ from __future__ import annotations
 
 import torch
 
-from pycfd.mesh.topology import Faces
-from pycfd.solver.assemble import FaceStates, assemble
+from pycfd.solver.operator import SpatialOperator
 from pycfd.solver.state import Conserved, Residual
-from pycfd.solver.viscous import ViscousOperator
 
 
 def _shifted(base: Conserved, increment: torch.Tensor, factor: float) -> Conserved:
@@ -38,23 +36,18 @@ def _shifted(base: Conserved, increment: torch.Tensor, factor: float) -> Conserv
 
 def rk4_step(
     conserved: Conserved,
-    faces: Faces,
+    operator: SpatialOperator,
     *,
-    gamma: float,
     dt: float,
-    face_states: FaceStates | None = None,
-    viscous: ViscousOperator | None = None,
 ) -> tuple[Conserved, Residual]:
     """推进一个 RK4 步。
 
     Args:
         conserved: 当前守恒量（无量纲）。
-        faces: 面拓扑，须满足「内部面在前」。
-        gamma: 比热比。
+        operator: 空间算子（:class:`~pycfd.solver.operator.SpatialOperator`）。
+            每个阶段都会调一次它的 ``residual`` —— 粘性通量因此按**该阶段的状态**
+            重算，语义与重构前一致。
         dt: 无量纲时间步长，须 ``>= 0``。
-        face_states: 面状态来源；``None`` 走一阶 / 零梯度。
-        viscous: 粘性算子；``None`` 表示纯 Euler。每个阶段都会重算它的通量 ——
-            梯度随状态变，跨阶段复用会静默引入时间误差。
 
     Returns:
         ``(新状态, k1)``。``k1`` 是本步起始处的残差，供监控收敛用 ——
@@ -66,21 +59,11 @@ def rk4_step(
     if not dt >= 0.0:
         raise ValueError(f"dt 不能为负，收到 {dt!r}")
 
-    def residual(state: Conserved) -> Residual:
-        """一个阶段的残差；粘性通量按**该阶段的状态**重算。"""
-        return assemble(
-            state,
-            faces,
-            gamma=gamma,
-            face_states=face_states,
-            viscous=None if viscous is None else viscous.fluxes(state),
-        )
-
     half = 0.5 * dt
-    k1 = residual(conserved)
-    k2 = residual(_shifted(conserved, k1.dudt, half))
-    k3 = residual(_shifted(conserved, k2.dudt, half))
-    k4 = residual(_shifted(conserved, k3.dudt, dt))
+    k1 = operator.residual(conserved)
+    k2 = operator.residual(_shifted(conserved, k1.dudt, half))
+    k3 = operator.residual(_shifted(conserved, k2.dudt, half))
+    k4 = operator.residual(_shifted(conserved, k3.dudt, dt))
 
     weighted = (k1.dudt + 2.0 * k2.dudt + 2.0 * k3.dudt + k4.dudt) * (dt / 6.0)
     updated = Conserved(q=conserved.q + weighted, volume=conserved.volume)

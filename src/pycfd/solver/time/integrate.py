@@ -21,6 +21,7 @@ from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.assemble import FaceStates, FaceStatesFn
 from pycfd.solver.bc import BoundaryRegion, GhostStatesFn, make_ghost_states_fn
 from pycfd.solver.limiters import LimiterFn, resolve_limiter
+from pycfd.solver.operator import ExplicitOperator
 from pycfd.solver.reconstruct import muscl_face_states, muscl_face_states_unstructured
 from pycfd.solver.state import Conserved, Residual
 from pycfd.solver.time.cfl import SCHEME_MAX_CFL, cfl_dt
@@ -224,6 +225,14 @@ def integrate(
     max_cfl = SCHEME_MAX_CFL[options.scheme]
     face_states = _build_face_states(options, mesh, faces, boundary_regions)
     viscous = _build_viscous_operator(options, mesh, faces, face_states.ghost)
+    # 空间算子在这里构造一次：面状态与粘性算子都是「一次性准备、每步复用」的东西，
+    # 而粘性**通量**仍在每次 residual 时按当时的状态重算（见 ExplicitOperator）。
+    operator = ExplicitOperator(
+        faces=faces,
+        gamma=options.gamma,
+        face_states=face_states,
+        viscous=viscous,
+    )
 
     state = conserved
     t = 0.0
@@ -254,14 +263,7 @@ def integrate(
         if dt <= 0.0:
             break
 
-        state, residual = stepper(
-            state,
-            faces,
-            gamma=options.gamma,
-            dt=dt,
-            face_states=face_states,
-            viscous=viscous,
-        )
+        state, residual = stepper(state, operator, dt=dt)
         t += dt
         steps += 1
         current_rms = _rms(residual.dudt)

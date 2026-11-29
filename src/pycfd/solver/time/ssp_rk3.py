@@ -23,31 +23,22 @@
 
 from __future__ import annotations
 
-from pycfd.mesh.topology import Faces
-from pycfd.solver.assemble import FaceStates, assemble
+from pycfd.solver.operator import SpatialOperator
 from pycfd.solver.state import Conserved, Residual
-from pycfd.solver.viscous import ViscousOperator
 
 
 def ssp_rk3_step(
     conserved: Conserved,
-    faces: Faces,
+    operator: SpatialOperator,
     *,
-    gamma: float,
     dt: float,
-    face_states: FaceStates | None = None,
-    viscous: ViscousOperator | None = None,
 ) -> tuple[Conserved, Residual]:
     """推进一个 SSP-RK3 步。
 
     Args:
         conserved: 当前守恒量（无量纲）。
-        faces: 面拓扑，须满足「内部面在前」。
-        gamma: 比热比。
+        operator: 空间算子；每个阶段调一次 ``residual``（粘性通量按该阶段状态重算）。
         dt: 无量纲时间步长，须 ``>= 0``。
-        face_states: 面状态来源；``None`` 走一阶 / 零梯度。
-        viscous: 粘性算子；``None`` 表示纯 Euler。每个阶段都会重算它的通量 ——
-            梯度随状态变，跨阶段复用会静默引入时间误差。
 
     Returns:
         ``(新状态, k1)``。``k1`` 是本步起始处的残差，供监控收敛用 ——
@@ -62,26 +53,16 @@ def ssp_rk3_step(
     volume = conserved.volume
     q0 = conserved.q
 
-    def residual(state: Conserved) -> Residual:
-        """一个阶段的残差；粘性通量按**该阶段的状态**重算。"""
-        return assemble(
-            state,
-            faces,
-            gamma=gamma,
-            face_states=face_states,
-            viscous=None if viscous is None else viscous.fluxes(state),
-        )
-
-    k1 = residual(conserved)
+    k1 = operator.residual(conserved)
     stage1 = Conserved(q=q0 + dt * k1.dudt, volume=volume)
 
-    k2 = residual(stage1)
+    k2 = operator.residual(stage1)
     stage2 = Conserved(
         q=0.75 * q0 + 0.25 * stage1.q + 0.25 * dt * k2.dudt,
         volume=volume,
     )
 
-    k3 = residual(stage2)
+    k3 = operator.residual(stage2)
     # (1/3)u^n + (2/3)u^(2) + (2/3)dt·L(u^(2)) —— 同乘 3 再除，少两次乘法
     updated = Conserved(
         q=(q0 + 2.0 * stage2.q + 2.0 * dt * k3.dudt) / 3.0,

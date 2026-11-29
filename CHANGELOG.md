@@ -7,6 +7,38 @@
 
 ## [Unreleased]
 
+### Changed（抽离空间算子，ADR 0004 步骤 1–2 完成）
+
+`rk4_step` / `ssp_rk3_step` 原来各自内联一个 `residual(state)` 闭包（内部调 `assemble`），
+「组装残差」这个操作**没有可复用的名字**。M3 的隐式牛顿迭代每个迭代步都要算一次 `R(U)`，
+若直接另写 `integrate_implicit`，主循环（残差判据 / `on_step` / `remaining` 收尾 / 报告组装）
+会被复制一份 —— 正是 ADR 0004 列为「高漂移风险」的方案 B。
+
+新增 `solver/operator.py`：
+
+- `SpatialOperator`（Protocol）：`residual(state) -> Residual`
+- `ExplicitOperator`：打包 `faces` / `gamma` / `face_states` / `viscous`；`residual` 调
+  `assemble`，粘性通量仍**按传入状态重算**（不缓存 —— 缓存会在隐式迭代下表现为
+  「牛顿法不收敛」且极难定位）
+
+时间推进改为 `rk4_step(state, operator, *, dt)` / `ssp_rk3_step(state, operator, *, dt)`；
+`integrate` 构造一次算子、每步复用。主循环逻辑一份不变。
+
+**验收：ADR §6 步骤 2 要求「末态逐位一致」**（f64，`atol=0`，88 步）：
+
+| 算例 | 路径 | `bitwise` | `max\|Δ\|` |
+|---|---|---|---|
+| `euler_rk4` | RK4 + 一阶 | `True` | `0.000e+00` |
+| `euler_muscl` | SSP-RK3 + MUSCL/van_leer | `True` | `0.000e+00` |
+| `ns_muscl` | NS + SSP-RK3 + MUSCL/minmod | `True` | `0.000e+00` |
+
+三条不变量固化为 `tests/test_operator.py`：算子与直接 `assemble` 逐位一致、算子无跨调用
+状态（换状态必须换残差）、`face_states` 不被静默丢弃。
+
+**对 ADR 的一处修正**：初稿的协议草图含 `apply_jacobian`，落地时**没有加** —— 显式实现
+只能 `raise NotImplementedError`，加它只换来 lint 与覆盖率噪音。`Protocol` 是结构性的，
+M3 补方法不破坏已有实现。
+
 ### Added（封闭域守恒性测试：落实 `TESTING §4`）
 
 `docs/TESTING.md §4` 写明了要求（封闭域、三守恒量、1e-12 相对漂移，且「对 `index_add_`

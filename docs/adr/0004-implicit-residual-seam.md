@@ -1,7 +1,7 @@
 # ADR 0004 — 为隐式时间推进预留残差算子接缝
 
-- **状态**：**提议（未实现）** —— 本文只记录设计与迁移路径，代码保持现状。
-  触发条件见 §6。
+- **状态**：**部分采纳** —— 步骤 1–2（抽 `SpatialOperator` + 逐位一致重构）**已完成**；
+  步骤 3（隐式 `TimeIntegrator`）待 M3。完成记录见 §6。
 - **影响范围**：`solver/time/integrate.py`、`solver/assemble.py` 的调用方式；
   **不影响**任何现有算例的数值结果。
 - **相关**：[../ARCHITECTURE.md](../ARCHITECTURE.md) §7/§8 ·
@@ -85,9 +85,6 @@ class SpatialOperator(Protocol):
     def residual(self, state: Conserved) -> Residual:
         """组装一次残差。**必须是幂等的** —— 隐式的牛顿每步都会重复调。"""
 
-    def apply_jacobian(self, state: Conserved, direction: torch.Tensor) -> torch.Tensor:
-        """``J·direction``（矩阵-free）。显式实现可直接 ``raise NotImplementedError``。"""
-
 
 class ExplicitOperator:
     """现有 ``assemble`` + ``FaceStates`` + ``ViscousOperator`` 的包装。
@@ -100,6 +97,12 @@ class ExplicitOperator:
         return assemble(state, self.faces, gamma=self.gamma, face_states=self.face_states,
                         viscous=self.viscous)
 ```
+
+> **实施时的修正**：本 ADR 初稿在协议里画了 `apply_jacobian`（矩阵-free 的 `J·v`）。
+> 落地时**没有加**：显式实现只能 `raise NotImplementedError`，加一个永远不可用的方法
+> 换来的是 lint 与覆盖率噪音。`Protocol` 是结构性的，M3 需要时给协议补一个方法
+> **不会破坏已有实现** —— 这正是当初选「只抽残差算子」而不选「全协议抽象」的同一个理由：
+> 不为未落地需求预付接口成本。
 
 对 `integrate()` 的改动只有一处：
 
@@ -125,11 +128,22 @@ class ExplicitOperator:
 
 迁移分三步，每步独立可验证：
 
-| 步 | 内容 | 验收 |
-|---|---|---|
-| 1 | 新增 `SpatialOperator` 协议 + `ExplicitOperator`，**不接线** | 纯新增，`just check` 不变 |
-| 2 | RK 函数改吃算子，`integrate` 相应调整 | 末态**逐位一致**（f64，`atol=0`） |
-| 3 | 隐式 `TimeIntegrator` 消费同一协议 | 新增隐式算例；jacrev vs 解析 Jacobian 自校验 |
+| 步 | 内容 | 验收 | 状态 |
+|---|---|---|---|
+| 1 | 新增 `SpatialOperator` 协议 + `ExplicitOperator` | 纯新增，`just check` 不变 | **已完成** |
+| 2 | RK 函数改吃算子，`integrate` 相应调整 | 末态**逐位一致**（f64，`atol=0`） | **已完成** |
+| 3 | 隐式 `TimeIntegrator` 消费同一协议 | 新增隐式算例；jacrev vs 解析 Jacobian 自校验 | 待 M3 |
+
+**步骤 2 的实测结果**（三个算例，88 步，f64）：
+
+| 算例 | 路径 | `bitwise` | `max\|Δ\|` |
+|---|---|---|---|
+| `euler_rk4` | RK4 + 一阶 | `True` | `0.000e+00` |
+| `euler_muscl` | SSP-RK3 + MUSCL/van_leer | `True` | `0.000e+00` |
+| `ns_muscl` | NS + SSP-RK3 + MUSCL/minmod | `True` | `0.000e+00` |
+
+三条不变量已固化为 `tests/test_operator.py`：算子与直接 `assemble` 逐位一致、算子无
+跨调用状态（换状态必须换残差）、`face_states` 未被静默丢弃。
 
 第 2 步的验收标准是本文最关键的一条：**行为不变的证据必须是逐位相等，不是「看起来一样」**。
 `tests/test_convergence_us1d.py` 的阶数表与 `test_sod_e2e.py` 正好提供这个基线。
@@ -141,8 +155,8 @@ class ExplicitOperator:
   `torch.func` 在本项目的实测表现，**未验证**。
 - **预条件与算子接口**：LU-SGS 需要按网格顺序的双扫，与「纯张量算子」的抽象有张力。
   可能需要算子额外暴露**单元邻接**，届时协议要扩。这是本文最可能返工的点。
-- **`apply_jacobian` 对显式路径是噪音**：显式实现只能 `raise NotImplementedError`。
-  若最终只有隐式用得上，它是过度设计 —— 但留一个未实现的方法，代价远小于届时的破坏性改动。
+- **`apply_jacobian` 已决定推迟**（实施时修正 §5）：它在显式路径上只能是
+  `raise NotImplementedError`。`Protocol` 是结构性的，M3 补方法不破坏已有实现。
 - **双时间推进的步长语义**：物理步长（精度）与伪时间步长（稳定性）是两套 CFL，
   `IntegrateOptions.cfl` 单一字段届时必须拆。本文未决议。
 - **`_Stepper` 类型别名**：改动会牵动 `solver/time/__init__.py` 的导出，属机械性变更。

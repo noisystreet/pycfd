@@ -14,12 +14,19 @@ import torch
 
 from pycfd.core.runtime import DEFAULT_RUNTIME
 from pycfd.mesh.loaders import build_structured
+from pycfd.mesh.structured import StructuredMesh
 from pycfd.solver.eos import IdealGas
+from pycfd.solver.operator import ExplicitOperator
 from pycfd.solver.state import Conserved, Primitive
 from pycfd.solver.time import MAX_CFL, cfl_dt, rk4_step, ssp_rk3_step
 from pycfd.solver.time.integrate import IntegrateOptions, integrate
 
 _GAMMA = 1.4
+
+
+def _op(mesh: StructuredMesh, **kwargs: object) -> ExplicitOperator:
+    """构造一个只带面拓扑的空间算子（测试里不用面状态与粘性）。"""
+    return ExplicitOperator(faces=mesh.faces, gamma=_GAMMA, **kwargs)  # type: ignore[arg-type]
 
 
 def _t(values: list[float] | list[list[float]]) -> torch.Tensor:
@@ -46,7 +53,7 @@ def test_zero_dt_is_identity() -> None:
     mesh = build_structured((3,), ((0.0, 1.0),), DEFAULT_RUNTIME)
     conserved = _uniform(len(mesh.cells), mesh.cells.volume)
 
-    updated, _ = rk4_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.0)
+    updated, _ = rk4_step(conserved, _op(mesh), dt=0.0)
 
     assert torch.allclose(updated.q, conserved.q)
 
@@ -56,7 +63,7 @@ def test_uniform_flow_is_unchanged_by_rk4() -> None:
     mesh = build_structured((4, 3, 2), ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0)), DEFAULT_RUNTIME)
     conserved = _uniform(len(mesh.cells), mesh.cells.volume)
 
-    updated, residual = rk4_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.01)
+    updated, residual = rk4_step(conserved, _op(mesh), dt=0.01)
 
     assert torch.allclose(updated.q, conserved.q, atol=1e-14)
     assert torch.allclose(residual.dudt, torch.zeros_like(residual.dudt), atol=1e-12)
@@ -67,7 +74,7 @@ def test_uniform_convective_flow_is_unchanged_by_rk4() -> None:
     mesh = build_structured((5,), ((0.0, 1.0),), DEFAULT_RUNTIME)
     conserved = _uniform(len(mesh.cells), mesh.cells.volume, velocity=0.4)
 
-    updated, _ = rk4_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.002)
+    updated, _ = rk4_step(conserved, _op(mesh), dt=0.002)
 
     assert torch.allclose(updated.q, conserved.q, atol=1e-14)
 
@@ -76,7 +83,7 @@ def test_rk4_preserves_dtype_and_volume() -> None:
     mesh = build_structured((3,), ((0.0, 1.0),), DEFAULT_RUNTIME)
     conserved = _uniform(len(mesh.cells), mesh.cells.volume)
 
-    updated, _ = rk4_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.001)
+    updated, _ = rk4_step(conserved, _op(mesh), dt=0.001)
 
     assert updated.q.dtype == conserved.q.dtype
     assert updated.q.shape == conserved.q.shape
@@ -88,7 +95,7 @@ def test_negative_dt_is_rejected() -> None:
     conserved = _uniform(len(mesh.cells), mesh.cells.volume)
 
     with pytest.raises(ValueError, match="dt 不能为负"):
-        rk4_step(conserved, mesh.faces, gamma=_GAMMA, dt=-1e-3)
+        rk4_step(conserved, _op(mesh), dt=-1e-3)
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +187,7 @@ def test_ssp_rk3_zero_dt_is_identity() -> None:
     mesh = build_structured((3,), ((0.0, 1.0),), DEFAULT_RUNTIME)
     conserved = _uniform(len(mesh.cells), mesh.cells.volume)
 
-    updated, _ = ssp_rk3_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.0)
+    updated, _ = ssp_rk3_step(conserved, _op(mesh), dt=0.0)
 
     assert torch.allclose(updated.q, conserved.q)
 
@@ -190,7 +197,7 @@ def test_ssp_rk3_keeps_uniform_flow_unchanged() -> None:
     mesh = build_structured((4, 3, 2), ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0)), DEFAULT_RUNTIME)
     conserved = _uniform(len(mesh.cells), mesh.cells.volume)
 
-    updated, residual = ssp_rk3_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.01)
+    updated, residual = ssp_rk3_step(conserved, _op(mesh), dt=0.01)
 
     assert torch.allclose(updated.q, conserved.q, atol=1e-14)
     assert torch.allclose(residual.dudt, torch.zeros_like(residual.dudt), atol=1e-12)
@@ -201,7 +208,7 @@ def test_ssp_rk3_negative_dt_is_rejected() -> None:
     conserved = _uniform(len(mesh.cells), mesh.cells.volume)
 
     with pytest.raises(ValueError, match="dt 不能为负"):
-        ssp_rk3_step(conserved, mesh.faces, gamma=_GAMMA, dt=-1e-3)
+        ssp_rk3_step(conserved, _op(mesh), dt=-1e-3)
 
 
 # ---------------------------------------------------------------------------
