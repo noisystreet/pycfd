@@ -176,6 +176,12 @@ jobs:
         with:
           python-version: "3.13"
 
+      # runner 的 Python 预装 setuptools 78.1.0，带 3 条已公开 CVE（PYSEC-2025-49 /
+      # PYSEC-2026-3447 / GHSA-xmj3-9gf7-h52w）。它不是项目依赖——运行时只有 torch + numpy，
+      # 构建后端是 hatchling——升级构建工具即可消除，因此不在门禁上留 --ignore-vuln 例外。
+      - name: 升级构建工具
+        run: pip install --upgrade pip setuptools
+
       - name: 安装审计工具
         run: pip install pip-audit
 
