@@ -22,6 +22,7 @@ import torch
 
 from pycfd.core.errors import MissingOptionalDependency
 from pycfd.mesh.structured import StructuredMesh
+from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.state import Conserved, Primitive
 
 #: 可写出的字段名，与 CASE_FORMAT §10 的 ``[output].fields`` 合法项一致。
@@ -172,6 +173,72 @@ def write_vts(
     order = _xfastest_order(mesh)
     for name, values in _field_arrays(conserved, primitive, selection).items():
         grid.cell_data[name] = values[order]
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    grid.save(str(path))
+    return path
+
+
+def write_vtu(
+    path: Path,
+    mesh: UnstructuredMesh,
+    conserved: Conserved,
+    primitive: Primitive,
+    selection: FieldSelection,
+) -> Path:
+    """把非结构网格的单元中心场写成 ``.vtu``。
+
+    需要容器保留原始几何（``points`` / ``cell_nodes`` / ``cell_types``）。只保留
+    ``faces`` / ``cells`` 的网格无法反推单元顶点，这里明确拒绝而不是写出一份残缺的
+    文件 —— 一个打不开的 ``.vtu`` 比没有更浪费时间。
+
+    Args:
+        path: 输出文件路径，父目录不存在时自动创建。
+        mesh: 带几何的非结构网格（来自 ``load_cgns``）。
+        conserved: 提供 ``E`` 分量。
+        primitive: 提供 ``rho`` / ``vel`` / ``p`` / ``T``。
+        selection: 要写出的字段。
+
+    Returns:
+        实际写入的路径。
+
+    Raises:
+        ValueError: 网格没有保留原始几何。
+        MissingOptionalDependency: 未安装 pyvista。
+    """
+    if mesh.points is None or mesh.cell_nodes is None or mesh.cell_types is None:
+        raise ValueError(
+            "该 UnstructuredMesh 没有保留原始几何（points / cell_nodes / cell_types），"
+            "无法写 .vtu；只有 load_cgns 读出的网格才带这些信息"
+        )
+
+    try:
+        import pyvista as pv
+    except ImportError as exc:
+        raise MissingOptionalDependency("pyvista", extra="post") from exc
+
+    points = _to_numpy(mesh.points)
+    nodes = _to_numpy(mesh.cell_nodes)
+    types = _to_numpy(mesh.cell_types)
+
+    # pyvista 的三参数版要 VTK 扁平格式：每个单元前面带「节点数」这一项
+    inside = nodes >= 0
+    counts = inside.sum(axis=1)
+    if bool(inside.all()):
+        # 等长单元（如纯六面体）：加一列 count 后整体展平，无需逐单元循环
+        flat = np.hstack((counts[:, None], nodes)).ravel().astype(np.int32)
+    else:
+        # 混合类型时各单元长度不同，只能逐个拼接
+        flat = np.concatenate(
+            [
+                np.concatenate(([int(count)], row[: int(count)]))
+                for count, row in zip(counts, nodes, strict=True)
+            ]
+        ).astype(np.int32)
+
+    grid = pv.UnstructuredGrid(flat, types.astype(np.uint8), points)
+    for name, values in _field_arrays(conserved, primitive, selection).items():
+        grid.cell_data[name] = values
 
     path.parent.mkdir(parents=True, exist_ok=True)
     grid.save(str(path))

@@ -124,6 +124,13 @@ def _build_face_states(
     return FaceStates(interior=interior, ghost=ghost)
 
 
+#: 每步回调：``(步号, 当前时间, 当前状态)``。
+#:
+#: 由调用方注入写盘、打印或统计逻辑 —— ``solver/`` 不认识 `postprocess/`（AGENTS §2.1），
+#: 所以「每 N 步输出一次场」只能通过回调实现，不能在求解器里直接调 writer。
+StepCallback = Callable[[int, float, Conserved], None]
+
+
 def integrate(
     conserved: Conserved,
     faces: Faces,
@@ -131,6 +138,7 @@ def integrate(
     *,
     mesh: StructuredMesh | None = None,
     boundary_regions: Sequence[BoundaryRegion] | None = None,
+    on_step: StepCallback | None = None,
 ) -> tuple[Conserved, IntegrationReport]:
     """推进到 ``options.t_end``。
 
@@ -178,6 +186,9 @@ def integrate(
         steps += 1
         current_rms = _rms(residual.dudt)
         records.append((t, current_rms))
+
+        if on_step is not None:
+            on_step(steps, t, state)
 
         if first_rms is None:
             first_rms = current_rms

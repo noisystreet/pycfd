@@ -63,7 +63,7 @@ _STATE_KEYS = frozenset({"rho", "u", "v", "w", "p"})
 _BOUNDARY_COMMON_KEYS = frozenset({"kind", "state", "p", "pair"})
 _TIME_KEYS = frozenset({"scheme", "cfl", "t_end", "max_steps", "residual_tol", "output_interval"})
 _NUMERICS_KEYS = frozenset({"flux", "reconstruction", "limiter"})
-_OUTPUT_KEYS = frozenset({"dir", "format", "fields", "residual_csv", "pvd"})
+_OUTPUT_KEYS = frozenset({"dir", "format", "fields", "residual_csv", "pvd", "every"})
 
 #: M1 已实现的枚举取值。不在此集合内的合法枚举值会被明确拒绝。
 _IMPLEMENTED = {
@@ -465,6 +465,13 @@ def _parse_output(raw: dict[str, Any], name: str, source: Path) -> OutputConfig:
     if bad:
         _fail(source, where, f"fields 含非法项 {bad}；合法项：{list(legal_fields)}")
 
+    every: int | None = None
+    every_raw = raw.get("every")
+    if every_raw is not None:
+        every = _get_int(raw, "every", where, source)
+        if every <= 0:
+            _fail(source, f"{where}.every", f"every 必须 > 0，收到 {every}")
+
     dir_text = _get_str(raw, "dir", where, source, f"output/{name}")
     return OutputConfig(
         dir=source.parent / dir_text,
@@ -472,6 +479,7 @@ def _parse_output(raw: dict[str, Any], name: str, source: Path) -> OutputConfig:
         fields=tuple(fields_raw),
         residual_csv=_get_bool(raw, "residual_csv", where, source, True),
         pvd=_get_bool(raw, "pvd", where, source, True),
+        every=every,
     )
 
 

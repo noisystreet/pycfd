@@ -126,6 +126,10 @@ class UnstructuredMesh:
     faces: Faces
     cells: Cells
     patches: tuple[BoundaryPatch, ...] = ()
+    # 写 .vtu 所需的原始几何：从文件读取时填充，为 None 表示无法重建体单元
+    points: Tensor | None = None        # (n_points, 3) 顶点坐标
+    cell_nodes: Tensor | None = None    # (n_cells, max_nodes) 顶点编号，短单元用 -1 补齐
+    cell_types: Tensor | None = None    # (n_cells,) VTK 类型码（10=tetra 12=hex 13=wedge 14=pyr）
 
 @dataclass(frozen=True, slots=True)
 class StructuredMesh:
@@ -137,7 +141,7 @@ class StructuredMesh:
 
 | 容器 | 适用 | 额外能力 |
 |------|------|----------|
-| `UnstructuredMesh` | CGNS 读出的任何网格（纯四面体 / 纯六面体 / 混合单元） | 无，只有面拓扑 |
+| `UnstructuredMesh` | CGNS 读出的任何网格（纯四面体 / 纯六面体 / 混合单元） | 写 `.vtu` 所需的原始几何（可选字段） |
 | `StructuredMesh` | 逻辑索引可寻址的规则网格 | `dim`、`index(i, j, k)` |
 
 **不变量**：

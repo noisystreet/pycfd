@@ -244,8 +244,17 @@ p    = 1.0
 | `fields` | list[str] | `["rho","u","p"]` | 合法项：`rho` `u` `v` `w` `p` `T` `Mach` `E` |
 | `residual_csv` | bool | `true` | 写 `residual.csv` |
 | `pvd` | bool | `true` | 写 ParaView 时序索引 `series.pvd` |
+| `every` | int | 不设 | 每隔多少步写一个场快照（须 `> 0`）；不设则只写末态 |
 
 `format` 与网格维度耦合：结构化网格写 `vts`，非结构写 `vtu`；不匹配时 `both` 只写合法的一种并记日志。
+
+**`every` 当前只对非结构网格生效**：末态场对非结构只写 `.vtu`，要看中间过程就必须逐帧
+落盘，帧文件名形如 `<name>_000005.vtu`。结构化网格的末态 `.vts` 已能看到场，逐帧输出
+尚未实现（还需要帧命名与 PVD 索引）。
+
+`format` 与网格类型是**硬耦合**，不匹配直接报错而不是悄悄换成另一种：`StructuredMesh`
+没有单元顶点连接写不出 `.vtu`，`UnstructuredMesh` 没有逻辑维度写不出 `.vts`。
+`both` 按网格类型取合法的那一种。
 
 ## 11. `[restart]` —— 可选续算
 

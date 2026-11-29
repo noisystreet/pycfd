@@ -47,4 +47,11 @@ def scale_mesh(mesh: Mesh, factor: float) -> Mesh:
         center=mesh.cells.center * factor,
     )
     # replace 会重新跑容器的 __post_init__，形状与 dtype 校验因此仍然生效
+    if isinstance(mesh, UnstructuredMesh):
+        # points 是坐标，要缩放；cell_nodes 是顶点**编号**，不随尺度改变。
+        # 漏缩 points 会让 .vtu 的几何与场数据差一个单位量级 —— 拓扑对、数值对，
+        # 只有坐标是错的，看图时才会发现网格比实际大 1000 倍。
+        scaled_points = None if mesh.points is None else mesh.points * factor
+        return replace(mesh, faces=faces, cells=cells, points=scaled_points)
+
     return replace(mesh, faces=faces, cells=cells)

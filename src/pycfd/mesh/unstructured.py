@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import torch
+
 from pycfd.mesh.boundary import BoundaryPatch, validate_patches
 from pycfd.mesh.cells import Cells
 from pycfd.mesh.topology import Faces
@@ -33,6 +35,15 @@ class UnstructuredMesh:
     faces: Faces
     cells: Cells
     patches: tuple[BoundaryPatch, ...] = ()
+    #: 写 ``.vtu`` 所需的原始几何：顶点坐标 ``(n_points, 3)``。
+    #: 为 ``None`` 表示该网格无法重建体单元（例如将来由内部生成的非结构网格），
+    #: 此时 :func:`pycfd.postprocess.write_vtu` 会明确拒绝而不是画出残缺网格。
+    points: torch.Tensor | None = None
+    #: 单元 → 顶点连接，``(n_cells, max_nodes)``，短单元用 ``-1`` 补齐。
+    cell_nodes: torch.Tensor | None = None
+    #: 每个单元的 VTK 类型码 ``(n_cells,)``（10=tetra, 12=hexahedron,
+    #: 13=wedge, 14=pyramid）。混合单元网格必须逐单元存，不能用一个全局类型。
+    cell_types: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         validate_patches(self.patches, n_faces=len(self.faces))

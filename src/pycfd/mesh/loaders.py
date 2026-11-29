@@ -506,7 +506,31 @@ def load_cgns(
             cell_dims=cell_dims,
         )
 
-    return UnstructuredMesh(faces=faces, cells=cells, patches=patches)
+    # 保留原始几何：写 .vtu 需要单元→顶点连接，而 Faces/Cells 只存面与体积，
+    # 无法反推。丢掉这一步会让非结构网格永远画不出场。
+    return UnstructuredMesh(
+        faces=faces,
+        cells=cells,
+        patches=patches,
+        points=runtime.tensor(points),
+        cell_nodes=runtime.tensor(np.ascontiguousarray(cell_nodes, dtype=np.int64)),
+        cell_types=runtime.tensor(_cell_type_codes(cell_kinds)),
+    )
+
+
+#: 本模块单元名 → VTK 类型码（``VTK_CELL_NAMES`` 的反查）。
+_NAME_TO_VTK: dict[str, int] = {name: code for code, name in VTK_CELL_NAMES.items()}
+
+
+def _cell_type_codes(kinds: np.ndarray) -> np.ndarray:
+    """单元类型名数组 → VTK 类型码数组。未识别的类型直接报错，不猜。"""
+    codes = np.zeros(kinds.shape[0], dtype=np.int64)
+    for name, code in _NAME_TO_VTK.items():
+        codes[kinds == name] = code
+    unknown = sorted({str(k) for k in np.unique(kinds)} - set(_NAME_TO_VTK))
+    if unknown:
+        raise MeshError(f"未知单元类型 {unknown}；已知：{sorted(_NAME_TO_VTK)}")
+    return codes
 
 
 def _read_zone_via_vtk(

@@ -141,6 +141,9 @@ class OutputConfig:
     fields: tuple[str, ...] = ("rho", "u", "p")
     residual_csv: bool = True
     pvd: bool = True
+    #: 每隔多少步输出一次场快照；``None`` 表示只在末态输出。
+    #: 与 ``format`` 配合：``vts`` 只对结构化网格有效，``vtu`` 需要网格保留原始几何。
+    every: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

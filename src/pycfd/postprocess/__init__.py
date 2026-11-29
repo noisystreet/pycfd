@@ -6,6 +6,6 @@
 from __future__ import annotations
 
 from pycfd.postprocess.residual import write_residual_csv
-from pycfd.postprocess.writers import FieldSelection, write_vts
+from pycfd.postprocess.writers import FieldSelection, write_vts, write_vtu
 
-__all__ = ["FieldSelection", "write_residual_csv", "write_vts"]
+__all__ = ["FieldSelection", "write_residual_csv", "write_vts", "write_vtu"]

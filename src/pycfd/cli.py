@@ -11,11 +11,18 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from pycfd import __version__
 from pycfd.core.errors import CaseError, PyCfdError
 from pycfd.mesh.check import check_mesh
+from pycfd.mesh.structured import StructuredMesh
 from pycfd.mesh.unstructured import UnstructuredMesh
+
+if TYPE_CHECKING:
+    from pycfd.case.schema import Case
+    from pycfd.solver.state import Conserved
+    from pycfd.solver.time.integrate import StepCallback
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -111,6 +118,60 @@ def _cmd_mesh_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _make_step_callback(case: Case, mesh: UnstructuredMesh, every: int) -> StepCallback:
+    """构造「每 N 步写一个 ``.vtu``」的回调。
+
+    写盘逻辑只能由 cli 注入 —— ``solver/`` 不认识 `postprocess/`（AGENTS §2.1），
+    ``integrate`` 只提供 ``on_step`` 这个挂载点。
+    """
+    from pycfd.postprocess import FieldSelection, write_vtu
+    from pycfd.solver.eos import IdealGas
+
+    eos = IdealGas(gamma=case.physics.gamma)
+    selection = FieldSelection(names=case.output.fields, gamma=case.physics.gamma)
+
+    def dump(step: int, _t: float, state: Conserved) -> None:
+        if step % every:
+            return
+        write_vtu(
+            case.output.dir / f"{case.name}_{step:06d}.vtu",
+            mesh,
+            state,
+            eos.primitive(state),
+            selection,
+        )
+
+    return dump
+
+
+def _resolve_output_format(case: Case, mesh: StructuredMesh | UnstructuredMesh) -> str:
+    """决定实际写出的场格式，并拒绝不可能的组合。
+
+    两种容器**互不支持**对方的格式：
+
+    - ``StructuredMesh`` 没有单元顶点连接 → 写不出 ``.vtu``
+    - ``UnstructuredMesh`` 没有逻辑维度 ``shape`` → VTK StructuredGrid 写不出 ``.vts``
+
+    所以 ``format`` 不是「想要什么」，而是「网格类型允许什么」。不匹配时直接报错，
+    而不是悄悄换成另一种 —— 那会让用户以为配置生效了。
+    """
+    structured = isinstance(mesh, StructuredMesh)
+    fmt = case.output.format
+    if fmt == "both":
+        return "vts" if structured else "vtu"
+    if structured and fmt == "vtu":
+        raise CaseError(
+            f'{case.source}: [output] format = "vtu" 但网格是结构化的：'
+            'StructuredMesh 不保留单元顶点连接，写不出 .vtu。请改 "vts" 或 "both"'
+        )
+    if not structured and fmt == "vts":
+        raise CaseError(
+            f'{case.source}: [output] format = "vts" 但网格是非结构的：'
+            'VTK StructuredGrid 需要逻辑维度，非结构网格没有。请改 "vtu" 或 "both"'
+        )
+    return fmt
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     """跑一个算例：解析 → 网格 → 初场 → 推进 → 写结果。
 
@@ -123,6 +184,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     from pycfd.case import build_boundary_regions, build_initial, build_mesh, load_case
     from pycfd.core.runtime import Runtime
     from pycfd.mesh.structured import StructuredMesh
+    from pycfd.mesh.unstructured import UnstructuredMesh
     from pycfd.postprocess import FieldSelection, write_residual_csv, write_vts
     from pycfd.solver.eos import IdealGas
     from pycfd.solver.time.integrate import IntegrateOptions, integrate
@@ -150,6 +212,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
     )
+    # 每 N 步输出一次场快照（写盘逻辑由 _make_step_callback 注入）
+    every = case.output.every
+    on_step = (
+        _make_step_callback(case, mesh, every)
+        if every is not None and isinstance(mesh, UnstructuredMesh)
+        else None
+    )
+
     final, report = integrate(
         conserved,
         mesh.faces,
@@ -157,10 +227,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         # MUSCL 需要 StructuredMesh.shape；一阶路径下 mesh 可为 None
         mesh=mesh if isinstance(mesh, StructuredMesh) else None,
         boundary_regions=regions,
+        on_step=on_step,
     )
 
-    field_line = "（非结构网格暂不支持场输出：UnstructuredMesh 未保留单元顶点连接）"
-    if isinstance(mesh, StructuredMesh):
+    # 非结构的场输出走 on_step 逐帧写 .vtu；这里说明末态有没有写、写到哪
+    out_format = _resolve_output_format(case, mesh)
+    field_line = "（未配置 [output].every；非结构网格不写末态场）"
+    if out_format == "vts" and isinstance(mesh, StructuredMesh):
         primitive = IdealGas(gamma=case.physics.gamma).primitive(final)
         vts_path = write_vts(
             case.output.dir / f"{case.name}.vts",
@@ -170,6 +243,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             FieldSelection(names=case.output.fields, gamma=case.physics.gamma),
         )
         field_line = str(vts_path)
+    elif every is not None:
+        field_line = f"每 {every} 步一帧 → {case.output.dir}/"
 
     print(f"算例        {case.name}（{case.source}）")
     shape_text = f"shape={mesh.shape} / " if isinstance(mesh, StructuredMesh) else ""
