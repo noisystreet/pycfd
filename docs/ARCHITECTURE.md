@@ -97,20 +97,20 @@
 ### 4.3 内部文件布局（目标态）
 
 ```
-core/
-  runtime.py      Runtime(dtype, device)；唯一允许出现默认 dtype/device 的地方
-  errors.py       PyCfdError 基类；CaseError / MeshError / SolverError / IoError / MissingOptionalDependency
-  timing.py       段计时，供日志与性能基线使用
+core/                            （★ = 已实现；未标 ★ 者为目标态，尚未创建）
+  runtime.py      ★ Runtime(dtype, device)；唯一允许出现默认 dtype/device 的地方
+  errors.py       ★ PyCfdError 基类；CaseError / MeshError / SolverError / IoError / MissingOptionalDependency
+  timing.py       ★ 段计时，供日志与性能基线使用
 
-mesh/
-  topology.py     Faces(owner, neighbor, area, normal, center)
-  cells.py        Cells(volume, center)
-  structured.py   StructuredMesh（逻辑索引 ↔ 全局编号）
-  unstructured.py UnstructuredMesh
-  metrics.py      面积 / 法向 / 体积 / 梯度权重（纯函数，可单测）
-  boundary.py     BoundaryKind 枚举 + BoundaryPatch（只做分类与几何）
-  loaders.py      VTS / VTU 读取（可选依赖，函数内 import）
-  check.py        几何自检：体积正性、法向朝向、退化面
+mesh/                            （★ = 已实现）
+  topology.py     ★ Faces(owner, neighbor, area, normal, center)
+  cells.py        ★ Cells(volume, center)
+  metrics.py      ★ 面积 / 法向 / 体积 / 形心（纯函数，可单测）
+  boundary.py     ★ BoundaryKind 枚举 + BoundaryPatch（只做分类与几何）
+  check.py        ★ 几何自检：体积正性、法向归一、内部面在前、总体积守恒
+  loaders.py      ★ CGNS 读取（HDF5 / ADF）+ 单元→面拓扑构造；VTK 为可选依赖
+  structured.py     结构化网格生成（1D / 2D 内联）——未实现
+  unstructured.py   非结构网格容器抽象——未实现
 
 solver/
   state.py        Conserved / Primitive / Residual / SolverState（冻结容器）
@@ -202,7 +202,7 @@ case/
 | `postprocess/` | 待实现（M1 起） | VTS 先行，VTU/PVD 随后 |
 | `case/` | 待实现（M0） | schema 见 CASE_FORMAT.md |
 | `cli.py` | 待实现（M0） | `run` / `check-mesh` |
-| 工程配置 | **已创建（CI 待补）** | `pyproject.toml` / `justfile` / `pre-commit` 已就位；CI workflow 未创建 |
+| 工程配置 | **已创建** | `pyproject.toml` / `justfile` / `pre-commit` / CI workflow（未实跑） |
 
 > 本表随实现推进更新。**任何「已实现」的表述必须能被 `just check` 或实际运行证实。**
 

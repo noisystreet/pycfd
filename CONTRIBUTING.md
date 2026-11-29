@@ -65,6 +65,7 @@ just secrets    # detect-secrets 密钥扫描
 just lint-docs  # Markdown 行宽
 just test       # pytest（跳过 slow/gpu）
 just check      # 以上全部  ← 提交前必跑
+just ci         # 同 check 但不跑 fmt（只读，CI 调用它）
 ```
 
 `justfile` 是命令的唯一真源，CI 也调用它。**不要在 CI 里另写一套命令**，否则本地过、CI 不过。

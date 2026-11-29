@@ -24,6 +24,22 @@
 - **`just complexity` 改用 `{{PYTHON}} -m lizard`**：原先调用裸 `lizard`，而它装在
   `~/.local/bin` 而非解释器环境里，CI runner 上会直接 `command not found`。
 
+### Fixed（文档校准）
+
+消的是**反向失真**：把已经实现的东西写成「尚未开始」，会让后续排期误判。
+
+- `README.md` 状态段原写「只包含工程文档与数据契约，数值内核尚未实现」，
+  `docs/README.md` 头部与 `CHANGELOG.md` 说明段同类。现统一改为以
+  `docs/ARCHITECTURE.md` §7 状态表为唯一准绳，并声明本文不再重复维护该表
+  ——重复维护过一次，就产生了「mesh 数值实现尚未开始」这类与 1053 行实现矛盾的记录。
+- `docs/ARCHITECTURE.md` §4.3 目录树加 ★ 标注实际落地情况；`loaders.py` 的描述由错误的
+  「VTS / VTU 读取」改为 CGNS；`structured.py` / `unstructured.py` 明确标注未实现。§7 工程配置行同步。
+- `docs/CASE_FORMAT.md` §4.2 `format` 枚举补 `cgns`，并注明读取已实现、`case/` 接线未实现。
+- `docs/TESTING.md` §9 CI 矩阵与 §10 本地命令改为与 workflow / justfile 实际一致。
+- `README.md` 目录树补 `.github/`，`cases/` `testdata/` `benches/` 标注「待创建」。
+- `CONTRIBUTING.md` 命令表补 `just ci`。
+- **笔误**：原文写「`check` 由 4 步扩为 6 步」，实际列出 7 项。
+
 ### Added
 
 - **文档骨架**：确立 `pycfd` 为基于 PyTorch 的有限体积 CFD 求解器，采用 `mesh` / `solver` / `postprocess` 三主干 + `core` / `case` 两薄支撑的分层。

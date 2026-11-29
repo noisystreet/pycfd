@@ -233,11 +233,13 @@ def test_solver_has_no_numpy():
 
 | job | 内容 | 阻塞合并 |
 |-----|------|----------|
-| `check` | `ruff format --check` → `ruff check` → `basedpyright` → `pytest`（默认标记） | 是 |
-| `matrix` | py3.12 / py3.13，CPU + f64 | 是 |
-| `slow` | `pytest -m slow`（加密网格、长跑） | 否（PR 提示，主干阻塞） |
-| `gpu` | `pytest -m gpu`（自托管或有 CUDA 的 runner） | 否（初期），稳定后转阻塞 |
-| `audit` | `pip-audit` | **是**（不设 `continue-on-error`） |
+| `check` | `just ci`（lint → complexity → type → secrets → lint-docs → test） | 是 |
+| `matrix` | py3.12 / py3.13，CPU + f64：`just test` | 是 |
+| `slow` | `just test-slow`（加密网格、长跑） | 否（PR 提示，主干阻塞） |
+| `gpu` | `just test-gpu`；先探测 CUDA，无设备则跳过 | 否（初期），稳定后转阻塞 |
+| `audit` | `pip-audit --skip-editable` | **是**（不设 `continue-on-error`） |
+
+workflow 定义在 `.github/workflows/ci.yml`，各 job 只调用 `just` 配方，不内联命令。
 
 `audit` 特意设为阻塞：依赖漏洞应在合并前暴露，而不是留一条「反正不拦」的绿灯。
 
@@ -246,7 +248,10 @@ def test_solver_has_no_numpy():
 ```bash
 just test            # pytest -q（跳过 slow/gpu）
 just test-all        # pytest -m ""      全量
+just test-slow       # 只跑 slow 标记
+just test-gpu        # 只跑 gpu 标记（需 CUDA）
 just check           # fmt + lint + complexity + type + secrets + lint-docs + test
+just ci              # 同 check 但**不跑 fmt**（只读，CI 调用这个）
 ```
 
 **提交前必跑 `just check`**。CI 与本地命令必须同源（`justfile` 是唯一真源，CI 调用 `just`），避免「本地过 CI 不过」。

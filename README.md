@@ -4,9 +4,14 @@
 
 ## 状态
 
-**M0 — 设计阶段。** 当前仓库只包含工程文档与数据契约，数值内核尚未实现。实现顺序见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 的「演进路线」一节。
+**M0 — 工程骨架与契约阶段。** 已实现：设计文档与数据契约、`core/`（`Runtime` / 错误层级 / 计时）、
+`mesh/` 的容器与几何度量、七条几何自检、CGNS 读取（HDF5 与 ADF、结构化与非结构、混合单元）。
 
-不要在此阶段把任何能力当作已交付：`pycfd` 命令行、网格读写、通量计算、时间推进均待实现。
+未实现：`solver/`、`case/`、`postprocess/` 全部，以及 `cli.py` 的 `run` / `check-mesh` 子命令；
+`cases/`、`testdata/`、`benches/` 三个目录尚未创建。
+
+逐模块状态见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7，演进顺序见 §8。
+**当前还不能运行任何算例** —— `pycfd` 只支持 `--version`。
 
 ## 定位
 
@@ -56,9 +61,10 @@ pycfd/
 │   └── cli.py         # 命令行入口
 ├── docs/              # 架构、数据模型、算例格式、测试策略、理论手册、ADR
 ├── tests/             # 单元 / 数值 / 架构 / 后端矩阵
-├── cases/             # 算例 TOML
-├── testdata/          # golden 数据与网格 fixtures
-└── benches/           # 性能基线
+├── .github/workflows/ # CI：check / matrix / slow / gpu / audit
+├── cases/             # 算例 TOML（待创建）
+├── testdata/          # golden 数据与网格 fixtures（待创建）
+└── benches/           # 性能基线（待创建）
 ```
 
 ## 文档索引

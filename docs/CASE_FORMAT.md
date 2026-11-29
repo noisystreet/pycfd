@@ -73,9 +73,12 @@ dtype  = "float64"  # f32 为加速档，残差收敛性需自行确认
 |----|------|------|------|
 | `kind` | str | 必填 | `"file"` |
 | `path` | str | 必填 | 相对路径，相对算例文件所在目录 |
-| `format` | str | `"auto"` | `auto` / `vts` / `vtu` |
+| `format` | str | `"auto"` | `auto` / `vts` / `vtu` / `cgns` |
 
 `auto` 按扩展名推断。读取失败抛 `IoError` 并指明文件与所需可选依赖。
+
+`cgns` 的**读取**已在 `mesh/loaders.py` 实现（HDF5 与 ADF 容器、结构化与非结构网格、
+hexahedron / tetra / wedge / pyramid 混合单元）；`case/` 侧的接线与校验尚未实现。
 
 ## 5. `[physics]` —— 物性
 
