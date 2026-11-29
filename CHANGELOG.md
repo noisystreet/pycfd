@@ -7,6 +7,36 @@
 
 ## [Unreleased]
 
+### Added（面粘性通量 `solver/viscous.py`，仍不接线）
+
+NS 相对 Euler 多出的通量，`ViscousModel(reynolds, prandtl, gamma, sutherland)` +
+`viscous_flux(prim, faces, cells, model)`。**不接线**：`assemble` 尚未调用它，
+`model = "navier_stokes"` 仍被拒，所以现有算例路径逐位不变。
+
+**两个系数的来路**（最容易写错的地方，都写进了模块文档）：
+
+- 应力：`tau_hat = mu_hat(T_hat)/Re · (∇u + ∇uᵀ − (2/3)(∇·u)I)`。`1/Re` 来自
+  `mu_ref U_ref/(rho_ref U_ref² L_ref) = 1/Re`（`L_ref ≡ 1`）。
+- 导热：`k = mu_hat/(Re·Pr·(γ-1))`。`γ-1` 来自 `c_p T_ref = U_ref²/(γ-1)`；漏掉它导热项
+  偏大 2.5 倍（空气），单测能直接抓到。
+
+**数值做法：面梯度插值 + 法向差商替换。** 只用插值梯度会在边界单元上退化 —— GG 在端部
+单元看到的两个边界面都取 owner 值，线性场的梯度被压成一半（实测 `du/dy: 1.76 → 0.88`），
+误差经插值污染**相邻内部面**。把面梯度的法向分量替换成面法向差商
+`(φ_R−φ_L)/(Δ·n)`（over-relaxed）后，Couette 应力与线性导热通量处处等于解析值。
+
+**三个已记录的局限**（不静默）：① 非正交网格缺非正交修正；② 边界面法向导数置零 →
+法向应力为零、**切向应力保留**（均匀剪切场竖直面上确实有 `tau_yx`，那是对的），但壁面
+仍需 no-slip ghost 才有摩擦；③ 面粘度取面温度（严格做法需迭代）。
+
+**测试**（`tests/test_viscous.py`，7 条）：Couette `tau_xy = mu·S` 的解析值、纯导热
+Fourier 通量（含 `mu_hat(T̂=1.5)=1.345` 的温度依赖）、通量严格按 `1/Re` 缩放、
+剪切反号时**动量取反而能量不变**（一次/二次型）、边界面切向应力保留、均匀场通量为零、
+形状/dtype。
+
+顺带把 `gradient.py` 的 `_interpolation_weight` 公开为 `interpolation_weight`：粘性通量要把
+单元量搬到面中心，必须与梯度模块用**同一份**权重，复制公式等于埋一个会漂移的点。
+
 ### Changed（`[physics]`：`mu` → `reynolds` + `sutherland`）
 
 物性字段按「只留一个自由度」重排，并给 `[freestream]` 的参考量补上自洽性断言。

@@ -1,0 +1,244 @@
+"""面粘性通量（无量纲，一阶）。
+
+NS 相对 Euler 多出的**通量**（`DATA_MODEL` §6 的口径：沿 ``+n`` 流出为正，已乘面积）：
+
+.. math::
+
+    F^{\\mathrm{vis}}_{\\mathrm{mom}}\\cdot n &= -\\tau\\cdot n \\\\
+    F^{\\mathrm{vis}}_{E}\\cdot n &= -(\\tau\\cdot u)\\cdot n - k\\,\\nabla T\\cdot n
+
+.. math::
+
+    \\tau = \\frac{\\hat\\mu(\\hat T)}{Re}
+           \\left(\\nabla u + (\\nabla u)^{T} - \\frac{2}{3}(\\nabla\\!\\cdot\\! u)I\\right),
+    \\qquad
+    k = \\frac{\\hat\\mu}{Re\\,Pr\\,(\\gamma-1)}
+
+## 两个系数的来路（这两个 1/Re 与 1/(Re·Pr·(γ-1)) 是最容易写错的地方）
+
+**应力。** ``tau`` 的尺度是 ``mu U/L``；除以压力尺度 ``p_ref = rho_ref U_ref^2`` 得
+``mu_ref U_ref / (rho_ref U_ref^2 L_ref) = mu_ref/(rho_ref U_ref L_ref) = 1/Re``
+（``L_ref ≡ 1``）。所以无量纲应力就是 ``tau_hat = mu_hat/Re * (...)``。
+
+**导热。** 能量通量的尺度是 ``rho_ref U_ref^3``；``k grad T`` 的尺度是
+``k_ref T_ref / L_ref``。用 ``k_ref = mu_ref c_p / Pr`` 与 ``c_p T_ref = gamma R T_ref/(gamma-1)
+= U_ref^2/(gamma-1)``：
+
+::
+
+    (k_ref * T_ref / L_ref) / (rho_ref * U_ref^3)
+        = 1/Re * 1/Pr * 1/(gamma-1)
+
+注意这里的 ``gamma-1`` **不是**可选的：漏了它，导热项会偏大 ``(gamma-1)`` 倍（空气约 2.5 倍）。
+
+## 数值做法：面梯度插值 + 法向差商替换
+
+单元梯度由 :func:`pycfd.solver.gradient.cell_gradient` 给出，再用与梯度模块**同一份**
+投影比权重搬到面中心；随后把面梯度里**沿法向的那一列/分量**替换成面法向差商
+``(phi_R - phi_L)/(Δ·n)``（over-relaxed 修正）。
+
+为什么必须替换：只用插值梯度会在边界单元上退化 —— GG 在端部单元看到的两个边界面都取
+owner 值，闭合面积分只积到一半，线性场的梯度被压成 1/2（实测 ``du/dy: 1.76 → 0.88``）。
+那个误差经插值污染**相邻内部面**的应力，而内部面才是主体。替换后 Couette 应力与线性
+导热通量都处处等于解析值 —— 这两条就是 ``tests/test_viscous.py`` 的断言。
+
+已知局限（**明确记录，不静默**）：
+
+1. **非正交网格缺少非正交修正**。插值梯度在正交/笛卡尔网格上足够；歪斜网格上的标准做法
+   是「面法向差商 + 非正交修正项」，本实现只有前者等价物（插值），误差随歪斜角增大。
+2. **边界面用 owner 单元梯度外推，且法向导数置零**。后果分两半：法向应力与法向热流为
+   零，但**切向应力仍在**（均匀剪切场在竖直面上确实有 ``tau_yx``，那是对的）。真正缺的是
+   壁面：no-slip 需要 ``bc/`` 提供速度为零的 ghost，使法向差商非零。现在把壁面当普通边界，
+   **壁面摩擦会丢失**，这一点必须在放开 ``navier_stokes`` 之前解决。
+3. **面粘度取面温度**。``mu_hat(T_hat)`` 是高度非线性的，用面温度而非两侧平均的温度
+   更自洽（面温度本身就是两侧状态的插值），但严格做法需要迭代。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+from pycfd.mesh.cells import Cells
+from pycfd.mesh.topology import Faces
+from pycfd.solver.gradient import cell_gradient, interpolation_weight
+from pycfd.solver.state import N_DIM, N_VARS, Primitive
+from pycfd.solver.viscosity import Sutherland
+
+
+@dataclass(frozen=True, slots=True)
+class ViscousModel:
+    """粘性通量的模型参数（**全部无量纲**，可直接进数值路径）。
+
+    Attributes:
+        reynolds: ``Re = rho_ref U_ref L_ref / mu_ref``，须 ``> 0``。
+        prandtl: ``Pr``，须 ``> 0``。
+        gamma: 比热比，须 ``> 1``（能量通量里的 ``1/(gamma-1)``）。
+        sutherland: 无量纲 Sutherland 模型 ``mu_hat(T_hat)``。
+
+    Note:
+        打包成对象而不是四个平铺参数，一是 ``viscous_flux`` 的参数预算，二是这四项
+        **必须同时出现**：漏任何一个都会让通量静默错一个量级，而不是报错。
+    """
+
+    reynolds: float
+    prandtl: float
+    gamma: float
+    sutherland: Sutherland
+
+    def __post_init__(self) -> None:
+        if not self.reynolds > 0.0:
+            raise ValueError(f"Re 必须 > 0，收到 {self.reynolds!r}")
+        if not self.prandtl > 0.0:
+            raise ValueError(f"Pr 必须 > 0，收到 {self.prandtl!r}")
+        if not self.gamma > 1.0:
+            raise ValueError(f"gamma 必须 > 1，收到 {self.gamma!r}")
+
+
+def viscous_flux(
+    prim: Primitive,
+    faces: Faces,
+    cells: Cells,
+    model: ViscousModel,
+    *,
+    gradient_method: str = "green_gauss",
+) -> torch.Tensor:
+    """面粘性通量，``(n_faces, N_VARS)``，**已乘面积**，沿 ``+n``（owner → neighbor）。
+
+    Args:
+        prim: 单元中心原始量（无量纲），提供 ``vel`` 与 ``T``。
+        faces: 面拓扑，须满足「内部面在前」。
+        cells: 单元几何（体积与中心）。
+        model: 粘性参数。
+        gradient_method: 传给 :func:`cell_gradient` 的算子名。
+
+    Returns:
+        与 ``prim.rho`` 同 dtype/device。质量分量为 **0**（粘性不输运质量）；
+        动量分量为 ``-tau·n·A``、能量分量为 ``(-(tau·u)·n - k∇T·n)·A``。
+        直接与 :func:`pycfd.solver.assemble.assemble` 里的 HLLC 通量**相加**即得总通量。
+
+    Note:
+        边界面（``neighbor == -1``）用 owner 单元梯度外推、法向导数置零：法向应力为零、
+        切向应力保留。这与 ``assemble`` 的零梯度 ghost 自洽，但**不适用于壁面**
+        （见模块文档局限 2）。
+    """
+    grad_vel = cell_gradient(prim.vel, faces, cells, method=gradient_method)
+    grad_temperature = cell_gradient(
+        prim.T.unsqueeze(1), faces, cells, method=gradient_method
+    ).squeeze(-1)
+
+    # 搬到面中心：与梯度模块同一份投影比权重。
+    vel_face = _to_faces(prim.vel, faces, cells)
+    temperature_face = _to_faces(prim.T.unsqueeze(1), faces, cells).squeeze(-1)
+    grad_vel_face = _to_faces(grad_vel, faces, cells)
+    grad_temperature_face = _to_faces(grad_temperature, faces, cells)
+
+    # 关键一步：把面梯度的**法向分量**换成面法向差商。
+    #
+    # 只用插值梯度会在边界单元上退化：GG 在端部单元看到的两个边界面都取 owner 值，
+    # 闭合面积分只积到一半，线性场的梯度被压成 1/2（实测 1.76 → 0.88）。这个误差会
+    # 经插值污染**相邻内部面**的应力，而内部面才是主体。法向差商 (u_R-u_L)/(Δ·n)
+    # 对线性场是精确的，替换后 Couette 应力处处解析可对。
+    grad_vel_face = _set_normal_derivative(
+        grad_vel_face, _normal_difference(prim.vel, faces, cells), faces.normal
+    )
+    grad_temperature_face = _set_normal_derivative(
+        grad_temperature_face,
+        _normal_difference(prim.T.unsqueeze(1), faces, cells).squeeze(-1),
+        faces.normal,
+    )
+
+    # mu_hat(T_hat)/Re：面温度上的粘度。Sutherland 对非正温度会抛错，此处温度来自
+    # EOS 的 p/rho，正性由求解器的正性修正保证。
+    dynamic = model.sutherland(temperature_face) / model.reynolds
+
+    stress_dot_normal = _stress_dot_normal(grad_vel_face, dynamic, faces.normal)
+    conduction = (dynamic / (model.prandtl * (model.gamma - 1.0))) * (
+        grad_temperature_face * faces.normal
+    ).sum(dim=-1)
+
+    area = faces.area.unsqueeze(1)
+    flux = torch.zeros((len(faces), N_VARS), dtype=prim.rho.dtype, device=prim.rho.device)
+    # 通量里是 -tau·n（NS 的粘性项以 -tau 进入通量），传导项是 -k∇T·n（q = -k∇T）。
+    flux[:, 1:4] = -stress_dot_normal * area
+    flux[:, 4] = (-(stress_dot_normal * vel_face).sum(dim=-1) - conduction) * area[:, 0]
+    return flux
+
+
+def _normal_difference(field: torch.Tensor, faces: Faces, cells: Cells) -> torch.Tensor:
+    """面法向差商 ``(phi_R - phi_L)/(Δ·n)``，与面数同序。
+
+    对线性场 ``phi`` 精确。边界面取 **0**：零梯度 ghost 意味着 ``phi_ghost = phi_c``，
+    分子为零 —— 与 ``assemble`` 的边界语义一致。
+    """
+    n_interior = faces.n_interior
+    flat = field.reshape(field.shape[0], -1)
+    out = torch.zeros((len(faces), flat.shape[1]), dtype=field.dtype, device=field.device)
+    if n_interior:
+        owner = faces.owner[:n_interior]
+        neighbor = faces.neighbor[:n_interior]
+        displacement = cells.center[neighbor] - cells.center[owner]
+        projection = (displacement * faces.normal[:n_interior]).sum(dim=-1)
+        # 投影为零意味着面法向与中心连线垂直（退化网格）：此时没有可用的法向距离，
+        # 退回「差商为零」而不是产生 inf。
+        safe = torch.where(projection.abs() > 0.0, projection, torch.ones_like(projection))
+        out[:n_interior] = (flat[neighbor] - flat[owner]) / safe.unsqueeze(1)
+    return out.reshape((-1, *field.shape[1:]))
+
+
+def _set_normal_derivative(
+    field: torch.Tensor, target: torch.Tensor, normal: torch.Tensor
+) -> torch.Tensor:
+    """把 ``field`` 沿 ``n`` 的导数替换成 ``target``，其余分量保持不变。
+
+    对张量 ``G[a, b] = d u_b / d x_a`` 是 ``G += (target - G·n)_b * n_a``；对向量
+    ``h_a = dT/dx_a`` 是 ``h += (target - h·n) * n``。两者都满足「替换后 ``·n`` 精确
+    等于 ``target``」，也就是 over-relaxed 修正的标准形式。
+    """
+    if field.ndim == 2:
+        current = (field * normal).sum(dim=-1)
+        return field + (target - current).unsqueeze(-1) * normal
+    current = (field * normal.unsqueeze(-1)).sum(dim=1)
+    return field + (target - current).unsqueeze(1) * normal.unsqueeze(-1)
+
+
+def _to_faces(field: torch.Tensor, faces: Faces, cells: Cells) -> torch.Tensor:
+    """把单元量 ``(n_cells, ...)`` 搬到面中心 ``(n_faces, ...)``。
+
+    内部面按投影比插值（非均匀网格上 ``w != 0.5``）；边界面取 owner 值，与
+    「零梯度 ghost」一致。
+    """
+    n_interior = faces.n_interior
+    flat = field.reshape(field.shape[0], -1)
+
+    if n_interior:
+        owner = faces.owner[:n_interior]
+        neighbor = faces.neighbor[:n_interior]
+        weight = interpolation_weight(faces, cells).unsqueeze(1)
+        interior = flat[owner] + weight * (flat[neighbor] - flat[owner])
+    else:
+        interior = flat[:0]
+
+    boundary = flat[faces.owner[n_interior:]]
+    stacked = torch.cat([interior, boundary], dim=0)
+    return stacked.reshape((-1, *field.shape[1:]))
+
+
+def _stress_dot_normal(
+    grad_vel: torch.Tensor, dynamic: torch.Tensor, normal: torch.Tensor
+) -> torch.Tensor:
+    """``tau·n``，``(n_faces, 3)``。
+
+    ``grad_vel[..., a, b] = d u_b / d x_a``（与 ``green_gauss`` 的 ``(3, n_vars)`` 布局一致），
+    所以 ``∇u + (∇u)^T`` 是 ``grad + grad^T``，散度是迹。
+    """
+    deviatoric = grad_vel + grad_vel.transpose(1, 2)
+    divergence = grad_vel.diagonal(dim1=1, dim2=2).sum(dim=-1)
+    # 对角减项做成 (n_faces, 3, 3)：``diag_embed`` 收到 (n, 3) 才返回批对角阵，
+    # 直接喂 1D 会得到一个 (n, n) 方阵 —— 那是把标量当成了整矩阵。
+    trace_correction = (2.0 / 3.0) * dynamic * divergence
+    isotropic = torch.diag_embed(trace_correction.unsqueeze(-1).expand(-1, N_DIM))
+    stress = dynamic.reshape(-1, 1, 1) * deviatoric - isotropic
+    assert stress.shape[-1] == N_DIM
+    return (stress * normal.unsqueeze(-1)).sum(dim=1)

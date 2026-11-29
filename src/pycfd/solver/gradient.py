@@ -46,8 +46,11 @@ _DEGENERATE_WEIGHT = 0.5
 _RANK_RTOL = 1e-8
 
 
-def _interpolation_weight(faces: Faces, cells: Cells) -> torch.Tensor:
+def interpolation_weight(faces: Faces, cells: Cells) -> torch.Tensor:
     """内部面的插值权重 ``w``，形状 ``(n_interior,)``。
+
+    公开是因为面插值不止梯度在用：粘性通量要把单元上的速度/温度/梯度搬到面中心，
+    与这里必须是**同一份**权重。复制一份公式等于埋一个未来会漂移的点。
 
     非均匀网格上 ``w != 0.5``：权重反映面心实际落在两单元中心之间的相对位置。
     钳到 ``[0, 1]`` 是为了让极端歪斜网格上的重建不发散 —— 越界意味着面心跑到了
@@ -82,7 +85,7 @@ def face_values(q: torch.Tensor, faces: Faces, cells: Cells) -> torch.Tensor:
     neighbor = faces.neighbor[:n_interior]
 
     if n_interior:
-        weight = _interpolation_weight(faces, cells).unsqueeze(1)
+        weight = interpolation_weight(faces, cells).unsqueeze(1)
         interior = q[owner] + weight * (q[neighbor] - q[owner])
     else:
         interior = q[:0]
