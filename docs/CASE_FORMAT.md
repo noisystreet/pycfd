@@ -203,6 +203,11 @@ p    = 1.0
 
 `reconstruction = "first_order"` 时给 `limiter` 抛警告性质的日志（不报错）。
 
+**`reconstruction = "muscl"` 必须配 `[time].scheme = "ssp_rk3"`**（由 `case/parse.py`
+在解析阶段校验）。MUSCL 的单调性保证只在 SSP 时间推进下成立：经典 RK4 非 SSP，会在
+下一步引入新极值，把限制器压住的振荡放回来。这一条直接拒绝，不等到结果看着不对才
+发现。
+
 ## 10. `[output]` —— 输出
 
 | 键 | 类型 | 默认 | 说明 |
