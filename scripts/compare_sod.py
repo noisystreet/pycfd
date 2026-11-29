@@ -70,13 +70,19 @@ def main() -> int:
         ("Pressure  $p$", primitive.p.cpu().numpy(), 2),
     ]
 
+    # 图例与标题一律由配置拼出。硬编码过一次，换格式后图上写着「1st order / RK4」，
+    # 而实际跑的是 MUSCL + ssp_rk3 —— 图片比文字更容易被当权威，写错代价更大。
+    recon = case.numerics.reconstruction
+    recon_label = f"MUSCL + {case.numerics.limiter}" if recon == "muscl" else "1st order"
+    numeric_label = f"Numerical ({recon_label}, HLLC, {case.time.scheme})"
+
     fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.2))
     for axis, (title, numeric, slot) in zip(axes, panels, strict=True):
         exact_cells = np.array([entry[slot] for entry in exact_at_cells])
         exact_fine = np.array([entry[slot] for entry in exact_smooth])
         l1 = float(np.abs(numeric - exact_cells).mean())
 
-        axis.plot(x, numeric, "o", ms=2.6, color="tab:blue", label="Numerical (1st order HLLC)")
+        axis.plot(x, numeric, "o", ms=2.6, color="tab:blue", label=numeric_label)
         axis.plot(xs, exact_fine, "-", lw=1.5, color="tab:red", label="Exact (Toro)")
         axis.set_title(f"{title}    L1 = {l1:.4f}")
         axis.set_xlabel("x")
@@ -85,8 +91,8 @@ def main() -> int:
         axis.legend(fontsize=8, loc="best")
 
     fig.suptitle(
-        f"Sod shock tube  |  400 cells, RK4 (CFL={case.time.cfl}), t = {report.time:.3f}, "
-        f"{report.steps} steps",
+        f"Sod shock tube  |  {len(mesh.cells)} cells, {numeric_label}, "
+        f"CFL={case.time.cfl}, t = {report.time:.3f}, {report.steps} steps",
         fontsize=11,
     )
     fig.tight_layout()
