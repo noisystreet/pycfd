@@ -143,8 +143,10 @@ class StructuredMesh:
 **不变量**：
 
 - `len(shape)` 只能是 1 / 2 / 3；每维 `>= 1`；各维乘积必须等于单元数。
-- 全局编号按 **x 最快**（C 顺序）：`id = i + nx*j + nx*ny*k`。该顺序必须与生成
-  `Faces` 时的单元排序一致，否则 `index()` 会**静默**指向错误单元。
+- 全局编号按 **k 最快**（Fortran 顺序）：`id = k + nz*(j + ny*i)`，即 x 变化最慢。
+  该顺序必须与生成 `Faces` 时的单元排序一致，否则 `index()` 会**静默**指向错误单元。
+  一致性由 `tests/test_structured_build.py` 的 `test_index_agrees_with_cell_centers`
+  校验：拿 `index()` 的返回值去查 `cells.center`，不依赖公式的书写形式。
 - `patches` 内 patch 名唯一、面编号落在 `[0, n_faces)`、同一张面不出现在两个 patch
   （否则同一张面会被重复施加边界条件）。三条均由 `boundary.validate_patches`
   在**构造期**校验，而不是等求解时才发现。

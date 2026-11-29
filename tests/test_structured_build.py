@@ -100,3 +100,34 @@ def test_non_positive_extent_is_rejected() -> None:
 def test_non_positive_shape_is_rejected() -> None:
     with pytest.raises(ValueError, match="必须 >= 1"):
         build_structured((0,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+
+
+def test_index_agrees_with_cell_centers() -> None:
+    """``index(i, j, k)`` 处的单元中心必须等于该格点的物理坐标。
+
+    这条比逐项硬编码期望值更强：它不关心编号公式写成什么形式，只要求 ``index()``
+    与 ``build_structured`` 的实际排序一致。两者一旦漂移就立刻失败 —— 曾经就漂移过
+    （``index`` 按 x 最快、builder 按 k 最快，6 个格点里只有两个角点碰巧对上）。
+    """
+    cases = [
+        ((4,), ((0.0, 1.0),)),
+        ((3, 2), ((0.0, 1.0), (0.0, 2.0))),
+        ((2, 3, 2), ((0.0, 1.0), (0.0, 1.0), (0.0, 2.0))),
+    ]
+    for shape, bounds in cases:
+        mesh = build_structured(shape, bounds, DEFAULT_RUNTIME)
+        centers = mesh.cells.center.numpy()
+        padded = shape + (1,) * (3 - len(shape))
+        extents = bounds + ((0.0, 1.0),) * (3 - len(bounds))
+
+        for i in range(padded[0]):
+            for j in range(padded[1]):
+                for k in range(padded[2]):
+                    idx = mesh.index(i, j, k)
+                    for axis, cell_index in enumerate((i, j, k)):
+                        lo, hi = extents[axis]
+                        expected = lo + (cell_index + 0.5) * (hi - lo) / padded[axis]
+                        assert centers[idx, axis] == pytest.approx(expected, abs=1e-12), (
+                            f"shape={shape} index({i},{j},{k})={idx} 的 center "
+                            f"在 axis {axis} 上不是 {expected}"
+                        )

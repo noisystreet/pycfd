@@ -78,8 +78,9 @@ def _xfastest_order(mesh: StructuredMesh) -> np.ndarray:
     """``mesh.cells`` 顺序 → VTK StructuredGrid（**x 最快**）顺序的置换。
 
     StructuredGrid 的单元编号由 ``dimensions`` 决定，恒为 x 最快；而
-    ``build_structured`` 的 ``cells.center`` 是第 2 维最快。两者不一致时直接塞
-    数组会让场值张冠李戴 —— 图看起来「有数据」，数值却错位，而且不会报错。
+    ``build_structured`` 的 ``cells.center`` 是 **k 最快**（见 ``StructuredMesh``）。
+    两者不一致时直接塞数组会让场值张冠李戴 —— 图看起来「有数据」，数值却错位，
+    而且不会报错。
 
     归一化基准取**单元中心的最小值**而非 ``origin``：``(c - min) / spacing`` 恰好
     是整数索引，不会出现 ``rint(0.5)`` 这类银行家舍入的边界情况。
@@ -146,7 +147,8 @@ def write_vts(
 
     # 用 StructuredGrid 而不是 ImageData：``.vts`` 是 VTK 的 XML StructuredGrid 格式，
     # 而 ImageData 只能存 ``.vti`` —— pyvista 会直接以「invalid extension」拒绝。
-    # 节点顺序必须是 **x 最快**（与 mesh 的全局编号约定一致，见 StructuredMesh 文档）。
+    # 节点顺序必须是 **x 最快**，这与 mesh 的约定（**k 最快**）不同；因此这里既按
+    # x 最快生成节点，也把 cell_data 按 ``_xfastest_order`` 重排 —— 两处都不能偷懒。
     nx, ny, nz = shape
     i = np.arange(nx + 1)
     j = np.arange(ny + 1)

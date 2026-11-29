@@ -27,8 +27,12 @@ class StructuredMesh:
         patches: 边界分组。
 
     Note:
-        全局编号按 **x 最快**（C 顺序）：``id = i + nx*j + nx*ny*k``。
-        该约定必须与生成 ``Faces`` 时的排序一致，否则 ``index()`` 会静默指向错误单元。
+        全局编号按 **k 最快**（Fortran 顺序）：``id = k + nz*(j + ny*i)``，也就是
+        x 变化**最慢**。这与 ``build_structured`` 生成 ``Faces`` 时的单元排序一致；
+        两者若漂移，``index()`` 会**静默**指向错误单元 —— 曾经就漂移过（``index``
+        按 x 最快、builder 按 k 最快），只有两个角点碰巧对上。
+        `tests/test_structured_build.py` 的 ``test_index_agrees_with_cell_centers``
+        用「拿 index 的返回值去查 cells.center」的方式钉住该一致性。
     """
 
     faces: Faces
@@ -63,7 +67,7 @@ class StructuredMesh:
         return len(self.cells)
 
     def index(self, i: int, j: int = 0, k: int = 0) -> int:
-        """逻辑索引 → 全局单元编号（x 最快）。
+        """逻辑索引 → 全局单元编号（k 最快）。
 
         Args:
             i: x 方向索引，范围 ``[0, nx)``。
@@ -89,11 +93,11 @@ class StructuredMesh:
         if self.dim == 2:
             if k != 0:
                 raise IndexError(f"2D 网格不接受 k={k}")
-            return i + nx * j
+            return j + ny * i
 
         nz = self.shape[2]
         _require_in_range("k", k, nz)
-        return i + nx * (j + ny * k)
+        return k + nz * (j + ny * i)
 
 
 def _require_in_range(name: str, value: int, upper: int) -> None:

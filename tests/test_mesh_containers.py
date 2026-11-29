@@ -73,22 +73,22 @@ def test_structured_1d_rejects_j_and_k() -> None:
         mesh.index(0, k=1)
 
 
-def test_structured_2d_index_is_x_fastest() -> None:
-    """2D：id = i + nx*j，即 x 方向变化最快。"""
+def test_structured_2d_index_is_k_fastest() -> None:
+    """2D：id = j + ny*i，即 y 变化最快（与 build_structured 的单元排序一致）。"""
     mesh = _structured((3, 2))
     assert mesh.dim == 2
     assert mesh.index(0, 0) == 0
-    assert mesh.index(2, 0) == 2
-    assert mesh.index(0, 1) == 3
+    assert mesh.index(0, 1) == 1
+    assert mesh.index(2, 0) == 4
     assert mesh.index(2, 1) == 5
 
 
-def test_structured_3d_index_is_x_fastest() -> None:
-    """3D：id = i + nx*(j + ny*k)。"""
+def test_structured_3d_index_is_k_fastest() -> None:
+    """3D：id = k + nz*(j + ny*i)，即 z 变化最快。"""
     mesh = _structured((2, 2, 2))
     assert mesh.index(1, 1, 1) == 7
     assert mesh.index(0, 1, 0) == 2
-    assert mesh.index(0, 0, 1) == 4
+    assert mesh.index(0, 0, 1) == 1
 
 
 def test_structured_index_out_of_range_raises() -> None:
