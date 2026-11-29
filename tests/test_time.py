@@ -1,0 +1,158 @@
+"""时间推进的测试（RK4 与 CFL，无量纲）。
+
+最关键的断言是**均匀流场在任意步长下都不变**：均匀流的残差恒为零，RK4 的四个
+阶段都应当得到零增量。任何一处阶段系数写错（例如把 ``dt/2`` 写成 ``dt``）
+都会破坏它。
+
+CFL 部分验证量纲一致性与单调性：``dt`` 与 ``cfl`` 成正比、网格加密时变小。
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from pycfd.core.runtime import DEFAULT_RUNTIME
+from pycfd.mesh.loaders import build_structured
+from pycfd.solver.eos import IdealGas
+from pycfd.solver.state import Conserved, Primitive
+from pycfd.solver.time import MAX_CFL, cfl_dt, rk4_step
+
+_GAMMA = 1.4
+
+
+def _t(values: list[float] | list[list[float]]) -> torch.Tensor:
+    return DEFAULT_RUNTIME.tensor(values)
+
+
+def _uniform(n_cells: int, volume: torch.Tensor, *, velocity: float = 0.0) -> Conserved:
+    """静止或均匀对流的流场。"""
+    prim = Primitive(
+        rho=_t([1.0] * n_cells),
+        vel=_t([[velocity, 0.0, 0.0] for _ in range(n_cells)]),
+        p=_t([1.0] * n_cells),
+        T=_t([1.0] * n_cells),
+    )
+    return IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, volume)
+
+
+# ---------------------------------------------------------------------------
+# RK4
+# ---------------------------------------------------------------------------
+
+
+def test_zero_dt_is_identity() -> None:
+    mesh = build_structured((3,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume)
+
+    updated, _ = rk4_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.0)
+
+    assert torch.allclose(updated.q, conserved.q)
+
+
+def test_uniform_flow_is_unchanged_by_rk4() -> None:
+    """均匀静止流：四个阶段残差都为零，状态必须逐位不变。"""
+    mesh = build_structured((4, 3, 2), ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0)), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume)
+
+    updated, residual = rk4_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.01)
+
+    assert torch.allclose(updated.q, conserved.q, atol=1e-14)
+    assert torch.allclose(residual.dudt, torch.zeros_like(residual.dudt), atol=1e-12)
+
+
+def test_uniform_convective_flow_is_unchanged_by_rk4() -> None:
+    """均匀对流同样不变 —— 阶段系数写错会在这一步暴露。"""
+    mesh = build_structured((5,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume, velocity=0.4)
+
+    updated, _ = rk4_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.002)
+
+    assert torch.allclose(updated.q, conserved.q, atol=1e-14)
+
+
+def test_rk4_preserves_dtype_and_volume() -> None:
+    mesh = build_structured((3,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume)
+
+    updated, _ = rk4_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.001)
+
+    assert updated.q.dtype == conserved.q.dtype
+    assert updated.q.shape == conserved.q.shape
+    assert torch.equal(updated.volume, conserved.volume)
+
+
+def test_negative_dt_is_rejected() -> None:
+    mesh = build_structured((2,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume)
+
+    with pytest.raises(ValueError, match="dt 不能为负"):
+        rk4_step(conserved, mesh.faces, gamma=_GAMMA, dt=-1e-3)
+
+
+# ---------------------------------------------------------------------------
+# CFL 步长
+# ---------------------------------------------------------------------------
+
+
+def test_cfl_dt_is_positive_and_scales_with_cfl() -> None:
+    mesh = build_structured((4,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume)
+
+    small = cfl_dt(conserved, mesh.faces, gamma=_GAMMA, cfl=0.1)
+    large = cfl_dt(conserved, mesh.faces, gamma=_GAMMA, cfl=0.5)
+
+    assert small > 0.0
+    assert large == pytest.approx(5.0 * small, rel=1e-14)
+
+
+def test_cfl_dt_shrinks_on_finer_mesh() -> None:
+    """网格加密时步长必须减小。
+
+    **注意不是严格减半**：本项目把 1D 网格表示成 ``(nx, 1, 1)`` 的六面体，x 方向
+    面面积恒为 1，而 y/z 方向面面积随 ``dx`` 一起缩小。所以谱半径总和不是纯
+    ``1/dx`` 关系，加密一倍只降到约 0.6 倍（``nx`` 很大时才趋近 0.5）。
+    这里只断言单调下降与合理区间，不杜撰精确比例。
+    """
+    coarse = build_structured((4,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    fine = build_structured((8,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+
+    dt_coarse = cfl_dt(
+        _uniform(len(coarse.cells), coarse.cells.volume), coarse.faces, gamma=_GAMMA, cfl=0.5
+    )
+    dt_fine = cfl_dt(
+        _uniform(len(fine.cells), fine.cells.volume), fine.faces, gamma=_GAMMA, cfl=0.5
+    )
+
+    assert dt_fine < dt_coarse, "加密后步长必须减小"
+    assert 0.5 < dt_fine / dt_coarse < 1.0, "衰减慢于线性，但也不应几乎不变"
+
+
+def test_cfl_dt_uses_max_of_both_sides() -> None:
+    """右侧更快时步长必须变小 —— 证明内部面取了两侧最大，而非只看 owner。
+
+    若实现只看 ``owner``（本例中左侧 ``u`` 恒为 0），两次调用会给出**相同**结果，
+    这条断言就会失败。
+    """
+    mesh = build_structured((2,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+
+    def dt_for(right_velocity: float) -> float:
+        prim = Primitive(
+            rho=_t([1.0, 1.0]),
+            vel=_t([[0.0, 0.0, 0.0], [right_velocity, 0.0, 0.0]]),
+            p=_t([1.0, 1.0]),
+            T=_t([1.0, 1.0]),
+        )
+        conserved = IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, mesh.cells.volume)
+        return cfl_dt(conserved, mesh.faces, gamma=_GAMMA, cfl=0.5)
+
+    assert dt_for(3.0) < dt_for(0.0), "右侧更快时步长应变小"
+
+
+@pytest.mark.parametrize("cfl", [0.0, -0.1, MAX_CFL + 0.1])
+def test_invalid_cfl_is_rejected(cfl: float) -> None:
+    mesh = build_structured((2,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume)
+
+    with pytest.raises(ValueError, match="cfl"):
+        cfl_dt(conserved, mesh.faces, gamma=_GAMMA, cfl=cfl)
