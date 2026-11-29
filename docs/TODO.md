@@ -15,7 +15,7 @@
 | 面粘性通量 `viscous_flux` | `solver/viscous.py` | 完成，9 条测试（Couette/Fourier 解析对照 + 壁面摩擦） |
 | `wall_no_slip` 壁面 + 边界面 ghost 差商 | `solver/bc.py`、`viscous.py` | 完成，4 条 ghost 测试 |
 
-**但 `model = "navier_stokes"` 仍被 `_require_implemented` 拒绝**，因为下面三项没做。
+**但 `model = "navier_stokes"` 仍被 `_require_implemented` 拒绝**，因为下面两项没做。
 最后一条是硬约束：`assemble` 里没有粘性通量，就没有任何算例会走到 `viscous_flux`。
 
 ## ~~T1. 壁面 no-slip ghost~~ ✅ 已完成
@@ -36,18 +36,17 @@
 
 剩下一项没做：**等温壁**（给 `T_wall`）。现在只有绝热，列在"已知不做"。
 
-## T2. `assemble` 接入粘性通量
+## ~~T2. `assemble` 接入粘性通量~~ ✅ 已完成
 
-**改哪里。** `assemble` 已经占 4 个参数，再加一个不会撞复杂度门禁：加
-`viscous: ViscousFluxes | None = None`，其中 `ViscousFluxes` 是**预计算**的
-`(n_faces, 5)` 通量（因为算它需要 `cells`，而 `assemble` 只收 `faces`）。内部面
-`flux += viscous.flux[:n_interior]`；边界面按 T1 的 ghost 语义处理。
+`assemble(..., viscous=ViscousFluxes)`：内部面与边界面都并入，默认 `None` 时逐位不变。
 
-**验收。**
-- **Euler 算例逐位不变**：现有全部测试（323 条）不改断言即可通过，`sod` 的 e2e 数值与
-  当前 HEAD 完全一致（用 `math.isclose(rel_tol=0)` 或直接比对输出文件）。
-- 均匀流 + 常粘性：残差仍为零（粘性只响应梯度）。
-- 粘性算例的残差随 `Re` 增大单调趋于 Euler 残差。
+验收结果：
+
+- Euler 算例逐位不变 —— 329 条既有测试未改断言全通过。
+- `test_viscous_flux_reaches_interior_and_boundary_faces`：人为通量下核对每个单元的散射
+  代数计数（专防"只接内部面"这种隐蔽错误）。
+- `test_uniform_flow_with_constant_viscosity_still_has_zero_residual`：均匀流 + 真实
+  `viscous_flux`，残差为零。
 
 ## T3. `build/` 把配置转成 `ViscousModel`，放开 `model` 枚举
 

@@ -15,6 +15,11 @@
 2. **符号** —— ``owner`` 加、``neighbor`` 减，``dudt`` 最后统一取负。
 3. **除体积的位置** —— 先散射、后除体积。反过来会为 ``owner`` / ``neighbor`` 各算
    一次除法，失去单次 `index_add_` 的收益。
+
+粘性（NS）通量以**预计算张量**的形式并入（``viscous`` 参数）：它与无粘通量同为
+「沿 ``+n`` 流出、已乘面积」，所以直接相加即可，符号与散射逻辑**完全复用**。
+算粘性通量需要单元几何（梯度与面插值权重），而本函数只收 ``faces``，因此由调用方
+（各 stepper）先算好 —— 这也是为什么它不在本文件里就地计算。
 """
 
 from __future__ import annotations
@@ -28,13 +33,35 @@ from pycfd.mesh.topology import Faces
 from pycfd.solver.bc import GhostStatesFn
 from pycfd.solver.flux.hllc import face_states as first_order_states
 from pycfd.solver.flux.hllc import hllc_flux
-from pycfd.solver.state import Conserved, Residual
+from pycfd.solver.state import N_VARS, Conserved, Residual
 
 #: 高阶重构：给定当前守恒量，返回**内部面**的左右状态 ``(n_interior, 5)``。
 #:
 #: 只覆盖内部面是有意的：边界面固定零梯度，重构不改变这一点。把边界也塞进来会让
 #: 每个重构实现都必须重复一遍边界语义，而边界语义应当只有一处定义。
 FaceStatesFn = Callable[[Conserved], "tuple[torch.Tensor, torch.Tensor]"]
+
+
+@dataclass(frozen=True, slots=True)
+class ViscousFluxes:
+    """预计算的粘性面通量（``(n_faces, N_VARS)``，**已乘面积**，沿 ``+n`` 流出为正）。
+
+    Attributes:
+        flux: 与 ``faces`` **同序**的粘性通量；质量分量为 0（粘性不输运质量）。
+
+    Note:
+        单独包一层而不是直接传张量，是为了能在构造期校验形状 —— 行数对不对要到
+        ``assemble`` 才知道，而那里已经不是"谁传错了"能定位的地方了。
+        产出方是 :func:`pycfd.solver.viscous.viscous_flux`。
+    """
+
+    flux: torch.Tensor
+
+    def __post_init__(self) -> None:
+        if self.flux.ndim != 2 or self.flux.shape[1] != N_VARS:
+            raise ValueError(
+                f"viscous flux 必须是 (n_faces, {N_VARS})，收到 {tuple(self.flux.shape)}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +84,7 @@ def assemble(
     *,
     gamma: float,
     face_states: FaceStates | None = None,
+    viscous: ViscousFluxes | None = None,
 ) -> Residual:
     """由守恒量与面拓扑装配残差 ``dU/dt``。
 
@@ -64,6 +92,8 @@ def assemble(
         conserved: 当前守恒量（无量纲）。
         faces: 面拓扑，须满足「内部面在前」（DATA_MODEL §4.1）。
         gamma: 比热比。
+        face_states: 面状态来源；``None`` 走一阶 / 零梯度。
+        viscous: 预计算的粘性面通量；``None`` 表示纯 Euler（**默认**，原有行为逐位不变）。
 
     Returns:
         :class:`Residual`，与 ``conserved.q`` 同 device/dtype。
@@ -76,6 +106,11 @@ def assemble(
     q = conserved.q
     n_interior = faces.n_interior
     n_faces = len(faces)
+    if viscous is not None and viscous.flux.shape[0] != n_faces:
+        raise ValueError(
+            f"viscous flux 的行数必须等于面数 {n_faces}，收到 {viscous.flux.shape[0]}。"
+            "两者顺序也必须与 faces 一致（内部面在前）"
+        )
     acc = torch.zeros_like(q)
 
     if n_interior:
@@ -93,6 +128,8 @@ def assemble(
             faces.area[:n_interior],
             gamma=gamma,
         )
+        if viscous is not None:
+            flux = flux + viscous.flux[:n_interior]
         acc.index_add_(0, owner, flux)
         acc.index_add_(0, neighbor, -flux)
 
@@ -109,6 +146,10 @@ def assemble(
             faces.area[n_interior:],
             gamma=gamma,
         )
+        # 边界面同样要加：壁面摩擦**只**存在于这里（法向差商由 ghost 给出）。
+        # 漏掉这一行，壁面就变成无摩擦滑移 —— 而且残差仍然"守恒"，很难察觉。
+        if viscous is not None:
+            flux_boundary = flux_boundary + viscous.flux[n_interior:]
         acc.index_add_(0, owner_boundary, flux_boundary)
 
     dudt = -acc / conserved.volume.unsqueeze(1)
