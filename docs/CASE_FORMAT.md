@@ -1,8 +1,8 @@
 # pycfd 算例格式（v1）
 
-> 状态：M1（解析器与校验已实现，见 `src/pycfd/case/`）。**M1 只支持结构化网格、
-> `first_order` 重构、`hllc` 通量、`rk4` 时间推进与 `outlet` / `symmetry` 边界**；
-> 其余枚举值合法，但会被 `CaseError` 明确拒绝（见 §13）。
+> 状态：解析器与校验已实现（`src/pycfd/case/`）。**支持范围以 `case/parse.py` 的
+> `_IMPLEMENTED` 表为准**，其余枚举值合法但会被 `CaseError` 明确拒绝（见 §13）。
+> 模块级状态见 [ARCHITECTURE.md](ARCHITECTURE.md) §7。
 > 相关：[DATA_MODEL.md](DATA_MODEL.md)（字段对应的张量契约）· [ARCHITECTURE.md](ARCHITECTURE.md)（数据流）
 
 ---
