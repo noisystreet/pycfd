@@ -7,6 +7,33 @@
 
 ## [Unreleased]
 
+### Added（非结构场输出：`.vtu` / `series.pvd` / `every` 语义）
+
+非结构 CGNS 算例此前能算但画不出场：`UnstructuredMesh` 只存 `faces` / `cells` / `patches`，
+没有单元→顶点连接，无法反推体网格。现在整条链路打通，并且**默认就会留下东西**。
+
+- **`mesh/unstructured.py`**：新增可选字段 `points` / `cell_nodes` / `cell_types`
+  （`load_cgns` 内部本来就从 VTK 拿到了这三样，只是没存进容器）。`scale_mesh` 同步缩放
+  `points`，但**不缩** `cell_nodes` —— 顶点编号不随尺度变化。
+- **`postprocess/writers.py` `write_vtu`**：pyvista 三参数扁平格式（每个单元前置节点数）。
+  等长单元整体展平，混合类型才逐单元拼接。网格没有原始几何时明确拒绝，不写残缺文件。
+- **`postprocess/pvd.py` `write_pvd`**：`series.pvd` 时序索引。此前 `[output].pvd` 被解析后
+  从未被使用（「参数被解析但不生效」的第七例）。`timestep` 写**物理时间**而非步号 ——
+  文件名里的 `_000005` 很容易被读成 `t = 5`；`file` 写相对路径，输出目录整体搬走仍能打开。
+- **`cli.py`**：`[output].every` 每 N 步写一帧 `<name>_000005.vtu`；`format` 与网格类型的
+  校验提前到推进之前。`every` 恰整除总步数时**不重复写末态**，`series.pvd` 只有一条记录。
+- **非结构网格的末态总是写一帧**：不设 `every` 时此前什么都不写，而结构化网格一直有末态
+  `.vts` —— 同一个 `run` 有两种行为说不过去。
+- **`every` 写到结构化算例上直接报错**：逐帧 `.vts` 尚未实现，静默忽略会让用户以为配置生效。
+
+**实测**（`forestage.toml`，69 412 单元，一阶，`--max-steps 7`）：第 5 步一帧
+`forestage_000005.vtu`（2.2 MB，t = 0.002701）+ 末态 `forestage.vtu`（t = 0.003781），
+`series.pvd` 两条记录；pyvista 读回 `n_blocks=1`、`n_cells=69 412`、`n_points=88 400`、
+字段 `rho/u/p`、bounds 与缩放后一致。`--max-steps 5` 时只剩一帧（末态复用，不重写）。
+
+**新增测试**：`write_vtu` 往返（顶点数 / 类型码 / 按形心反查场值 / `-1` 补齐的混合单元）、
+`write_pvd`（相对路径 / 小步长时间戳 / 子目录帧 / 空集合）、cli 的末态补帧与 `every` 报错。
+
 ### Added（M1：1D 可压 Euler 主链路）
 
 算例 TOML → `.vts` 的完整链路已打通：`load_case` → `build_mesh` → `build_initial`

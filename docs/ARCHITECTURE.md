@@ -205,7 +205,7 @@ case/
 | `solver/` 时间推进（隐式） | 待实现（M3） | dual-time、LU-SGS |
 | `solver/` 线性求解 | 待实现（M3） | GMRES + 预条件 |
 | `solver/` Jacobian | 待实现（M3） | autograd |
-| `postprocess/` | 部分实现（M1） | `.vts` 写出、残差 CSV；VTU / PVD / 探针 / 守恒统计未实现 |
+| `postprocess/` | 部分实现（M1） | `.vts` / `.vtu` / `series.pvd` 写出、残差 CSV；探针 / 守恒统计未实现 |
 | `case/` | **已实现（M1）** | TOML 解析 + §13 校验 + 网格/初场构建 + patch 双向核对 |
 | `cli.py` | 部分实现（M1） | `run` / `mesh check` / `mesh info` / `--version` |
 | 工程配置 | **已创建** | `pyproject.toml` / `justfile` / `pre-commit` / CI workflow（runner 上未实跑） |
