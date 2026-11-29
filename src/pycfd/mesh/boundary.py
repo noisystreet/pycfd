@@ -10,8 +10,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from pycfd.mesh.topology import Faces
 
 
 class BoundaryKind(StrEnum):
@@ -112,3 +116,97 @@ def validate_patches(patches: Sequence[BoundaryPatch], *, n_faces: int) -> None:
         ordered = torch.sort(all_faces).values
         if bool((ordered[1:] == ordered[:-1]).any()):
             raise ValueError("同一张面出现在多个 patch，会重复施加边界条件")
+
+
+#: 周期配对时单次 ``cdist`` 的面数块。patch 面数可达上万，整块 ``cdist`` 会生成
+#: ``na × nb`` 的距离矩阵（1e4² × 8B = 800MB）。分块把峰值压到 ``chunk × nb``。
+_PERIODIC_CHUNK: int = 1024
+
+#: 法向点积的判定阈值：周期边界两侧法向应**严格反向**（``dot = -1``）。
+#: 网格不那么理想时留一点余量，但仍要求接近 -1，否则配对多半配错了。
+_PERIODIC_NORMAL_DOT: float = -0.99
+
+
+def match_periodic_faces(
+    faces: Faces,
+    face_index_a: torch.Tensor,
+    face_index_b: torch.Tensor,
+    *,
+    tolerance: float,
+) -> torch.Tensor:
+    """把周期边界 A 的每个面配对到 B 上的几何对应面。
+
+    **只支持平移周期**（不含旋转周期）：假设两块 patch 形状相同、彼此差一个平移。
+    平移向量取形心均值差 —— 周期边界上这是精确的，不需要迭代求。
+
+    配对判据三条，任一不满足即报错（不静默降级成零梯度，那会让「周期」变成
+    「透射」而结果看起来正常）：
+
+    1. 平移后形心距离 ``<= tolerance``；
+    2. 两侧法向近似反向（``dot < -0.99``）；
+    3. 一一对应（没有两个 A 面配到同一个 B 面）。
+
+    Args:
+        faces: 面拓扑（取 ``center`` / ``normal``）。
+        face_index_a: A 侧 patch 的面全局编号。
+        face_index_b: B 侧 patch 的面全局编号。
+        tolerance: 平移后形心距离上限（与网格同长度单位）。
+
+    Returns:
+        ``(len(face_index_a),)`` int64，A 的每个面在 **B 侧**对应的面全局编号。
+
+    Raises:
+        ValueError: 面数不等、配对距离超限、法向不反向，或出现重复配对。
+    """
+    if face_index_a.shape != face_index_b.shape:
+        raise ValueError(
+            "周期边界两侧的面数必须相等："
+            f"A 有 {int(face_index_a.numel())} 个，B 有 {int(face_index_b.numel())} 个"
+        )
+    if tolerance <= 0.0:
+        raise ValueError(f"tolerance 必须 > 0，收到 {tolerance!r}")
+
+    n_faces = int(face_index_a.numel())
+    if n_faces == 0:
+        return torch.empty(0, dtype=torch.long, device=face_index_a.device)
+
+    center_a = faces.center[face_index_a]
+    center_b = faces.center[face_index_b]
+    shift = center_b.mean(dim=0) - center_a.mean(dim=0)
+    target = center_a + shift
+
+    # 分块最近邻，避免 na × nb 的完整距离矩阵。
+    matches = torch.empty(n_faces, dtype=torch.long, device=center_a.device)
+    for start in range(0, n_faces, _PERIODIC_CHUNK):
+        stop = min(start + _PERIODIC_CHUNK, n_faces)
+        distance = torch.cdist(target[start:stop], center_b)
+        matches[start:stop] = distance.argmin(dim=1)
+
+    # 不用 Tensor.norm：它在 torch 的类型存根里返回 partially-unknown，会触发
+    # basedpyright 的 reportUnknownMemberType（metrics.py / boundary.py 同一套理由）。
+    offset = center_b[matches] - target
+    closest = (offset * offset).sum(dim=-1).sqrt()
+    worst = float(closest.max())
+    if worst > tolerance:
+        raise ValueError(
+            f"周期边界配对失败：最大形心偏差 {worst:.6e} 超过容差 {tolerance:.6e}。"
+            "常见原因：两侧 patch 面数虽等但形状不同（不支持旋转周期），"
+            "或网格本身不满足平移周期"
+        )
+
+    dot = (faces.normal[face_index_a] * faces.normal[face_index_b[matches]]).sum(dim=-1)
+    if bool((dot > _PERIODIC_NORMAL_DOT).any()):
+        bad = float(dot.max())
+        raise ValueError(
+            f"周期边界两侧法向未反向（最大点积 {bad:.4f}，要求 < {_PERIODIC_NORMAL_DOT}）；"
+            "配对面上两个面的外法向应彼此相反"
+        )
+
+    # 一一对应：排序后比较相邻元素（不用 torch.unique，理由同 validate_patches）。
+    ordered = torch.sort(matches).values
+    if n_faces > 1 and bool((ordered[1:] == ordered[:-1]).any()):
+        raise ValueError(
+            "周期边界配对出现重复：多个 A 面配到了同一个 B 面，说明两块 patch 的几何并非一一对应"
+        )
+
+    return face_index_b[matches]

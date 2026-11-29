@@ -199,7 +199,7 @@ p   = 0.1
 
 | 键 | 类型 | 默认 | 说明 |
 |----|------|------|------|
-| `kind` | str | 必填 | `wall` / `wall_no_slip` / `farfield` / `inlet` / `outlet` / `symmetry` / `periodic` |
+| `kind` | str | 必填 | 八种之一，见 §7.2 的 ghost 构造表 |
 
 按 `kind` 追加的必填键：
 
@@ -235,7 +235,7 @@ p    = 1.0
 | `inlet` | 直接取 `[boundary.<name>.state]` | 已实现 |
 | `outlet` | ρ 与速度零梯度外推，**静压钉到 `p`** | 已实现 |
 | `farfield` | `u·n < 0`（入流）取远流状态，否则零梯度 | 已实现（简化判断） |
-| `periodic` | 需要面配对信息 | **未实现** |
+| `periodic` | ghost 取**对侧配对单元**状态（几何配对，非面号顺序） | 已实现 |
 
 `wall` 与 `wall_no_slip` 的区别**只有一处**，后果却完全不同：
 

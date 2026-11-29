@@ -4,9 +4,9 @@
 然后走与内部面相同的 HLLC。这样边界与内部的离散保持一致，也不会出现两套通量
 实现彼此漂移。
 
-**M1 实现的类型**：``wall`` / ``symmetry`` / ``inlet`` / ``outlet`` / ``farfield``。
-``periodic`` 未实现 —— 它需要面配对信息，而 ``BoundaryPatch`` 目前只存面号，
-不存「哪张面配哪张面」。这一项留待 2D 算例真正需要时再做。
+**已实现的类型**见 ``_IMPLEMENTED_KINDS``（八种）。``periodic`` 的配对由
+:func:`pycfd.mesh.boundary.match_periodic_faces` 在 ``case/`` 阶段按**几何**算出，
+不依赖面号顺序 —— CGNS 的面序在两侧不保证对齐。
 
 各类型的 ghost 语义：
 
@@ -14,7 +14,7 @@
   动量通量只剩压力项。
 - ``wall_no_slip``：**全部**速度分量取反（无滑移壁），面心插值速度恰为 0。密度与压力
   零梯度（绝热）。这是 NS 粘性通量能算出壁面剪应的前提 —— 用滑移壁算 Couette，壁面
-  摩擦恒为零。等温壁（给 ``T_wall``）尚未实现。
+  摩擦恒为零。给出 ``temperature`` 即等温壁，否则绝热。
 - ``inlet``：ghost 直接取给定状态。
 - ``outlet``：密度与速度零梯度外推，只把静压钉到给定值。
 - ``supersonic_outlet``：**纯零梯度**（ghost = owner 原样），不区分流入/流出。超声速
@@ -23,6 +23,8 @@
 - ``farfield``：法向速度朝内（``u·n < 0``）视为入流，取远场状态；否则零梯度。
   这是**简化判断** —— 严格做法要按 1D Riemann 不变量区分声波方向，亚声速出口在
   强逆压梯度下会与严格解有偏差。M1 的算例（Sod、均匀来流）都用不到这个边界。
+- ``periodic``：ghost 取**对侧配对单元**的状态。两侧都是内部单元，不存在「外部」
+  信息 —— 这正是周期性的含义。``pair_owner`` 在 ``case/`` 阶段由几何配对算出。
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ _IMPLEMENTED_KINDS: tuple[str, ...] = (
     "inlet",
     "outlet",
     "farfield",
+    "periodic",
 )
 
 #: 需要给定状态的类型。
@@ -64,6 +67,11 @@ class BoundaryRegion:
         pressure: 静压；``outlet`` 必填。
         temperature: 壁面**无量纲**温度 ``T_hat``；``wall_no_slip`` 用。给出即等温壁，
             不给则绝热（零梯度）。有量纲 → 无量纲的换算在 ``case/`` 完成。
+        pair_owner: ``(n_patch_faces,)`` int64，``periodic`` 专用：本 patch 每个面对应的
+            **对侧单元**编号。ghost 直接取 ``q[pair_owner]`` —— 周期边界两侧都是内部
+            单元，不存在「外部」信息，这正是周期性要表达的东西。配对由
+            :func:`pycfd.mesh.boundary.match_periodic_faces` 算面号，``case/`` 把面号
+            换成单元号后传进来。
     """
 
     kind: str
@@ -71,6 +79,7 @@ class BoundaryRegion:
     state: tuple[float, float, float, float, float] | None = None
     pressure: float | None = None
     temperature: float | None = None
+    pair_owner: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in _IMPLEMENTED_KINDS:
@@ -79,6 +88,19 @@ class BoundaryRegion:
             raise ValueError(f"{self.kind} 边界必须给出 state")
         if self.kind == "outlet" and self.pressure is None:
             raise ValueError("outlet 边界必须给出 pressure")
+        if self.kind == "periodic":
+            if self.pair_owner is None:
+                raise ValueError("periodic 边界必须给出 pair_owner（配对侧单元号）")
+            if self.pair_owner.shape != self.face_index.shape:
+                raise ValueError(
+                    "pair_owner 必须与 face_index 等长："
+                    f"{tuple(self.pair_owner.shape)} vs {tuple(self.face_index.shape)}"
+                )
+        elif self.pair_owner is not None:
+            raise ValueError(
+                f"pair_owner 只对 periodic 生效，收到 kind={self.kind!r}；"
+                "其它边界类型的 ghost 不来自配对单元"
+            )
         if self.temperature is not None:
             if self.kind != "wall_no_slip":
                 raise ValueError(
@@ -240,6 +262,11 @@ def _ghost_for(
     normal: torch.Tensor,
 ) -> torch.Tensor:
     """按类型算一个 patch 的 ghost 状态。"""
+    if region.kind == "periodic":
+        # 周期边界：ghost 就是**对侧配对单元**的状态。两侧都是内部单元，不存在
+        # 「外部」信息 —— 这正是周期性要表达的东西，不需要构造镜像状态。
+        assert region.pair_owner is not None  # __post_init__ 已校验
+        return conserved.q[region.pair_owner]
     if region.kind == "supersonic_outlet":
         # 纯零梯度：不给任何入流回退，超声速出流时外部信息本就不该进来。
         return conserved.q[owner]

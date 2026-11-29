@@ -141,8 +141,10 @@ def test_uncovered_boundary_face_is_rejected() -> None:
 
 def test_unknown_kind_is_rejected() -> None:
     mesh, _ = _setup()
+    # 这里曾用 ``"periodic"`` 代表「未知类型」，它实现后就不再是未知了 —— 换成
+    # 真正不存在的名字，断言（报「未知的边界类型」）保持原样。
     with pytest.raises(ValueError, match="未知的边界类型"):
-        BoundaryRegion(kind="periodic", face_index=mesh.patches[0].face_index)
+        BoundaryRegion(kind="not_a_real_kind", face_index=mesh.patches[0].face_index)
 
 
 def test_missing_required_field_is_rejected() -> None:

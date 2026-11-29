@@ -205,7 +205,7 @@ case/
 | `solver/` 通量 | 部分实现（M1） | 仅 HLLC；Roe / Hanel 未实现 |
 | `solver/` 重构与限制器 | **已实现（M1/M2）** | 结构化逐轴差分；非结构 GG/LSQ 梯度 + 限幅（`muscl` 须配 SSP） |
 | `solver/` 时间推进（显式） | 部分实现（M1/M2） | 仅 RK4 / SSP-RK3 + CFL（含显式扩散限制）；一次 Euler 未实现 |
-| `solver/` 边界条件 | 部分实现（M1/M2） | 七种已实现（含 `supersonic_outlet`、等温壁）；`periodic` 未实现 |
+| `solver/` 边界条件 | **已实现（M1/M2）** | 八种全实现（含 `periodic`、等温壁、`supersonic_outlet`） |
 | `solver/` 时间推进（隐式） | 待实现（M3） | dual-time、LU-SGS |
 | `solver/` 线性求解 | 待实现（M3） | GMRES + 预条件 |
 | `solver/` Jacobian | 待实现（M3） | autograd |

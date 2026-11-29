@@ -22,7 +22,7 @@ import torch
 from pycfd.case.schema import BoundarySpec, Case, StateSpec
 from pycfd.core.errors import CaseError
 from pycfd.core.runtime import Runtime
-from pycfd.mesh.boundary import BoundaryKind
+from pycfd.mesh.boundary import BoundaryKind, BoundaryPatch, match_periodic_faces
 from pycfd.mesh.loaders import build_structured, load_cgns
 from pycfd.mesh.structured import StructuredMesh
 from pycfd.mesh.transform import scale_mesh
@@ -40,8 +40,8 @@ _ACTIVE_AXES: dict[int, tuple[str, ...]] = {
     3: ("x", "y", "z"),
 }
 
-#: M1 能实现的边界类型。``periodic`` 未实现 —— 它需要面配对信息，而
-#: ``BoundaryPatch`` 只存面号、不存「哪张面配哪张面」，待 2D 算例真正需要时再做。
+#: 能实现的边界类型。``periodic`` 需要面配对：``case/`` 调
+#: :func:`pycfd.mesh.boundary.match_periodic_faces` 把面号配成 ``pair_owner``。
 _M1_SUPPORTED: tuple[BoundaryKind, ...] = (
     BoundaryKind.WALL,
     BoundaryKind.WALL_NO_SLIP,
@@ -50,6 +50,7 @@ _M1_SUPPORTED: tuple[BoundaryKind, ...] = (
     BoundaryKind.INLET,
     BoundaryKind.OUTLET,
     BoundaryKind.FARFIELD,
+    BoundaryKind.PERIODIC,
 )
 
 
@@ -222,6 +223,7 @@ def build_boundary_regions(
     """
     specs = check_boundaries(case, mesh)
     patches = {patch.name: patch for patch in mesh.patches}
+    tolerance = _periodic_tolerance(mesh)
 
     regions: list[BoundaryRegion] = []
     for spec in specs:
@@ -230,6 +232,11 @@ def build_boundary_regions(
             if spec.state is None
             else (spec.state.rho, spec.state.u, spec.state.v, spec.state.w, spec.state.p)
         )
+        pair_owner = (
+            _periodic_pair_owner(case, mesh, patches, spec, tolerance)
+            if spec.kind is BoundaryKind.PERIODIC
+            else None
+        )
         regions.append(
             BoundaryRegion(
                 kind=spec.kind.value,
@@ -237,9 +244,55 @@ def build_boundary_regions(
                 state=state,
                 pressure=spec.pressure,
                 temperature=_nondimensional_wall_temperature(case, spec),
+                pair_owner=pair_owner,
             )
         )
     return tuple(regions)
+
+
+def _periodic_tolerance(mesh: StructuredMesh | UnstructuredMesh) -> float:
+    """周期配对的形心容差：面形心包围盒最大跨度的 ``1e-6``。
+
+    规则周期网格上配对偏差是浮点级（相对 ~1e-16），这个阈值足够严到能抓住错配；
+    放宽到 ``1e-6`` 是为了容纳「坐标写成单精度再转回双精度」的导入网格。
+    """
+    center = mesh.faces.center
+    span = center.max(dim=0).values - center.min(dim=0).values
+    scale = float(span.max())
+    return max(scale, 1.0) * 1e-6
+
+
+def _periodic_pair_owner(
+    case: Case,
+    mesh: StructuredMesh | UnstructuredMesh,
+    patches: dict[str, BoundaryPatch],
+    spec: BoundarySpec,
+    tolerance: float,
+) -> torch.Tensor:
+    """算出 ``periodic`` patch 每个面对应的**对侧单元**号。
+
+    几何配对看面（:func:`pycfd.mesh.boundary.match_periodic_faces`），而 ghost 需要的是
+    状态所在的单元 —— 所以这里把「对侧面号」再映射成 ``faces.owner``。周期边界两面都是
+    边界（``neighbor == -1``），状态只能从 owner 侧取。
+    """
+    if spec.pair is None:
+        raise CaseError(
+            f"{case.source}: [boundary.{spec.name}] kind = 'periodic' 必须给出 pair"
+            "（指向对侧 patch 名）"
+        )
+    other = patches.get(spec.pair)
+    if other is None:
+        raise CaseError(
+            f"{case.source}: [boundary.{spec.name}] 的 pair = {spec.pair!r} 不在网格 patch 中；"
+            f"现有 patch 为 {sorted(patches)}"
+        )
+    paired = match_periodic_faces(
+        mesh.faces,
+        patches[spec.name].face_index,
+        other.face_index,
+        tolerance=tolerance,
+    )
+    return mesh.faces.owner[paired]
 
 
 def _nondimensional_wall_temperature(case: Case, spec: BoundarySpec) -> float | None:
