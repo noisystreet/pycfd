@@ -253,8 +253,16 @@ temperature = 280.0    # K（有 [freestream] 时）；不给则绝热
 
 `temperature` 在其它 `kind` 上给出会直接报错 —— 无粘的 `wall` 不传热，写了也没有意义。
 
-等温壁的 ghost 温度取 `T_ghost = 2 T_wall - T_owner`，使**面心温度**恰为 `T_wall`。
-若这使 `T_ghost <= 0`（壁温过低）会在构造时报错，而不是让 `sqrt(T)` 静默产生 nan。
+等温壁的 ghost 为：**压力零梯度**（`p_ghost = p_owner`），温度按
+`T_ghost = 2 T_wall - T_owner` 定（使面心温度恰为 `T_wall`），密度由 EOS 反推
+`rho_ghost = γ·p_owner / T_ghost`。顺序很重要 —— 若反过来让密度零梯度、压力随温度变，
+壁面会出现虚假压力阶跃，HLLC 会把它读成一股力（实测产生 `max|u| ~ 1e-4` 的假流动）。
+
+若 `T_ghost <= 0`（壁温过低）会在构造时报错，而不是让 `sqrt(T)` 静默产生 nan。
+
+**退化方向不要设等温壁**：1D/2D 网格在某些方向上只有一层单元，那些 patch 没有真实温度
+梯度，等温条件会在那里凭空造出法向梯度。退化方向用 `symmetry`（或干脆不写，结构化网格
+会自动补 `symmetry`）。
 
 两点必须注意：
 

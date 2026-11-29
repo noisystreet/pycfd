@@ -218,3 +218,53 @@ def test_adiabatic_wall_conserves_energy() -> None:
     final, _ = integrate(conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions)
 
     assert abs(_total_energy(final) - initial_energy) / initial_energy < 1e-10
+
+
+def test_linear_temperature_profile_is_approximately_steady() -> None:
+    """等温壁之间的线性温度场应**近似保持**：相对 ``L∞`` 漂移 < 2e-4。
+
+    这个场景同时检查三件事：等温壁的 ghost 构造、内部导热通量、以及壁面通量的自洽性。
+
+    它**不是**收敛性测试，也不能当收敛性用 —— 两个原因：
+
+    1. ``mu_hat(T_hat)`` 随温度变化 ⇒ ``k`` 不是常数 ⇒ 精确稳态满足 ``k(T)·dT/dx = C``，
+       剖面本来就不是严格直线。这份偏差与网格无关。
+    2. 一阶空间格式下离散误差与上面那份物理偏差同量级（实测都落在 5e-5 附近）。
+
+    真正修掉的是一个 bug：等温壁最初把 ghost 压力按 ``p = rho·R*·T`` 从温度反推，于是
+    壁面出现虚假压力阶跃 → 产生 ``max|u| ~ 2e-4`` 的假流动 → 温度场被对流污染，
+    相对误差高达 **4.7e-2** 且不随网格收敛。改成「压力零梯度、密度由 EOS 反推」后
+    误差降到 5.5e-5、假流动降到 9e-9。这条测试就是为了钉住那个修复。
+    """
+    delta = 1e-3
+    mesh, _ = _uniform_1d(16)
+    x = mesh.cells.center[:, 0]
+    zero = torch.zeros_like(x)
+    temperature = 1.0 - delta + 2.0 * delta * x
+    prim = Primitive(
+        rho=1.0 / temperature,
+        vel=torch.stack([zero, zero, zero], dim=1),
+        p=torch.full_like(x, 1.0 / _GAMMA),
+        T=temperature,
+    )
+    conserved = IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, mesh.cells.volume)
+    regions = tuple(
+        BoundaryRegion(
+            kind="wall_no_slip",
+            face_index=patch.face_index,
+            temperature=1.0 - delta if patch.name.endswith("min") else 1.0 + delta,
+        )
+        if patch.name in ("x_min", "x_max")
+        else BoundaryRegion(kind="symmetry", face_index=patch.face_index)
+        for patch in mesh.patches
+    )
+    options = IntegrateOptions(
+        gamma=_GAMMA, cfl=0.4, t_end=0.2, scheme="rk4", viscous=_model(reynolds=10.0)
+    )
+
+    final, _ = integrate(conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions)
+
+    drift = float((IdealGas(gamma=_GAMMA).primitive(final).T - temperature).abs().max())
+    assert drift / (2.0 * delta) < 2.0e-4
+    # 假流动必须被压到可忽略：否则温度场会被对流污染，上面的漂移就不只是离散误差。
+    assert float(IdealGas(gamma=_GAMMA).primitive(final).vel.abs().max()) < 1.0e-6

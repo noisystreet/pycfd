@@ -293,3 +293,27 @@ def test_too_low_wall_temperature_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="ghost 温度非正"):
         _ghost(mesh, conserved, regions)
+
+
+def test_isothermal_wall_keeps_pressure_zero_gradient() -> None:
+    """等温壁必须**压力零梯度**，密度由 EOS 反推。
+
+    反过来做（密度零梯度、压力随温度反推）会在壁面造出一个虚假压力阶跃：静止流体里
+    壁面法向压力本应近似常数，阶跃会被 HLLC 的动量通量读成一股虚力。实测那会产生
+    ``max|u| ~ 1e-4`` 的假流动，把温度场通过对流污染掉 —— 而现象是"等温壁的稳态剖面
+    不随网格收敛"，根因却在边界，很难定位。
+    """
+    mesh, conserved = _setup()
+    eos = IdealGas(gamma=_GAMMA)
+    prim = eos.primitive(conserved)
+    n_interior = mesh.faces.n_interior
+    owner = mesh.faces.owner[n_interior:]
+
+    ghost = _ghost(mesh, conserved, _all_patches(mesh, "wall_no_slip", temperature=1.2))
+    ghost_prim = eos.primitive(
+        Conserved(q=ghost, volume=torch.ones(ghost.shape[0], dtype=ghost.dtype))
+    )
+
+    assert torch.allclose(ghost_prim.p, prim.p[owner], atol=1e-12)
+    # 密度则必须变：它是压力与温度一起定出来的。
+    assert not torch.allclose(ghost_prim.rho, prim.rho[owner], atol=1e-6)

@@ -136,9 +136,14 @@ def _no_slip(
             "等温壁的 ghost 温度非正：T_wall 太低或来流温度太高。"
             "T_ghost = 2*T_wall - T_owner 必须为正"
         )
-    # p = rho R* T，R* = 1/gamma
-    ghost_pressure = prim.rho[owner] * ghost_temperature / eos.gamma
-    return _pack(prim.rho[owner], -prim.vel[owner], ghost_pressure, eos.gamma)
+    # **压力零梯度，密度由 EOS 反推**（ρ = γ p / T，因 R* = 1/γ）。
+    #
+    # 反过来做（密度零梯度、压力由 EOS 反推）在壁面造出一个**虚假压力阶跃**：
+    # 静止流体里壁面法向压力本应近似常数，阶跃会被 HLLC 的动量通量读成一股虚力。
+    # 实测后果是产生 max|u| ~ 1e-4 的假流动，把温度场通过对流污染掉 —— 表现为
+    # "等温壁的稳态温度剖面不随网格收敛"，而根因在边界而不是离散格式。
+    ghost_density = eos.gamma * prim.p[owner] / ghost_temperature
+    return _pack(ghost_density, -prim.vel[owner], prim.p[owner], eos.gamma)
 
 
 def _extruded(
