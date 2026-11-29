@@ -78,7 +78,8 @@ class ViscousModel:
         reynolds: ``Re = rho_ref U_ref L_ref / mu_ref``，须 ``> 0``。
         prandtl: ``Pr``，须 ``> 0``。
         gamma: 比热比，须 ``> 1``（能量通量里的 ``1/(gamma-1)``）。
-        sutherland: 无量纲 Sutherland 模型 ``mu_hat(T_hat)``。
+        sutherland: 无量纲 Sutherland 模型 ``mu_hat(T_hat)``；``None`` 表示**常数粘度**
+            ``mu_hat ≡ 1``（即 ``mu = mu_ref``）。
 
     Note:
         打包成对象而不是四个平铺参数，一是 ``viscous_flux`` 的参数预算，二是这四项
@@ -88,7 +89,15 @@ class ViscousModel:
     reynolds: float
     prandtl: float
     gamma: float
-    sutherland: Sutherland
+    #: ``None`` = 常数粘度（``mu_hat = 1``）。**注意这与"Pr 是不是常数"无关**：Pr 一直
+    #: 是算例给的常数；随温度变的是 ``mu_hat``。所以"常数 k"要求的是常数 ``mu_hat``。
+    sutherland: Sutherland | None = None
+
+    def dynamic_viscosity(self, temperature: torch.Tensor) -> torch.Tensor:
+        """无量纲动力粘度 ``mu_hat(T_hat)``；常数粘性时与温度无关，恒为 1。"""
+        if self.sutherland is None:
+            return torch.ones_like(temperature)
+        return self.sutherland(temperature)
 
     def __post_init__(self) -> None:
         if not self.reynolds > 0.0:
@@ -211,7 +220,7 @@ def viscous_flux(
 
     # mu_hat(T_hat)/Re：面温度上的粘度。Sutherland 对非正温度会抛错，此处温度来自
     # EOS 的 p/rho，正性由求解器的正性修正保证。
-    dynamic = model.sutherland(temperature_face) / model.reynolds
+    dynamic = model.dynamic_viscosity(temperature_face) / model.reynolds
 
     stress_dot_normal = _stress_dot_normal(grad_vel_face, dynamic, faces.normal)
     conduction = (dynamic / (model.prandtl * (model.gamma - 1.0))) * (

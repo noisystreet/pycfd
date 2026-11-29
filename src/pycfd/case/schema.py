@@ -55,8 +55,10 @@ class PhysicsConfig:
         reynolds: 雷诺数 ``Re = rho_∞ a_∞ L_ref / mu_ref``（``L_ref ≡ 1``）。**只对
             ``navier_stokes`` 有意义**；它已唯一确定 ``mu_ref``，所以算例**不再**填
             Pa·s 的 ``mu``（超定会静默二选一）。
+        viscosity: ``"sutherland"``（默认，μ 随温度变）或 ``"constant"``（μ ≡ μ_ref）。
         sutherland: 有量纲 Sutherland 常数 ``S``，K。归一化后 ``S* = S / T_ref``，
-            ``T_ref = T_∞`` 由 ``[freestream]`` 给出。
+            ``T_ref = T_∞`` 由 ``[freestream]`` 给出。仅在 ``viscosity = "sutherland"``
+            时使用。
         prandtl: 普朗特数，粘性流动使用。
 
     Note:
@@ -68,6 +70,7 @@ class PhysicsConfig:
     gamma: float = 1.4
     gas_constant: float = 287.0
     reynolds: float | None = None
+    viscosity: str = "sutherland"
     sutherland: float = SUTHERLAND_AIR
     prandtl: float = 0.72
 

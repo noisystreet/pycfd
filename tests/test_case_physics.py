@@ -204,6 +204,7 @@ def test_navier_stokes_is_accepted_with_both_inputs(tmp_path: Path) -> None:
     assert model is not None
     assert model.reynolds == pytest.approx(1.0e5)
     # S* = S / T_inf：无量纲化在 case 层完成，求解器只看见 S*
+    assert model.sutherland is not None
     assert model.sutherland.sutherland_ratio == pytest.approx(SUTHERLAND_AIR / 300.0)
 
 
@@ -222,4 +223,49 @@ def test_reynolds_must_be_positive(tmp_path: Path) -> None:
         _load(
             tmp_path,
             physics='\n[physics]\nmodel = "navier_stokes"\nreynolds = -1.0\n',
+        )
+
+
+def test_constant_viscosity_produces_no_sutherland_model(tmp_path: Path) -> None:
+    """``viscosity = "constant"`` ⇒ ``ViscousModel.sutherland is None``（μ̂ ≡ 1）。
+
+    这条通道的用途是做**可核对**的热传导验证：``mu_hat`` 常数 ⇒ ``k`` 常数 ⇒
+    线性温度场是精确稳态。用 Sutherland 时 ``k`` 随温度变，精确稳态本来就不是直线。
+    """
+    from pycfd.case import build_viscous_model
+
+    case = _load(
+        tmp_path,
+        physics=(
+            '\n[physics]\nmodel = "navier_stokes"\nreynolds = 1.0e3\nviscosity = "constant"\n'
+        ),
+        extra=_FREESTREAM,
+    )
+
+    model = build_viscous_model(case)
+    assert model is not None
+    assert model.sutherland is None
+
+
+def test_sutherland_is_default_and_yields_a_model(tmp_path: Path) -> None:
+    """不写 ``viscosity`` 时按 Sutherland —— 粘度的温度依赖是默认行为，不是选项。"""
+    from pycfd.case import build_viscous_model
+
+    case = _load(
+        tmp_path,
+        physics='\n[physics]\nmodel = "navier_stokes"\nreynolds = 1.0e3\n',
+        extra=_FREESTREAM,
+    )
+
+    model = build_viscous_model(case)
+    assert model is not None
+    assert model.sutherland is not None
+
+
+def test_viscosity_rejected_for_euler(tmp_path: Path) -> None:
+    """Euler 下给 ``viscosity`` 报错 —— 与 ``sutherland`` 同一套「配了不生效」规则。"""
+    with pytest.raises(CaseError, match="viscosity 只对"):
+        _load(
+            tmp_path,
+            physics='\n[physics]\nmodel = "euler"\nviscosity = "constant"\n',
         )

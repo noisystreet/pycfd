@@ -161,6 +161,6 @@ def _viscous_dt(
     ``ν = mu_hat(T_hat) / (Re * rho_hat)`` —— ``Re`` 在分母：它**越大**（粘性越小），
     允许的步长越大，Euler 极限下这条限制自动消失。
     """
-    kinematic = viscous.sutherland(prim.T) / (viscous.reynolds * prim.rho)
+    kinematic = viscous.dynamic_viscosity(prim.T) / (viscous.reynolds * prim.rho)
     spacing = _cell_spacing(conserved, faces)
     return float((VISCOUS_SAFETY * spacing * spacing / (2.0 * kinematic)).min())

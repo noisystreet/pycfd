@@ -59,7 +59,9 @@ _MESH_STRUCTURED_KEYS = frozenset(
     {"kind", "dim", "nx", "ny", "nz", "x_min", "x_max", "y_min", "y_max", "z_min", "z_max"}
 )
 _MESH_FILE_KEYS = frozenset({"kind", "path", "format", "scale"})
-_PHYSICS_KEYS = frozenset({"model", "gamma", "gas_constant", "reynolds", "sutherland", "prandtl"})
+_PHYSICS_KEYS = frozenset(
+    {"model", "gamma", "gas_constant", "reynolds", "viscosity", "sutherland", "prandtl"}
+)
 _FREESTREAM_KEYS = frozenset({"mach", "pressure", "temperature"})
 _INITIAL_KEYS = frozenset({"kind", "state", "split", "left", "right", "path"})
 _STATE_KEYS = frozenset({"rho", "u", "v", "w", "p"})
@@ -284,6 +286,13 @@ def _parse_physics(raw: dict[str, Any], source: Path) -> PhysicsConfig:
     gas_constant = _positive(
         _get_float(raw, "gas_constant", where, source, 287.0), "gas_constant", where, source
     )
+    viscosity = _choice(
+        _get_str(raw, "viscosity", where, source, "sutherland"),
+        ("sutherland", "constant"),
+        "viscosity",
+        where,
+        source,
+    )
     reynolds = _get_optional_float(raw, "reynolds", where, source)
     if reynolds is not None and not reynolds > 0.0:
         _fail(source, where, f"reynolds 必须 > 0，收到 {reynolds!r}")
@@ -295,6 +304,7 @@ def _parse_physics(raw: dict[str, Any], source: Path) -> PhysicsConfig:
         gamma=gamma,
         gas_constant=gas_constant,
         reynolds=reynolds,
+        viscosity=viscosity,
         sutherland=_positive(
             _get_float(raw, "sutherland", where, source, SUTHERLAND_AIR),
             "sutherland",
@@ -355,13 +365,14 @@ def _check_viscous_fields(
             "physics",
             'reynolds 只对 model = "navier_stokes" 生效（当前 "euler"）；删掉这一行即可',
         )
-    if "sutherland" in raw_physics:
-        _fail(
-            source,
-            "physics",
-            'sutherland 只对 model = "navier_stokes" 生效（当前 "euler"）；'
-            "空气默认值 110.4 K 已内置，无需显式写",
-        )
+    for key in ("viscosity", "sutherland"):
+        if key in raw_physics:
+            _fail(
+                source,
+                "physics",
+                f'{key} 只对 model = "navier_stokes" 生效（当前 "euler"）；'
+                "Euler 没有粘性，写这些字段只会让人以为开了粘性",
+            )
 
 
 def _build_scales(

@@ -291,9 +291,16 @@ def build_viscous_model(case: Case) -> ViscousModel | None:
     if case.physics.reynolds is None:
         raise CaseError(f"{case.source}: navier_stokes 需要 reynolds")
 
+    # "constant" 就是 mu_hat ≡ 1：给 None 让求解器走常数粘度分支。
+    # Sutherland 需要 T_ref，所以只有非 constant 分支才用到 freestream.temperature。
+    sutherland = (
+        None
+        if case.physics.viscosity == "constant"
+        else Sutherland.from_dimensions(case.physics.sutherland, case.freestream.temperature)
+    )
     return ViscousModel(
         reynolds=case.physics.reynolds,
         prandtl=case.physics.prandtl,
         gamma=case.physics.gamma,
-        sutherland=Sutherland.from_dimensions(case.physics.sutherland, case.freestream.temperature),
+        sutherland=sutherland,
     )

@@ -7,6 +7,35 @@
 
 ## [Unreleased]
 
+### Added（常数粘度通道 `viscosity = "constant"`，用于可核对的热传导验证）
+
+`[physics].viscosity`：`"sutherland"`（默认，`mu` 随温度变）或 `"constant"`
+（`mu ≡ mu_ref`，即 `mu_hat ≡ 1`）。只对 `navier_stokes` 生效，Euler 下给出即报错。
+
+**为什么需要它。** 上一轮做「线性温度场应保持」的验证时只做到 `5.5e-5` 且不随网格收敛，
+当时判断是 `k(T)` 的物理效应 —— 这次把它变成可核对的：固定 `mu_hat` 后 `k` 也固定，
+线性温度场成为**精确**稳态。实测：
+
+| n | 相对 L∞ 漂移 | max\|u\| |
+|---|---|---|
+| 8 | `0` | `0` |
+| 16 / 32 / 64 | `1.1e-13` | `~1.7e-17` |
+
+机器精度。这比收敛阶更有说服力 —— 它不依赖解析解的截断误差，也不被 `k(T)` 掩盖。
+
+**顺带澄清一处容易搞混的事**：Prandtl 数**一直是常数**（层流假设，`[physics].prandtl`
+默认 0.72），随温度变的只有 `mu_hat`。所以「想要常数 `k`」要改的是 `viscosity`，不是
+`prandtl` —— 这点已写进 CASE_FORMAT §5.1，免得后来人（包括我）再绕一圈。
+
+**实现**：`ViscousModel.sutherland` 变成可选（`None` = 常数粘度），新增
+`dynamic_viscosity(T)` 封装分支，`viscous_flux` 与 `cfl_dt` 都走它 —— 两个地方各写一次
+`if None` 就会出现"步长按 Sutherland 算、通量按常数算"这种缝合怪。
+
+**测试**（+4 条）：case 层三条（`constant` ⇒ `sutherland is None`、默认仍是 Sutherland、
+Euler 下报错）+ 端到端「常数粘度下线性温度场精确保持（< 1e-11）」。
+
+just ci 全绿 353 passed。
+
 ### Fixed（等温壁的虚假压力阶跃：`max|u| ~ 2e-4` 的假流动）
 
 等温壁的第一版把 ghost 压力按 `p = rho·R*·T` 从温度反推（即**密度**零梯度）。这在壁面

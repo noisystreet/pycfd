@@ -98,7 +98,8 @@ hexahedron / tetra / wedge / pyramid 混合单元）；`case/` 侧的接线与�
 | `gamma` | float | `1.4` | `> 1.0` |
 | `gas_constant` | float | `287.0` | `> 0`，单位 J/(kg·K) |
 | `reynolds` | float | — | `> 0`；**只对 `navier_stokes`**（必填）。Euler 下给出即报错 |
-| `sutherland` | float | `110.4` | `> 0`，单位 K；**只对 `navier_stokes`**。空气默认值 |
+| `viscosity` | str | `"sutherland"` | `"sutherland"` / `"constant"`；**只对 `navier_stokes`** |
+| `sutherland` | float | `110.4` | `> 0`，单位 K；**只对 `navier_stokes`**。仅在 `viscosity = "sutherland"` 时使用 |
 | `prandtl` | float | `0.72` | `> 0`；粘性流动使用 |
 
 **不提供**「空气/水」之类预设名。物性一律显式写数值——预设会隐藏单位与量级假设。
@@ -114,6 +115,15 @@ Sutherland 又要求 `mu_ref = mu(T_∞)`。两者必须相等，因此**给 `Re
 
 `model = "navier_stokes"` 还**必须**给 `[freestream]`：`S* = S/T_∞` 里的 `T_ref` 只能
 取来流温度（ADR 0003），没有替代来源。缺了会在解析阶段报错，而不是让求解器去猜。
+
+`viscosity = "constant"` 表示 `mu ≡ mu_ref`（无量纲 `mu_hat ≡ 1`）。**默认是 Sutherland**，
+因为粘度的温度依赖是物理的一部分，不该是可选项。常数粘度的用途是**可核对的验证**：
+`mu_hat` 固定 ⇒ 导热系数 `k` 也固定，于是等温壁之间的线性温度场是**精确**稳态，能被
+验证到机器精度。用 Sutherland 时 `k = k(T)`，精确稳态满足 `k(T)·dT/dx = C`、剖面本来
+就不是直线，这份偏差与网格无关，会盖住离散误差。
+
+注意：**`prandtl` 始终是常数**（层流假设），随温度变的只有 `mu_hat`。所以「想要常数
+`k`」要改的是 `viscosity`，不是 `prandtl`。
 
 粘性模型本身见 [solver/viscosity.py](../src/pycfd/solver/viscosity.py) 的模块文档：
 归一化后 `mû(T̂) = T̂^{3/2}(1 + S*)/(T̂ + S*)`，其中 `S* = S / T_ref`，`mu_suth` 与

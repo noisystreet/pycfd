@@ -145,7 +145,7 @@ def test_conduction_gives_fourier_flux() -> None:
     # 这一条同时验证了「粘度随温度变化」确实生效 —— 用常数粘度会直接失败。
     # 直接用面心几何算温度，不经过实现里的插值 —— 否则就是用实现验证自己。
     face_y = faces.center[: faces.n_interior][mask, 1]
-    mu_face = _model().sutherland(1.0 + temperature_slope * face_y)
+    mu_face = _model().dynamic_viscosity(1.0 + temperature_slope * face_y)
     k = mu_face / (_RE * _PR * (_GAMMA - 1.0))
     expected = -k * temperature_slope * area
 

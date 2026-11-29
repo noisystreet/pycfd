@@ -268,3 +268,48 @@ def test_linear_temperature_profile_is_approximately_steady() -> None:
     assert drift / (2.0 * delta) < 2.0e-4
     # 假流动必须被压到可忽略：否则温度场会被对流污染，上面的漂移就不只是离散误差。
     assert float(IdealGas(gamma=_GAMMA).primitive(final).vel.abs().max()) < 1.0e-6
+
+
+def test_constant_viscosity_preserves_linear_temperature_exactly() -> None:
+    """常数粘度下，等温壁之间的线性温度场是**精确**稳态：漂移应在机器精度量级。
+
+    与 ``test_linear_temperature_profile_is_approximately_steady`` 成对：那条用 Sutherland，
+    因为 ``k(T)`` 变化只能做到 5e-5；这条把 ``mu_hat`` 固定为 1，``k`` 成常数，于是
+    「净面通量精确抵消」这一性质可以被逐个单元地验证到 1e-12。
+
+    这是本框架下能给出的最强导热验证 —— 它不依赖解析解的截断误差，也不被
+    ``k(T)`` 的物理非线性掩盖。
+    """
+    delta = 1e-3
+    mesh, _ = _uniform_1d(16)
+    x = mesh.cells.center[:, 0]
+    zero = torch.zeros_like(x)
+    temperature = 1.0 - delta + 2.0 * delta * x
+    prim = Primitive(
+        rho=1.0 / temperature,
+        vel=torch.stack([zero, zero, zero], dim=1),
+        p=torch.full_like(x, 1.0 / _GAMMA),
+        T=temperature,
+    )
+    conserved = IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, mesh.cells.volume)
+    regions = tuple(
+        BoundaryRegion(
+            kind="wall_no_slip",
+            face_index=patch.face_index,
+            temperature=1.0 - delta if patch.name.endswith("min") else 1.0 + delta,
+        )
+        if patch.name in ("x_min", "x_max")
+        else BoundaryRegion(kind="symmetry", face_index=patch.face_index)
+        for patch in mesh.patches
+    )
+    options = IntegrateOptions(
+        gamma=_GAMMA, cfl=0.4, t_end=0.2, scheme="rk4", viscous=_model(reynolds=10.0)
+    )
+
+    # _model 用 Sutherland；这里换成常数粘度（mu_hat ≡ 1）。
+    constant = ViscousModel(reynolds=10.0, prandtl=0.72, gamma=_GAMMA, sutherland=None)
+    options = IntegrateOptions(gamma=_GAMMA, cfl=0.4, t_end=0.2, scheme="rk4", viscous=constant)
+    final, _ = integrate(conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions)
+
+    drift = float((IdealGas(gamma=_GAMMA).primitive(final).T - temperature).abs().max())
+    assert drift / (2.0 * delta) < 1.0e-11
