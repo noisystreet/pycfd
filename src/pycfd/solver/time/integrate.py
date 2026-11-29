@@ -50,6 +50,9 @@ class IntegrationReport:
     residual_rms: float
     relative_residual: float
     converged: bool
+    #: 每步的 ``(t, 残差 RMS)``，供 `postprocess/` 画残差曲线。
+    #: 用 tuple 而非 list：报告本身是 frozen 容器，内部不该留可变对象。
+    history: tuple[tuple[float, float], ...] = ()
 
 
 def _rms(tensor: torch.Tensor) -> float:
@@ -82,6 +85,7 @@ def integrate(
     first_rms: float | None = None
     current_rms = 0.0
     converged = False
+    records: list[tuple[float, float]] = []
 
     while True:
         remaining = options.t_end - t
@@ -98,6 +102,7 @@ def integrate(
         t += dt
         steps += 1
         current_rms = _rms(residual.dudt)
+        records.append((t, current_rms))
 
         if first_rms is None:
             first_rms = current_rms
@@ -116,4 +121,5 @@ def integrate(
         residual_rms=current_rms,
         relative_residual=relative,
         converged=converged,
+        history=tuple(records),
     )

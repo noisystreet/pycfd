@@ -1,0 +1,176 @@
+"""VTK 写出（结构化网格 → ``.vts``）。
+
+本模块只消费 ``mesh`` 与 ``solver.state`` 的容器（ARCHITECTURE §3.2），
+**不 import 求解函数，也不 import ``solver.eos``** —— 原始量由调用方用 EOS 算好后
+以 :class:`Primitive` 传入。这样 `postprocess/` 就不会因为「顺手算一下 p」而把
+物性公式复制成第二份：两处公式不一致是静默错误的高发区，而且查起来极慢。
+
+代价是调用方要多传一个 ``Primitive``；收益是 `tests/test_architecture.py` 的
+依赖方向规则可以被机器校验，而不是靠自觉。
+
+pyvista 是可选依赖：函数内 import，缺失时抛
+:class:`~pycfd.core.errors.MissingOptionalDependency` 并给出安装提示。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from pycfd.core.errors import MissingOptionalDependency
+from pycfd.mesh.structured import StructuredMesh
+from pycfd.solver.state import Conserved, Primitive
+
+#: 可写出的字段名，与 CASE_FORMAT §10 的 ``[output].fields`` 合法项一致。
+_SUPPORTED: tuple[str, ...] = ("rho", "u", "v", "w", "p", "T", "Mach", "E")
+
+
+@dataclass(frozen=True, slots=True)
+class FieldSelection:
+    """要写出的字段与所需物性参数。
+
+    ``gamma`` 只有 ``Mach`` 需要（``a = sqrt(gamma * p / rho)``）。它由调用方显式
+    给出，而不是从 `solver` 里取——见模块文档对依赖边界的说明。
+    """
+
+    names: tuple[str, ...] = ("rho", "u", "p")
+    gamma: float = 1.4
+
+    def __post_init__(self) -> None:
+        unknown = [name for name in self.names if name not in _SUPPORTED]
+        if unknown:
+            raise ValueError(f"不支持的字段 {unknown}；合法项：{list(_SUPPORTED)}")
+
+
+def _to_numpy(tensor: torch.Tensor) -> np.ndarray:
+    """张量转 numpy。显式走 CPU，避免 cuda 张量上 ``.numpy()`` 直接失败。"""
+    return tensor.detach().cpu().numpy()
+
+
+def _axis_spacing(mesh: StructuredMesh) -> tuple[float, float, float]:
+    """从单元中心推各方向间距。
+
+    用 ``(max - min) / (n - 1)``，**不用** ``np.unique`` 的相邻差：
+    ``build_structured`` 对「同一坐标」算出的中心存在 1e-17 量级的浮点噪声，
+    ``unique`` 会把它们当成不同的值，于是相邻差变成近 0 而不是网格间距。
+    端点差除以间隔数对这类噪声不敏感。
+
+    退化方向（该轴只有 1 个单元）没有邻居可测，取 1.0 作为可视化厚度 ——
+    那里本就没有物理意义，只是让 VTK 单元有非零体积，否则 ParaView 里看不见。
+    """
+    centers = _to_numpy(mesh.cells.center)
+    shape = mesh.shape + (1,) * (3 - len(mesh.shape))
+    spacing: list[float] = []
+    for axis in range(3):
+        count = shape[axis]
+        if count >= 2:
+            values = centers[:, axis]
+            spacing.append(float((values.max() - values.min()) / (count - 1)))
+        else:
+            spacing.append(1.0)
+    return (spacing[0], spacing[1], spacing[2])
+
+
+def _xfastest_order(mesh: StructuredMesh) -> np.ndarray:
+    """``mesh.cells`` 顺序 → VTK StructuredGrid（**x 最快**）顺序的置换。
+
+    StructuredGrid 的单元编号由 ``dimensions`` 决定，恒为 x 最快；而
+    ``build_structured`` 的 ``cells.center`` 是第 2 维最快。两者不一致时直接塞
+    数组会让场值张冠李戴 —— 图看起来「有数据」，数值却错位，而且不会报错。
+
+    归一化基准取**单元中心的最小值**而非 ``origin``：``(c - min) / spacing`` 恰好
+    是整数索引，不会出现 ``rint(0.5)`` 这类银行家舍入的边界情况。
+    """
+    shape = mesh.shape + (1,) * (3 - len(mesh.shape))
+    spacing = np.array(_axis_spacing(mesh))
+    centers = _to_numpy(mesh.cells.center)
+    base = centers.min(axis=0)
+    index = np.rint((centers - base) / spacing).astype(np.int64)
+    linear = index[:, 0] + shape[0] * index[:, 1] + shape[0] * shape[1] * index[:, 2]
+    return np.argsort(linear)
+
+
+def _field_arrays(
+    conserved: Conserved, primitive: Primitive, selection: FieldSelection
+) -> dict[str, np.ndarray]:
+    """按选择构造 ``名字 -> 数组``；只算被选中的，避免无谓的 sqrt。"""
+    velocity = _to_numpy(primitive.vel)
+    rho = _to_numpy(primitive.rho)
+    pressure = _to_numpy(primitive.p)
+    available: dict[str, np.ndarray] = {
+        "rho": rho,
+        "u": velocity[:, 0],
+        "v": velocity[:, 1],
+        "w": velocity[:, 2],
+        "p": pressure,
+        "T": _to_numpy(primitive.T),
+        "E": _to_numpy(conserved.q[:, 4]),
+        "Mach": np.sqrt((velocity**2).sum(axis=1)) / np.sqrt(selection.gamma * pressure / rho),
+    }
+    return {name: available[name] for name in selection.names}
+
+
+def write_vts(
+    path: Path,
+    mesh: StructuredMesh,
+    conserved: Conserved,
+    primitive: Primitive,
+    selection: FieldSelection,
+) -> Path:
+    """把单元中心场写成 ``.vts``（VTK StructuredGrid）。
+
+    Args:
+        path: 输出文件路径，父目录不存在时自动创建。
+        mesh: 提供形状与单元中心。
+        conserved: 提供 ``E`` 分量。
+        primitive: 提供 ``rho`` / ``vel`` / ``p`` / ``T``。
+        selection: 要写出的字段。
+
+    Returns:
+        实际写入的路径。
+
+    Raises:
+        MissingOptionalDependency: 未安装 pyvista。
+    """
+    try:
+        import pyvista as pv
+    except ImportError as exc:
+        raise MissingOptionalDependency("pyvista", extra="post") from exc
+
+    shape = mesh.shape + (1,) * (3 - len(mesh.shape))
+    spacing = _axis_spacing(mesh)
+    origin = _to_numpy(mesh.cells.center).min(axis=0) - 0.5 * np.array(spacing)
+
+    # 用 StructuredGrid 而不是 ImageData：``.vts`` 是 VTK 的 XML StructuredGrid 格式，
+    # 而 ImageData 只能存 ``.vti`` —— pyvista 会直接以「invalid extension」拒绝。
+    # 节点顺序必须是 **x 最快**（与 mesh 的全局编号约定一致，见 StructuredMesh 文档）。
+    nx, ny, nz = shape
+    i = np.arange(nx + 1)
+    j = np.arange(ny + 1)
+    k = np.arange(nz + 1)
+    # 节点序号 = ix + (nx+1)*iy + (nx+1)*(ny+1)*iz，即 **x 变化最快**：
+    # xs 用 tile（每个 x 值反复出现），zs 用 repeat（每个 z 值连续成块）。
+    xs = np.tile(i, (ny + 1) * (nz + 1))
+    ys = np.tile(np.repeat(j, nx + 1), nz + 1)
+    zs = np.repeat(k, (nx + 1) * (ny + 1))
+    points = np.column_stack(
+        [
+            origin[0] + xs * spacing[0],
+            origin[1] + ys * spacing[1],
+            origin[2] + zs * spacing[2],
+        ]
+    )
+
+    grid = pv.StructuredGrid()
+    grid.points = points
+    grid.dimensions = (nx + 1, ny + 1, nz + 1)
+    order = _xfastest_order(mesh)
+    for name, values in _field_arrays(conserved, primitive, selection).items():
+        grid.cell_data[name] = values[order]
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    grid.save(str(path))
+    return path
