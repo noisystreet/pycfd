@@ -37,6 +37,9 @@ class MeshConfig:
     bounds: tuple[tuple[float, float], ...]
     path: Path | None = None
     format: str = "auto"
+    #: 长度缩放因子，仅 ``kind = "file"`` 生效。建模单位不是米时用它换算
+    #: （mm → m 写 ``0.001``）。
+    scale: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)

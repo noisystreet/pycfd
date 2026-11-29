@@ -55,7 +55,7 @@ _COMPUTE_KEYS = frozenset({"device", "dtype"})
 _MESH_STRUCTURED_KEYS = frozenset(
     {"kind", "dim", "nx", "ny", "nz", "x_min", "x_max", "y_min", "y_max", "z_min", "z_max"}
 )
-_MESH_FILE_KEYS = frozenset({"kind", "path", "format"})
+_MESH_FILE_KEYS = frozenset({"kind", "path", "format", "scale"})
 _PHYSICS_KEYS = frozenset({"model", "gamma", "gas_constant", "mu", "prandtl"})
 _FREESTREAM_KEYS = frozenset({"mach", "pressure", "temperature"})
 _INITIAL_KEYS = frozenset({"kind", "state", "split", "left", "right", "path"})
@@ -67,8 +67,8 @@ _OUTPUT_KEYS = frozenset({"dir", "format", "fields", "residual_csv", "pvd"})
 
 #: M1 已实现的枚举取值。不在此集合内的合法枚举值会被明确拒绝。
 _IMPLEMENTED = {
-    "mesh.kind": ("structured",),
-    "mesh.format": ("auto",),
+    "mesh.kind": ("structured", "file"),
+    "mesh.format": ("auto", "cgns"),
     "physics.model": ("euler",),
     "initial.kind": ("uniform", "piecewise"),
     "time.scheme": ("rk4", "ssp_rk3"),
@@ -241,16 +241,26 @@ def _parse_mesh(raw: dict[str, Any], source: Path) -> MeshConfig:
     _choice(kind, ("structured", "file"), "kind", where, source)
     if kind == "file":
         _reject_unknown(raw, _MESH_FILE_KEYS, where, source)
-        # 先校验必填与合法值，再报「未实现」：让用户看到键写对了，问题在能力边界
-        _get_str(raw, "path", where, source)
-        _choice(
+        relative = _get_str(raw, "path", where, source)
+        fmt = _choice(
             _get_str(raw, "format", where, source, "auto"),
             ("auto", "vts", "vtu", "cgns"),
             "format",
             where,
             source,
         )
-        _fail(source, where, "M1 尚未实现文件网格接线（读取能力已在 mesh/loaders.py）")
+        _require_implemented(fmt, "format", where, source)
+        scale = _positive(_get_float(raw, "scale", where, source, 1.0), "scale", where, source)
+        # 相对路径相对算例文件所在目录（CASE_FORMAT §4.2）
+        return MeshConfig(
+            kind="file",
+            dim=0,
+            shape=(),
+            bounds=(),
+            path=source.parent / relative,
+            format=fmt,
+            scale=scale,
+        )
 
     _reject_unknown(raw, _MESH_STRUCTURED_KEYS, where, source)
     dim = _get_int(raw, "dim", where, source)

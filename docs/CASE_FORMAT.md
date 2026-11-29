@@ -77,8 +77,13 @@ dtype  = "float64"  # f32 为加速档，残差收敛性需自行确认
 | `kind` | str | 必填 | `"file"` |
 | `path` | str | 必填 | 相对路径，相对算例文件所在目录 |
 | `format` | str | `"auto"` | `auto` / `vts` / `vtu` / `cgns` |
+| `scale` | float | `1.0` | `> 0`，长度缩放因子 |
 
 `auto` 按扩展名推断。读取失败抛 `IoError` 并指明文件与所需可选依赖。
+
+**`scale` 用于换算建模单位**：网格以 mm 建模时写 `0.001`。缩放**按维度施加** ——
+长度 ×s、面积 ×s²、体积 ×s³，法向不变（见 `mesh/transform.py`）。漏掉某一维不会报错，
+只会让 CFL 步长或体积静默算错，所以这一项有专门的单测逐维钉住比值。
 
 `cgns` 的**读取**已在 `mesh/loaders.py` 实现（HDF5 与 ADF 容器、结构化与非结构网格、
 hexahedron / tetra / wedge / pyramid 混合单元）；`case/` 侧的接线与校验尚未实现。

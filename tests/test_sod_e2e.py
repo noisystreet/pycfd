@@ -22,6 +22,7 @@ from pycfd.case import (
     load_case,
 )
 from pycfd.core.runtime import Runtime
+from pycfd.mesh.structured import StructuredMesh
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.time.integrate import IntegrateOptions, integrate
 from sod_exact import sod_exact
@@ -35,6 +36,7 @@ def _run_sod() -> tuple[torch.Tensor, torch.Tensor, int]:
     case = load_case(SOD_TOML)
     runtime = Runtime.from_spec(case.compute.dtype, case.compute.device)
     mesh = build_mesh(case, runtime)
+    assert isinstance(mesh, StructuredMesh), "sod 算例必须是结构化网格"
     regions = build_boundary_regions(case, mesh)
     conserved = build_initial(case, mesh, runtime)
 
@@ -75,6 +77,7 @@ def test_sod_solution_stays_physical() -> None:
     case = load_case(SOD_TOML)
     runtime = Runtime.from_spec(case.compute.dtype, case.compute.device)
     mesh = build_mesh(case, runtime)
+    assert isinstance(mesh, StructuredMesh), "sod 算例必须是结构化网格"
     regions = build_boundary_regions(case, mesh)
     conserved = build_initial(case, mesh, runtime)
 

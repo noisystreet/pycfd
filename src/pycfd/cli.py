@@ -122,6 +122,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     """
     from pycfd.case import build_boundary_regions, build_initial, build_mesh, load_case
     from pycfd.core.runtime import Runtime
+    from pycfd.mesh.structured import StructuredMesh
     from pycfd.postprocess import FieldSelection, write_residual_csv, write_vts
     from pycfd.solver.eos import IdealGas
     from pycfd.solver.time.integrate import IntegrateOptions, integrate
@@ -149,26 +150,37 @@ def _cmd_run(args: argparse.Namespace) -> int:
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
     )
-    final, report = integrate(conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions)
-
-    primitive = IdealGas(gamma=case.physics.gamma).primitive(final)
-    vts_path = write_vts(
-        case.output.dir / f"{case.name}.vts",
-        mesh,
-        final,
-        primitive,
-        FieldSelection(names=case.output.fields, gamma=case.physics.gamma),
+    final, report = integrate(
+        conserved,
+        mesh.faces,
+        options,
+        # MUSCL 需要 StructuredMesh.shape；一阶路径下 mesh 可为 None
+        mesh=mesh if isinstance(mesh, StructuredMesh) else None,
+        boundary_regions=regions,
     )
 
+    field_line = "（非结构网格暂不支持场输出：UnstructuredMesh 未保留单元顶点连接）"
+    if isinstance(mesh, StructuredMesh):
+        primitive = IdealGas(gamma=case.physics.gamma).primitive(final)
+        vts_path = write_vts(
+            case.output.dir / f"{case.name}.vts",
+            mesh,
+            final,
+            primitive,
+            FieldSelection(names=case.output.fields, gamma=case.physics.gamma),
+        )
+        field_line = str(vts_path)
+
     print(f"算例        {case.name}（{case.source}）")
-    print(f"网格        shape={mesh.shape} / {len(mesh.cells)} 单元 / {len(mesh.faces)} 面")
+    shape_text = f"shape={mesh.shape} / " if isinstance(mesh, StructuredMesh) else ""
+    print(f"网格        {shape_text}{len(mesh.cells)} 单元 / {len(mesh.faces)} 面")
     print(f"推进        {report.steps} 步，t = {report.time:.6g} / {t_end:.6g}")
     print(f"残差 RMS    {report.residual_rms:.6e}（相对首步 {report.relative_residual:.3e}）")
     # 中性表述：瞬态算例（Sod 等）残差不趋于零是正常的，稳态算例才有收敛含义。
     # 这里只报「是否达到判据」，不替用户下「结果好坏」的结论。
     reached = "达到" if report.converged else "未达到"
     print(f"收敛判据    {reached} residual_tol={case.time.residual_tol:g}")
-    print(f"场          {vts_path}")
+    print(f"场          {field_line}")
 
     if case.output.residual_csv:
         csv_path = write_residual_csv(case.output.dir / "residual.csv", report.history)

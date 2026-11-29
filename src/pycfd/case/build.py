@@ -22,8 +22,10 @@ from pycfd.case.schema import BoundarySpec, Case, StateSpec
 from pycfd.core.errors import CaseError
 from pycfd.core.runtime import Runtime
 from pycfd.mesh.boundary import BoundaryKind
-from pycfd.mesh.loaders import build_structured
+from pycfd.mesh.loaders import build_structured, load_cgns
 from pycfd.mesh.structured import StructuredMesh
+from pycfd.mesh.transform import scale_mesh
+from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.bc import BoundaryRegion
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.state import Conserved, Primitive
@@ -52,22 +54,30 @@ def _is_degenerate(patch_name: str, dim: int) -> bool:
     return axis not in _ACTIVE_AXES[dim]
 
 
-def build_mesh(case: Case, runtime: Runtime) -> StructuredMesh:
-    """按 ``[mesh]`` 构建结构化网格。
+def build_mesh(case: Case, runtime: Runtime) -> StructuredMesh | UnstructuredMesh:
+    """按 ``[mesh]`` 构建网格。
 
     Args:
         case: 已校验的算例。
         runtime: 决定 dtype/device。
 
     Returns:
-        :class:`StructuredMesh`，patch 命名为 ``x_min`` / ``x_max`` / …
+        ``kind = "structured"`` 时是 :class:`StructuredMesh`（patch 名为 ``x_min`` …）；
+        ``kind = "file"`` 时是 :class:`UnstructuredMesh`（patch 名来自 CGNS 的 family）。
 
     Raises:
-        CaseError: ``kind`` 不是 ``structured``（``parse`` 阶段已拦截，这里兜底）。
+        CaseError: ``kind`` 未知，或 ``file`` 缺 ``path``。
+        IoError: 网格文件读不出（格式不支持、容器不是 HDF5 等）。
     """
-    if case.mesh.kind != "structured":
-        raise CaseError(f'{case.source}: [mesh] M1 只支持 kind = "structured"')
-    return build_structured(case.mesh.shape, case.mesh.bounds, runtime)
+    if case.mesh.kind == "structured":
+        return build_structured(case.mesh.shape, case.mesh.bounds, runtime)
+    if case.mesh.kind == "file":
+        if case.mesh.path is None:
+            raise CaseError(f'{case.source}: [mesh] kind = "file" 缺少 path')
+        loaded = load_cgns(case.mesh.path, runtime)
+        # 建模单位不是米时换算（mm → m 用 scale = 0.001）
+        return scale_mesh(loaded, case.mesh.scale)
+    raise CaseError(f"{case.source}: [mesh] 未知的 kind = {case.mesh.kind!r}")
 
 
 def _uniform_fields(
@@ -81,7 +91,7 @@ def _uniform_fields(
 
 
 def _piecewise_fields(
-    case: Case, mesh: StructuredMesh, runtime: Runtime
+    case: Case, mesh: StructuredMesh | UnstructuredMesh, runtime: Runtime
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """沿 x 按 ``split`` 分两段。"""
     left = case.initial.left
@@ -105,7 +115,9 @@ def _piecewise_fields(
     return rho, vel, p
 
 
-def build_initial(case: Case, mesh: StructuredMesh, runtime: Runtime) -> Conserved:
+def build_initial(
+    case: Case, mesh: StructuredMesh | UnstructuredMesh, runtime: Runtime
+) -> Conserved:
     """按 ``[initial]`` 构造初场。
 
     Args:
@@ -136,7 +148,9 @@ def build_initial(case: Case, mesh: StructuredMesh, runtime: Runtime) -> Conserv
     return IdealGas(gamma=case.physics.gamma).conserved_from_primitive(prim, mesh.cells.volume)
 
 
-def build_boundary_regions(case: Case, mesh: StructuredMesh) -> tuple[BoundaryRegion, ...]:
+def build_boundary_regions(
+    case: Case, mesh: StructuredMesh | UnstructuredMesh
+) -> tuple[BoundaryRegion, ...]:
     """把校验后的边界表映射成 solver 侧的数值条件。
 
     Args:
@@ -171,11 +185,18 @@ def build_boundary_regions(case: Case, mesh: StructuredMesh) -> tuple[BoundaryRe
     return tuple(regions)
 
 
-def check_boundaries(case: Case, mesh: StructuredMesh) -> tuple[BoundarySpec, ...]:
+def check_boundaries(
+    case: Case, mesh: StructuredMesh | UnstructuredMesh
+) -> tuple[BoundarySpec, ...]:
     """双向核对 ``[boundary.*]`` 与网格 patch，返回补齐后的边界表。
 
-    退化方向的 patch 自动补 ``symmetry``；非退化方向缺失或多余均报错
-    （CASE_FORMAT §7 第 10 条）。
+    两类网格的规则不同：
+
+    - **结构化**：patch 名由坐标轴生成（``x_min`` …），退化方向自动补 ``symmetry``；
+      非退化方向缺失即报错。
+    - **文件网格**：patch 名来自 CGNS 的 family（``IN`` / ``WALL`` …），无法用坐标轴
+      推断。TOML 给了就用 TOML 的 kind（允许覆盖），没给则沿用 CGNS 推断的 kind。
+      「网格有而 TOML 没配」**不算错** —— 否则每个 CGNS 算例都要把 patch 名全抄一遍。
 
     Args:
         case: 已校验的算例。
@@ -187,8 +208,10 @@ def check_boundaries(case: Case, mesh: StructuredMesh) -> tuple[BoundarySpec, ..
     Raises:
         CaseError: patch 名不匹配，或使用了 M1 未实现的边界类型。
     """
+    structured = isinstance(mesh, StructuredMesh)
     configured = {spec.name: spec for spec in case.boundaries}
     present = {patch.name for patch in mesh.patches}
+    by_name = {patch.name: patch for patch in mesh.patches}
 
     extra = sorted(set(configured) - present)
     if extra:
@@ -202,8 +225,11 @@ def check_boundaries(case: Case, mesh: StructuredMesh) -> tuple[BoundarySpec, ..
     for name in sorted(present):
         spec = configured.get(name)
         if spec is None:
-            if _is_degenerate(name, case.mesh.dim):
+            if structured and _is_degenerate(name, case.mesh.dim):
                 resolved.append(BoundarySpec(name=name, kind=BoundaryKind.SYMMETRY))
+            elif not structured:
+                # 文件网格：沿用 CGNS family 推断出的类型
+                resolved.append(BoundarySpec(name=name, kind=by_name[name].kind))
             else:
                 missing.append(name)
             continue
