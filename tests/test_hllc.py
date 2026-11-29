@@ -112,3 +112,15 @@ def test_face_states_rejects_wrong_shape() -> None:
             _t([0]),
             _t([0]),
         )
+
+
+def test_face_states_rejects_boundary_sentinel() -> None:
+    """``neighbor == -1`` 必须报错 —— 负索引会静默取到最后一个单元。
+
+    DATA_MODEL §6 把这条列为「三个易错点」之首；这里在入口拦住，
+    否则它只会表现为一次静默的错值（Sod 上就是激波位置轻微偏移）。
+    """
+    q = _t([[1.0, 0.0, 0.0, 0.0, 2.5], [3.0, 0.0, 0.0, 0.0, 7.5]])
+
+    with pytest.raises(ValueError, match="边界面哨兵"):
+        face_states(q, _t([0, 1]), _t([1, -1]))

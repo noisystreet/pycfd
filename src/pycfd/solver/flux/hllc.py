@@ -174,4 +174,13 @@ def face_states(
     """
     if q.ndim != 2 or q.shape[1] != N_VARS:
         raise ValueError(f"q 必须是 (n_cells, {N_VARS})，收到 {tuple(q.shape)}")
+    # 负索引会静默取到「最后一个单元」：边界面的 neighbor == -1 若漏了掩码，
+    # 通量就把末单元的状态当成外部状态，不报错、不崩溃，只是结果悄悄错。
+    # 这类错误在 Sod 上只表现为激波位置轻微偏移，极难回溯，所以在入口拦住。
+    sentinel = int((neighbor < 0).sum().item())
+    if sentinel:
+        raise ValueError(
+            f"neighbor 含 {sentinel} 个 -1（边界面哨兵）。负索引会静默取到最后一个单元，"
+            "必须先用 faces.is_boundary 掩出内部面再调用。"
+        )
     return q[owner], q[neighbor]
