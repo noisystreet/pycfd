@@ -156,8 +156,35 @@ def _attr_text(node: object, key: str) -> str:
     return str(value)
 
 
+def _group_keys(node: object) -> list[str]:
+    """取 HDF5 group 的键列表。
+
+    本模块里 h5py 是**可选依赖**（函数内 import），所以节点一律标注为 ``object``。
+    直接 ``for x in node`` 会被类型检查判为「object 不可迭代」，而写
+    ``node.keys()`` 又触发 ruff SIM118。把这一步收敛到一个 helper，两边的限制同时避开，
+    也不必在每个调用点写 ``type: ignore``。
+    """
+    return list(node.keys())
+
+
+def _find_base(handle: object) -> object:
+    """定位 CGNS 的 Base 节点。
+
+    **名字不固定**：实测同一套网格，原始 ADF 转成 HDF5（`cgnsconvert -h`）后 base 名
+    是 `BASE#1` 而不是 `Base`。按名字取会让「格式转换成功但边界仍读不出」这种半通状态
+    出现，所以这里按**结构**识别：含 `Zone_t` 子节点的顶层 group 就是 base。
+    """
+    for name in _group_keys(handle):
+        node = handle[name]  # type: ignore[index]
+        if not hasattr(node, "keys"):
+            continue
+        if any(_attr_text(node[key], "label") == "Zone_t" for key in _group_keys(node)):
+            return node
+    raise IoError("CGNS 中找不到含 Zone_t 的 Base 节点；文件可能不是有效的 CGNS")
+
+
 def _find_zone(handle: object, zone_name: str) -> object:
-    """在 ``Base`` 下定位 zone 节点。
+    """在 Base 下定位 zone 节点。
 
     VTK 报出的 zone 名是**它自己的类名**（``vtkStructuredGrid``），而 CGNS 里的
     zone 节点名是 ``blk-1`` 这类名字，两者对不上 —— 这是实测踩到的：几何读取
@@ -166,13 +193,14 @@ def _find_zone(handle: object, zone_name: str) -> object:
     当前只支持单 zone（多 zone 在几何读取阶段已报错），因此名字对不上时回退到
     唯一的 ``Zone_t``；有多个则明确报错而不是猜。
     """
-    base = handle["Base"]  # type: ignore[index]
-    if zone_name in base:
-        return base[zone_name]
+    base = _find_base(handle)
+    base_keys = _group_keys(base)
+    if zone_name in base_keys:
+        return base[zone_name]  # type: ignore[index]
 
-    candidates = [key for key in base if _attr_text(base[key], "label") == "Zone_t"]
+    candidates = [k for k in base_keys if _attr_text(base[k], "label") == "Zone_t"]  # type: ignore[index]
     if len(candidates) == 1:
-        return base[candidates[0]]
+        return base[candidates[0]]  # type: ignore[index]
     raise IoError(
         f"CGNS 中无法确定 zone：VTK 报出的名字是 {zone_name!r}，"
         f"而 CGNS 里有 {len(candidates)} 个 Zone_t（{candidates}）。"
@@ -185,23 +213,57 @@ def _text_of(node: object, key: str = " data") -> str:
     return bytes(raw.ravel().astype("uint8")).decode("utf-8", "replace").rstrip("\x00 ")
 
 
+def _span_from_list(values: np.ndarray, name: str) -> tuple[int, int]:
+    """把 ``PointList`` 折成 ``(min, max)`` 区间，并校验它确实连续。
+
+    CGNS 的 ``PointRange`` 是矩形范围，``PointList`` 是显式编号列表。上游下游都按
+    「区间」处理，所以这里折成区间 —— 但只有**编号连续**时折算才等价。不连续就报错，
+    而不是悄悄取 min/max 把中间不属于该 BC 的面一并圈进来。
+    """
+    if values.size == 0:
+        raise MeshError(f"BC {name!r} 的 PointList 为空")
+    low, high = int(values.min()), int(values.max())
+    if values.size != high - low + 1:
+        raise MeshError(
+            f"BC {name!r} 的 PointList 不连续（{values.size} 项，范围 {low}..{high}）："
+            "当前实现只支持连续编号区间"
+        )
+    return low, high
+
+
 def _read_zone_bc(zone_bc: object) -> list[_RawBC]:
-    """遍历 ZoneBC 下每条 BC，取回名称、family、GridLocation 与 PointRange。"""
+    """遍历 ZoneBC 下每条 BC，取回名称、family、GridLocation 与编号区间。
+
+    支持两种编号写法：
+
+    - ``PointRange``：矩形范围，结构化 zone 的常见形式
+    - ``PointList``：显式列表，非结构 zone 常见；仅接受**连续**编号（见
+      :func:`_span_from_list`）
+
+    实测：`TransientForeStage` 的 ICEM 导出用的是 ``PointList`` + ``FaceCenter``，
+    而旧实现只认 ``PointRange``，于是所有 BC 被静默跳过、``patches`` 返回空 ——
+    文件读得进、边界全丢，属于最难发现的一类失败。
+    """
     collected: list[_RawBC] = []
     for name in zone_bc:  # type: ignore[attr-defined]
         node = zone_bc[name]  # type: ignore[index]
-        if not hasattr(node, "keys") or "PointRange" not in node:
-            # 没有 PointRange 的 BC 无法定位到面（例如只给了 FamilySpecified）
+        if not hasattr(node, "keys"):
+            continue
+        if "PointRange" in node:
+            span = tuple(int(v) for v in np.asarray(node["PointRange"][" data"][()]).ravel())
+        elif "PointList" in node:
+            span = _span_from_list(np.asarray(node["PointList"][" data"][()]).ravel(), str(name))
+        else:
+            # 两条都没有：无法定位到面（例如只给了 FamilySpecified）
             continue
         family = _text_of(node["FamilyName"]) if "FamilyName" in node else None
         location = _text_of(node["GridLocation"]) if "GridLocation" in node else ""
-        point_range = tuple(int(v) for v in np.asarray(node["PointRange"][" data"][()]).ravel())
         collected.append(
             _RawBC(
-                name=name,
+                name=str(name),
                 family=family or None,
                 location=location,
-                point_range=point_range,
+                point_range=span,
             )
         )
     return collected
@@ -453,16 +515,26 @@ def _structured_cell_ids(
 
 
 def _kind_of(bc: _RawBC) -> BoundaryKind:
-    """由 family 名判定边界类型；判不出就报错，不静默当成 wall。"""
+    """由 family 名判定边界类型；判不出就报错，不静默当成 wall。
+
+    先精确匹配，失败再按**前缀**匹配，且取最长的已知名字（避免 ``in`` 抢走
+    ``inflow``）。实测 ICEM 导出的 family 名带序号（``SYMM1``），只做精确匹配会
+    直接失败 —— 而这属于「文件能读、但算例跑不起来」的阻塞，越早报清楚越好。
+    """
     key = bc.label.strip().lower()
     kind = _FAMILY_TO_KIND.get(key)
-    if kind is None:
-        raise MeshError(
-            f"无法从 {key!r} 判定边界类型（BC {bc.name!r}）。"
-            f"已知可识别的名字：{', '.join(sorted(_FAMILY_TO_KIND))}。"
-            "请在算例的 [boundary.<name>] 里显式指定 kind。"
-        )
-    return kind
+    if kind is not None:
+        return kind
+
+    prefixed = [name for name in _FAMILY_TO_KIND if key.startswith(name)]
+    if prefixed:
+        return _FAMILY_TO_KIND[max(prefixed, key=len)]
+
+    raise MeshError(
+        f"无法从 {key!r} 判定边界类型（BC {bc.name!r}）。"
+        f"已知可识别的名字：{', '.join(sorted(_FAMILY_TO_KIND))}。"
+        "请在算例的 [boundary.<name>] 里显式指定 kind。"
+    )
 
 
 def _to_int64_tensor(values: np.ndarray) -> torch.Tensor:
