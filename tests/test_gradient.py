@@ -29,7 +29,7 @@ from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.gradient import cell_gradient, face_values, green_gauss, lsq_gradient
 from pycfd.solver.limiters import LIMITERS, minmod, resolve_limiter
-from pycfd.solver.reconstruct import muscl_face_states_unstructured
+from pycfd.solver.reconstruct import _limited_psi, muscl_face_states_unstructured
 from pycfd.solver.state import Conserved, Primitive
 from pycfd.solver.time.integrate import IntegrateOptions, integrate
 
@@ -461,3 +461,65 @@ def test_unstructured_muscl_actually_uses_selected_gradient() -> None:
     )
 
     assert float((left_gg - left_lsq).abs().max()) > 1e-10
+
+
+# ---------------------------------------------------------------------------
+# 跨变量统一限幅（保正性的充分条件）
+# ---------------------------------------------------------------------------
+
+
+def test_limiter_factor_is_shared_across_variables() -> None:
+    """限幅因子必须是 ``(n_cells, 1)`` —— 所有变量共用一个 θ。
+
+    这不是实现细节，而是**保正性的充分条件**：面值
+    ``U_c + ψ(U_unlimited - U_c)`` 只有在一个 ψ 下才是两单元的凸组合；而
+    ``p = (γ-1)(E - |m|²/(2ρ))`` 里那一项对 ``(m, ρ)`` 是凸的、``p`` 因而是凹的，
+    凹函数在凸组合处的值 ≥ 两端值的凸组合 > 0。
+
+    逐变量各取 ψ 会破坏这个结构。实测（forestage 台阶肩部，Mach 4.2 强膨胀）：
+    两个单元的平均压力是 +0.47 / +0.66，逐变量限幅把左侧面值外推到 **p = -0.58**，
+    于是每步都出负压、dt 塌到单元体积量级。改成统一 ψ 后 200 步内 guard 一次未触发。
+    """
+    mesh = build_structured((5, 3), ((0.0, 1.0), (0.0, 1.0)), DEFAULT_RUNTIME)
+    center = mesh.cells.center
+    rho = [2.0 + float(x) for x in center[:, 0]]
+    conserved = _conserved(rho, mesh.cells.volume)
+    grad = cell_gradient(conserved.q, mesh.faces, mesh.cells, method="green_gauss")
+
+    n_int = mesh.faces.n_interior
+    owner = mesh.faces.owner[:n_int]
+    neighbor = mesh.faces.neighbor[:n_int]
+    delta = (grad[owner] * (mesh.faces.center[:n_int] - mesh.cells.center[owner]).unsqueeze(2)).sum(
+        dim=1
+    )
+    psi = _limited_psi(
+        delta, conserved.q[neighbor] - conserved.q[owner], owner, len(mesh.cells), minmod
+    )
+
+    assert psi.shape == (len(mesh.cells), 1), "限幅因子必须跨变量共享（单列后广播）"
+    assert bool((psi >= 0.0).all()) and bool((psi <= 1.0).all())
+
+
+def test_unified_limit_keeps_face_pressure_positive() -> None:
+    """统一限幅下，重构面状态的压力不得为负（凸组合性质的直接后果）。
+
+    场取「强膨胀 + 强剪切」的组合：左半区稠密静止，右半区稀疏高速，中间单元两侧
+    差值方向不同 —— 正是逐变量限幅会失守的形状。
+    """
+    mesh = build_structured((6,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    prim = Primitive(
+        rho=_t([1.0, 1.0, 1.0, 0.2, 0.1, 0.1]),
+        vel=_t([[0.0, 0, 0], [0.5, 0, 0], [2.0, 0, 0], [6.0, 0, 0], [9.0, 0, 0], [9.5, 0, 0]]),
+        p=_t([1.0, 1.0, 0.9, 0.05, 0.01, 0.01]),
+        T=_t([1.0] * 6),
+    )
+    conserved = IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, mesh.cells.volume)
+
+    left, right = muscl_face_states_unstructured(conserved, _wrap(mesh), mesh.faces, limiter=minmod)
+
+    for state in (left, right):
+        rho = state[:, 0]
+        mom = state[:, 1:4]
+        p = (_GAMMA - 1.0) * (state[:, 4] - 0.5 * (mom * mom).sum(dim=1) / rho)
+        assert bool((rho > 0.0).all()), "面状态密度必须为正"
+        assert bool((p >= 0.0).all()), "面状态压力必须非负（统一限幅的凸组合保证）"

@@ -262,8 +262,20 @@ def _limited_psi(
     ``van_leer`` 给 ``2r/(1+r)``，``van_albada`` 给 ``r(1+r)/(1+r^2)``。这样非结构
     路径与结构化路径共用同一份限制器实现，不需要第二份公式。
 
-    逐单元取所有面上**最严**的因子（Barth–Jespersen 的做法），保证同一单元在整个
-    面上用同一个因子；逐面各取一个因子会让相邻面的重构互相矛盾。
+    逐单元取所有面、**所有变量**上最严的因子（Barth–Jespersen 的单元级 + Zhang–Shu 的
+    跨变量统一缩放）。两条都必要：
+
+    - 逐面各取一个因子 → 相邻面的重构互相矛盾；
+    - 逐变量各取一个因子 → 面值不再是「两单元守恒态的凸组合」。而
+      :math:`p=(\\gamma-1)(E-|m|^2/(2\\rho))` 中 :math:`|m|^2/(2\\rho)` 是 :math:`(m,\\rho)`
+      的**凸**函数，故 :math:`p` 是**凹**函数，只有凸组合才能保证 :math:`p>0`。
+      实测反例见 `docs/theory/unstructured_fvm.md` §8.3：forestage 台阶肩部两个单元的
+      平均压力是 +0.47 / +0.66，逐变量限幅却把左侧面值外推到 p = **-0.58**，直接导致
+      每步都出现负压。
+
+    Returns:
+        ``(n_cells, 1)`` —— 单列，按变量广播。返回形状本身就是契约：若哪天又变回
+        逐变量，这里会变成 ``(n_cells, n_vars)``，测试会立刻失败。
     """
     one = torch.ones_like(delta)
     degenerate = delta == 0.0
@@ -273,8 +285,14 @@ def _limited_psi(
     # 增量本身是 0，不会放大任何东西。
     psi_face = torch.where(degenerate, one, psi_face)
 
-    psi = torch.ones((n_cells, delta.shape[1]), dtype=delta.dtype, device=delta.device)
-    psi.scatter_reduce_(0, cell.unsqueeze(1).expand_as(psi_face), psi_face, reduce="amin")
+    # **跨变量取同一个因子**（Zhang–Shu 的 unified scaling）。逐变量各取一个因子会让
+    # U_face = U_c + ψ_var·Δ_var 的每个分量用不同插值比例，于是面值不再是「两单元的
+    # 凸组合」；而 p = (γ-1)(E - |m|²/(2ρ)) 里那一项是 (m, ρ) 的凸函数、p 因而是凹函数，
+    # 凸组合才保正。forestage 台阶肩部（Mach 4.2 强膨胀 + 凸角）实测：单元平均 p 是
+    # +0.47 / +0.66，逐变量限幅却把左侧面值外推到 p = -0.58。
+    psi_face = psi_face.amin(dim=1, keepdim=True)
+    psi = torch.ones((n_cells, 1), dtype=delta.dtype, device=delta.device)
+    psi.scatter_reduce_(0, cell.unsqueeze(1), psi_face, reduce="amin")
     return psi
 
 
