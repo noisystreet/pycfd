@@ -62,7 +62,7 @@ _INITIAL_KEYS = frozenset({"kind", "state", "split", "left", "right", "path"})
 _STATE_KEYS = frozenset({"rho", "u", "v", "w", "p"})
 _BOUNDARY_COMMON_KEYS = frozenset({"kind", "state", "p", "pair"})
 _TIME_KEYS = frozenset({"scheme", "cfl", "t_end", "max_steps", "residual_tol", "output_interval"})
-_NUMERICS_KEYS = frozenset({"flux", "reconstruction", "limiter"})
+_NUMERICS_KEYS = frozenset({"flux", "reconstruction", "limiter", "gradient"})
 _OUTPUT_KEYS = frozenset({"dir", "format", "fields", "residual_csv", "pvd", "every"})
 
 #: M1 已实现的枚举取值。不在此集合内的合法枚举值会被明确拒绝。
@@ -444,7 +444,16 @@ def _parse_numerics(raw: dict[str, Any], source: Path) -> NumericsConfig:
         where,
         source,
     )
-    return NumericsConfig(flux=flux, reconstruction=reconstruction, limiter=limiter)
+    gradient = _choice(
+        _get_str(raw, "gradient", where, source, "green_gauss"),
+        ("green_gauss", "lsq"),
+        "gradient",
+        where,
+        source,
+    )
+    return NumericsConfig(
+        flux=flux, reconstruction=reconstruction, limiter=limiter, gradient=gradient
+    )
 
 
 def _parse_output(raw: dict[str, Any], name: str, source: Path) -> OutputConfig:
@@ -527,7 +536,9 @@ def load_case(path: str | Path) -> Case:
         return value
 
     time_config = _parse_time(section("time"), source)
-    numerics = _parse_numerics(section("numerics"), source)
+    numerics_raw = section("numerics")
+    numerics = _parse_numerics(numerics_raw, source)
+    mesh_config = _parse_mesh(section("mesh"), source)
     # MUSCL 的单调性保证只在 SSP 时间推进下成立：经典 RK4 非 SSP，会在下一步
     # 引入新极值，把限制器压住的振荡放回来。在配置层拦住，而不是等结果看着不对。
     if numerics.reconstruction == "muscl" and time_config.scheme != "ssp_rk3":
@@ -537,12 +548,22 @@ def load_case(path: str | Path) -> Case:
             "reconstruction = 'muscl' 必须配 scheme = 'ssp_rk3'"
             f"（当前 {time_config.scheme!r}）：经典 RK4 非 SSP，会破坏限制器的单调性",
         )
+    # gradient 只影响非结构网格（结构化走逐轴差分）。显式给了却不会生效，按本仓的
+    # 一贯做法直接拒绝，而不是让用户以为「换了梯度算子」。
+    if "gradient" in numerics_raw and mesh_config.kind == "structured":
+        _fail(
+            source,
+            "numerics",
+            f"gradient = {numerics.gradient!r} 只对非结构网格生效；"
+            '结构化网格走逐轴差分（[mesh] kind = "structured"）。'
+            "要么删掉这一行，要么改用文件网格",
+        )
 
     return Case(
         name=name,
         source=source,
         compute=_parse_compute(section("compute"), source),
-        mesh=_parse_mesh(section("mesh"), source),
+        mesh=mesh_config,
         physics=_parse_physics(section("physics"), source),
         initial=_parse_initial(section("initial"), source),
         boundaries=_parse_boundaries(section("boundary"), source),

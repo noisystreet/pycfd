@@ -17,10 +17,11 @@ import torch
 
 from pycfd.mesh.structured import StructuredMesh
 from pycfd.mesh.topology import Faces
+from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.assemble import FaceStates, FaceStatesFn
 from pycfd.solver.bc import BoundaryRegion, make_ghost_states_fn
-from pycfd.solver.limiters import resolve_limiter
-from pycfd.solver.reconstruct import muscl_face_states
+from pycfd.solver.limiters import LimiterFn, resolve_limiter
+from pycfd.solver.reconstruct import muscl_face_states, muscl_face_states_unstructured
 from pycfd.solver.state import Conserved, Residual
 from pycfd.solver.time.cfl import SCHEME_MAX_CFL, cfl_dt
 from pycfd.solver.time.rk4 import rk4_step
@@ -49,6 +50,10 @@ class IntegrateOptions:
     reconstruction: str = "first_order"
     #: 限制器，仅 ``reconstruction = "muscl"`` 时生效。
     limiter: str = "minmod"
+    #: 非结构网格的梯度格式：``green_gauss``（默认）或 ``lsq``（逆距离加权最小二乘）。
+    #: 结构化网格走逐轴差分，**不看这个字段**（`case/parse.py` 对「结构化 + 显式给
+    #: gradient」直接报错，避免「配了但不生效」）。
+    gradient: str = "green_gauss"
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,9 +93,29 @@ def _resolve_stepper(scheme: str) -> _Stepper:
         raise ValueError(f"未知的时间格式 {scheme!r}；已实现：{sorted(steppers)}") from None
 
 
+def _reconstruct(
+    conserved: Conserved,
+    mesh: StructuredMesh | UnstructuredMesh,
+    faces: Faces,
+    limiter: LimiterFn,
+    gradient: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """按网格类型分派重构实现。
+
+    两条路径的**接口**相同（面状态、顺序一致，边界面两侧取 owner 值），差别只在
+    斜率怎么来：结构化用逐轴差分（要逻辑索引 ``shape``），非结构用梯度重构（只要
+    面几何与单元中心）。``gradient`` 只影响非结构这一侧的梯度算子，结构化路径不用。
+    """
+    if isinstance(mesh, StructuredMesh):
+        return muscl_face_states(conserved, mesh, faces, limiter=limiter)
+    return muscl_face_states_unstructured(
+        conserved, mesh, faces, limiter=limiter, gradient=gradient
+    )
+
+
 def _build_face_states(
     options: IntegrateOptions,
-    mesh: StructuredMesh | None,
+    mesh: StructuredMesh | UnstructuredMesh | None,
     faces: Faces,
     regions: Sequence[BoundaryRegion] | None,
 ) -> FaceStates:
@@ -107,15 +132,18 @@ def _build_face_states(
             )
         if mesh is None:
             raise ValueError(
-                "reconstruction = 'muscl' 需要 mesh（重构要用 shape）："
+                "reconstruction = 'muscl' 需要 mesh：结构化网格用 shape 做逐轴差分，"
+                "非结构网格用单元中心与体积求梯度。"
                 "调用 integrate(..., mesh=mesh)，或把 reconstruction 改回 first_order"
             )
         limiter = resolve_limiter(options.limiter)
-        grid = mesh
+        if options.gradient not in ("green_gauss", "lsq"):
+            raise ValueError(f"未知的梯度格式 {options.gradient!r}；已实现：['green_gauss', 'lsq']")
+        gradient = options.gradient
         n_interior = faces.n_interior
 
         def muscl_states(conserved: Conserved) -> tuple[torch.Tensor, torch.Tensor]:
-            left, right = muscl_face_states(conserved, grid, faces, limiter=limiter)
+            left, right = _reconstruct(conserved, mesh, faces, limiter, gradient)
             return left[:n_interior], right[:n_interior]
 
         interior = muscl_states
@@ -136,7 +164,7 @@ def integrate(
     faces: Faces,
     options: IntegrateOptions,
     *,
-    mesh: StructuredMesh | None = None,
+    mesh: StructuredMesh | UnstructuredMesh | None = None,
     boundary_regions: Sequence[BoundaryRegion] | None = None,
     on_step: StepCallback | None = None,
 ) -> tuple[Conserved, IntegrationReport]:

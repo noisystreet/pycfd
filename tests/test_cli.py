@@ -340,3 +340,19 @@ def test_write_outputs_skips_pvd_when_disabled(tmp_path: Path) -> None:
 
     assert (tmp_path / "out" / "tiny.vtu").is_file()
     assert not (tmp_path / "out" / "series.pvd").exists()
+
+
+def test_run_rejects_gradient_on_structured_mesh(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """结构化网格 + 显式 ``gradient`` 必须报错：那条路径走逐轴差分，配了不生效。
+
+    这是本仓一贯的取舍 —— 「配置写了但没效果」比直接报错更难查。
+    """
+    text = _TINY_CASE.replace(
+        'reconstruction = "first_order"', 'reconstruction = "first_order"\ngradient = "lsq"'
+    )
+
+    assert main(["run", str(_write_case(tmp_path, text))]) == 1
+    err = capsys.readouterr().err
+    assert "只对非结构网格生效" in err

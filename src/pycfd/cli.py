@@ -282,6 +282,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         scheme=case.time.scheme,
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
+        gradient=case.numerics.gradient,
     )
     # 格式与网格类型不匹配时**在推进前**报错：跑完几千步才发现写不出场太浪费。
     _resolve_output_format(case, mesh)
@@ -303,8 +304,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         conserved,
         mesh.faces,
         options,
-        # MUSCL 需要 StructuredMesh.shape；一阶路径下 mesh 可为 None
-        mesh=mesh if isinstance(mesh, StructuredMesh) else None,
+        # 两种网格都要传：结构化的 MUSCL 用 shape 做逐轴差分，非结构用单元中心与
+        # 体积做 Green–Gauss 梯度。一阶路径不看这个参数。
+        mesh=mesh,
         boundary_regions=regions,
         on_step=on_step,
     )

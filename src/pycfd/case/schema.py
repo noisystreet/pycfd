@@ -130,6 +130,9 @@ class NumericsConfig:
     flux: str = "hllc"
     reconstruction: str = "first_order"
     limiter: str = "minmod"
+    #: 非结构网格的梯度格式（``green_gauss`` 默认 / ``lsq``）。结构化网格走逐轴差分，
+    #: 不使用本字段 —— 显式给出时 `parse.py` 会直接报错。
+    gradient: str = "green_gauss"
 
 
 @dataclass(frozen=True, slots=True)
