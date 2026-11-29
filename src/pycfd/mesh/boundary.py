@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -57,3 +58,48 @@ class BoundaryPatch:
     def __len__(self) -> int:
         """该 patch 包含的面数。"""
         return int(self.face_index.shape[0])
+
+
+def validate_patches(patches: Sequence[BoundaryPatch], *, n_faces: int) -> None:
+    """校验一组边界分组与面拓扑自洽。
+
+    三条不变量：
+
+    1. patch 名唯一 —— 否则算例里的 ``[boundary.<name>]`` 无法唯一定位；
+    2. 面编号落在 ``[0, n_faces)``；
+    3. 同一张面不出现在两个 patch —— 否则同一张面会被重复施加边界条件。
+
+    用 ``torch`` 的归约做检查，不对面逐个遍历（patch 内的面数可达百万级）。
+
+    Args:
+        patches: 边界分组。
+        n_faces: 该网格的总面数。
+
+    Raises:
+        ValueError: 任一条不满足。
+    """
+    if not patches:
+        return
+
+    seen: set[str] = set()
+    for patch in patches:
+        if patch.name in seen:
+            raise ValueError(f"patch 名重复：{patch.name!r}")
+        seen.add(patch.name)
+
+    all_faces = torch.cat([patch.face_index for patch in patches])
+    if all_faces.numel() == 0:
+        return
+
+    lowest = int(all_faces.min())
+    highest = int(all_faces.max())
+    if lowest < 0 or highest >= n_faces:
+        raise ValueError(f"patch 面编号越界：应为 [0, {n_faces})，实际 [{lowest}, {highest}]")
+
+    # 用「排序后比较相邻元素」判重，而不是 torch.unique：后者在 torch 的类型存根里
+    # 返回 partially-unknown，会触发 basedpyright 的 reportUnknownMemberType。
+    # metrics.py 避开 Tensor.norm 用的是同一套理由。
+    if all_faces.numel() > 1:
+        ordered = torch.sort(all_faces).values
+        if bool((ordered[1:] == ordered[:-1]).any()):
+            raise ValueError("同一张面出现在多个 patch，会重复施加边界条件")

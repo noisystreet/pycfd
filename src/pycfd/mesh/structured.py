@@ -1,0 +1,102 @@
+"""结构化网格容器（docs/DATA_MODEL.md §4.5）。
+
+与 :class:`pycfd.mesh.unstructured.UnstructuredMesh` 的唯一区别是**逻辑索引**：
+结构化网格知道自己是多少 i × j × k，因此能按 ``index(i, j, k)`` 取到全局单元编号。
+按方向批量生成面、按方向取边界面都依赖这个映射。
+
+面拓扑与几何仍以 ``Faces`` 表达 —— solver 在两边看到的是同一套东西。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from pycfd.mesh.boundary import BoundaryPatch, validate_patches
+from pycfd.mesh.cells import Cells
+from pycfd.mesh.topology import Faces
+
+
+@dataclass(frozen=True, slots=True)
+class StructuredMesh:
+    """结构化网格：面拓扑、单元几何、逻辑维度与边界分组。
+
+    Attributes:
+        faces: 面拓扑与几何；内部面在前（DATA_MODEL §4.1）。
+        cells: 单元体积与形心。
+        shape: 逻辑维度 ``(nx,)`` / ``(nx, ny)`` / ``(nx, ny, nz)``，每维 >= 1。
+        patches: 边界分组。
+
+    Note:
+        全局编号按 **x 最快**（C 顺序）：``id = i + nx*j + nx*ny*k``。
+        该约定必须与生成 ``Faces`` 时的排序一致，否则 ``index()`` 会静默指向错误单元。
+    """
+
+    faces: Faces
+    cells: Cells
+    shape: tuple[int, ...]
+    patches: tuple[BoundaryPatch, ...] = ()
+
+    def __post_init__(self) -> None:
+        dim = len(self.shape)
+        if dim not in (1, 2, 3):
+            raise ValueError(f"shape 长度必须是 1 / 2 / 3，收到 {dim}")
+        if any(n < 1 for n in self.shape):
+            raise ValueError(f"shape 每一维必须 >= 1，收到 {self.shape}")
+
+        expected = 1
+        for n in self.shape:
+            expected *= n
+        if expected != len(self.cells):
+            raise ValueError(
+                f"shape={self.shape} 对应 {expected} 个单元，与 cells 的 {len(self.cells)} 个不一致"
+            )
+
+        validate_patches(self.patches, n_faces=len(self.faces))
+
+    @property
+    def dim(self) -> int:
+        """空间维度（1 / 2 / 3）。"""
+        return len(self.shape)
+
+    def __len__(self) -> int:
+        """单元数。"""
+        return len(self.cells)
+
+    def index(self, i: int, j: int = 0, k: int = 0) -> int:
+        """逻辑索引 → 全局单元编号（x 最快）。
+
+        Args:
+            i: x 方向索引，范围 ``[0, nx)``。
+            j: y 方向索引，仅在 ``dim >= 2`` 时有效。
+            k: z 方向索引，仅在 ``dim == 3`` 时有效。
+
+        Returns:
+            全局单元编号。
+
+        Raises:
+            IndexError: 索引越界，或给出了该维度不存在的分量。
+        """
+        nx = self.shape[0]
+        _require_in_range("i", i, nx)
+
+        if self.dim == 1:
+            if j != 0 or k != 0:
+                raise IndexError(f"1D 网格不接受 j={j} / k={k}")
+            return i
+
+        ny = self.shape[1]
+        _require_in_range("j", j, ny)
+        if self.dim == 2:
+            if k != 0:
+                raise IndexError(f"2D 网格不接受 k={k}")
+            return i + nx * j
+
+        nz = self.shape[2]
+        _require_in_range("k", k, nz)
+        return i + nx * (j + ny * k)
+
+
+def _require_in_range(name: str, value: int, upper: int) -> None:
+    """索引必须落在 ``[0, upper)``。"""
+    if not 0 <= value < upper:
+        raise IndexError(f"{name}={value} 越界，合法范围 [0, {upper})")

@@ -68,6 +68,8 @@ strict = [
     "src/pycfd/mesh/cells.py",
     "src/pycfd/mesh/boundary.py",
     "src/pycfd/mesh/check.py",
+    "src/pycfd/mesh/structured.py",
+    "src/pycfd/mesh/unstructured.py",
     "src/pycfd/solver",
 ]
 

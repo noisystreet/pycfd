@@ -101,9 +101,39 @@ class Faces:
 
 ### 4.5 `StructuredMesh` / `UnstructuredMesh`
 
-- 结构化网格提供逻辑索引 ↔ 全局编号的映射：`index(i, j, k) -> cell_id`，用于按面方向批量生成 `Faces`。
-- 非结构网格直接持有 `Faces` + `Cells` + patch 列表。
-- **共同点**：构造完成后，`solver/` 只看见 `Faces`/`Cells`，不再区分结构/非结构。这是三模块划分能成立的前提。
+网格的两种容器形态。**共同点**：都持有 `Faces` + `Cells` + `BoundaryPatch` 列表；
+构造完成后 `solver/` 只看见 `Faces` / `Cells`，不再区分结构与非结构 —— 这是三模块
+划分能成立的前提。区别只有一项：结构化网格额外知道逻辑维度，能按 `index(i, j, k)`
+取全局编号。
+
+```python
+@dataclass(frozen=True, slots=True)
+class UnstructuredMesh:
+    faces: Faces
+    cells: Cells
+    patches: tuple[BoundaryPatch, ...] = ()
+
+@dataclass(frozen=True, slots=True)
+class StructuredMesh:
+    faces: Faces
+    cells: Cells
+    shape: tuple[int, ...]          # (nx,) / (nx, ny) / (nx, ny, nz)
+    patches: tuple[BoundaryPatch, ...] = ()
+```
+
+| 容器 | 适用 | 额外能力 |
+|------|------|----------|
+| `UnstructuredMesh` | CGNS 读出的任何网格（纯四面体 / 纯六面体 / 混合单元） | 无，只有面拓扑 |
+| `StructuredMesh` | 逻辑索引可寻址的规则网格 | `dim`、`index(i, j, k)` |
+
+**不变量**：
+
+- `len(shape)` 只能是 1 / 2 / 3；每维 `>= 1`；各维乘积必须等于单元数。
+- 全局编号按 **x 最快**（C 顺序）：`id = i + nx*j + nx*ny*k`。该顺序必须与生成
+  `Faces` 时的单元排序一致，否则 `index()` 会**静默**指向错误单元。
+- `patches` 内 patch 名唯一、面编号落在 `[0, n_faces)`、同一张面不出现在两个 patch
+  （否则同一张面会被重复施加边界条件）。三条均由 `boundary.validate_patches`
+  在**构造期**校验，而不是等求解时才发现。
 
 ## 5. 求解器容器（`solver/`）
 

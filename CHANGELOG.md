@@ -7,6 +7,27 @@
 
 ## [Unreleased]
 
+### Added（网格容器拆分）
+
+- **`mesh/unstructured.py` / `mesh/structured.py`**：把原先定义在 `loaders.py` 里的 `Mesh`
+  拆成两个容器 —— `UnstructuredMesh`（`faces`/`cells`/`patches`）与 `StructuredMesh`
+  （多一个 `shape` 与 `index(i, j, k)` 逻辑索引映射）。理由：`Mesh` 是跨模块边界容器，
+  却定义在 IO 适配层、且未登记进 `DATA_MODEL.md`，违反 AGENTS §2.2。只有 1 处构造点、
+  `tests/` 无直接引用，现在拆成本最低；等 `solver/` 全量依赖后再改就贵了。
+- **`boundary.validate_patches`**：构造期校验三条不变量 —— patch 名唯一、面编号落在
+  `[0, n_faces)`、同一张面不出现在两个 patch（否则会重复施加边界条件）。用 `torch` 归约
+  实现，不逐面遍历。两个容器复用同一份实现，避免各写一遍。
+- **`tests/test_mesh_containers.py`**：1D / 2D / 3D 索引映射、`shape` 与单元数一致性、
+  跨维误用（1D 传 `j`）、越界、以及边界分组校验的正反例。
+
+### Changed（契约登记与类型检查）
+
+- `docs/DATA_MODEL.md` §4.5 由文字描述改为字段表 + 不变量清单，两个容器正式成为
+  「模块边界可传」的冻结容器。
+- `docs/ARCHITECTURE.md` §4.3：`structured.py` / `unstructured.py` 由「未实现」标为 ★。
+- `pyproject.toml`：两个新文件加入 basedpyright `strict` —— 契约容器不容类型漂移。
+- `mesh.load_cgns` 返回类型由 `Mesh` 改为 `UnstructuredMesh`；`mesh/__init__.py` 导出两者。
+
 ### Added（CI 门禁）
 
 - **`just ci`**：CI 专用**只读**门禁，与 `just check` 同源但去掉 `fmt`

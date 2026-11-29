@@ -109,8 +109,8 @@ mesh/                            （★ = 已实现）
   boundary.py     ★ BoundaryKind 枚举 + BoundaryPatch（只做分类与几何）
   check.py        ★ 几何自检：体积正性、法向归一、内部面在前、总体积守恒
   loaders.py      ★ CGNS 读取（HDF5 / ADF）+ 单元→面拓扑构造；VTK 为可选依赖
-  structured.py     结构化网格生成（1D / 2D 内联）——未实现
-  unstructured.py   非结构网格容器抽象——未实现
+  structured.py   ★ StructuredMesh：Faces/Cells/patches + shape + index(i,j,k)
+  unstructured.py ★ UnstructuredMesh：Faces/Cells/patches
 
 solver/
   state.py        Conserved / Primitive / Residual / SolverState（冻结容器）

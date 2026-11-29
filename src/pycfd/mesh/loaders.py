@@ -24,7 +24,6 @@ torch 张量，求解器看不到 numpy。
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +37,7 @@ from pycfd.mesh.metrics import (
     cell_volume_from_faces,
 )
 from pycfd.mesh.topology import Faces
+from pycfd.mesh.unstructured import UnstructuredMesh
 
 #: 各单元类型的面连接（**局部**顶点编号），绕序统一**朝外**。
 #:
@@ -68,19 +68,6 @@ VTK_CELL_NAMES: dict[int, str] = {
     13: "wedge",
     14: "pyramid",
 }
-
-
-@dataclass(frozen=True, slots=True)
-class Mesh:
-    """一套网格：面拓扑、单元几何、边界分组。"""
-
-    faces: Faces
-    cells: Cells
-    patches: tuple[BoundaryPatch, ...]
-
-    def __len__(self) -> int:
-        """单元数。"""
-        return len(self.cells)
 
 
 def build_faces(
@@ -362,7 +349,7 @@ def _assemble(
     return faces, Cells(volume=volume, center=centroid)
 
 
-def load_cgns(path: str | Path, runtime: Runtime) -> Mesh:
+def load_cgns(path: str | Path, runtime: Runtime) -> UnstructuredMesh:
     """读取单 zone CGNS 网格。
 
     几何一律经 VTK 读取（同时支持 HDF5 与 ADF 两种容器）。
@@ -373,7 +360,7 @@ def load_cgns(path: str | Path, runtime: Runtime) -> Mesh:
         runtime: 决定输出 dtype/device。
 
     Returns:
-        :class:`Mesh`。``patches`` 可能为空（当 BC 不可读时）。
+        :class:`UnstructuredMesh`。``patches`` 可能为空（当 BC 不可读时）。
 
     Raises:
         IoError: 文件不存在、无法读取、或含多个 zone（多 zone 合并尚未实现）。
@@ -385,7 +372,7 @@ def load_cgns(path: str | Path, runtime: Runtime) -> Mesh:
 
     points, cell_nodes, cell_kinds, _zone_name = _read_zone_via_vtk(file_path)
     faces, cells = build_faces(points, cell_nodes, cell_kinds, runtime)
-    return Mesh(faces=faces, cells=cells, patches=())
+    return UnstructuredMesh(faces=faces, cells=cells, patches=())
 
 
 def _read_zone_via_vtk(
@@ -542,7 +529,7 @@ def face_patch_from_indices(
 __all__ = [
     "LOCAL_FACES",
     "VTK_CELL_NAMES",
-    "Mesh",
+    "UnstructuredMesh",
     "build_faces",
     "build_faces_from_cells",
     "face_patch_from_indices",
