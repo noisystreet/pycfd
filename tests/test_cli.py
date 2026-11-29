@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 from pathlib import Path
+from xml.etree import ElementTree
 
+import numpy as np
 import pytest
 import torch
 
 from pycfd import __version__
-from pycfd.cli import main
+from pycfd.case import load_case
+from pycfd.case.schema import Case
+from pycfd.cli import _Frame, _write_outputs, main
 from pycfd.mesh.cells import Cells
 from pycfd.mesh.topology import Faces
 from pycfd.mesh.unstructured import UnstructuredMesh
+from pycfd.solver.eos import IdealGas
+from pycfd.solver.state import Conserved, Primitive
+from pycfd.solver.time.integrate import IntegrationReport
 
 
 def test_version_flag_prints_version(capsys: pytest.CaptureFixture[str]) -> None:
@@ -201,3 +208,135 @@ def test_run_accepts_t_end_override(tmp_path: Path) -> None:
     case_path = _write_case(tmp_path)
 
     assert main(["run", str(case_path), "--t-end", "0.005"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# 非结构场输出：末态补帧 / PVD 索引 / every 与网格类型
+# ---------------------------------------------------------------------------
+
+#: 单位立方体的 8 个顶点，按 VTK hexahedron 的顶点顺序。
+_HEX_CORNERS = np.array(
+    [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ]
+)
+
+
+def _hex_mesh() -> UnstructuredMesh:
+    """一个单位六面体，带写 ``.vtu`` 所需的原始几何。
+
+    宏观看 ``_write_outputs`` 的分支即可，不必跑真实 CGNS 算例；真实读入链路由
+    ``test_mesh_loaders.py`` 负责。
+    """
+    return UnstructuredMesh(
+        faces=Faces(
+            owner=torch.zeros(0, dtype=torch.int64),
+            neighbor=torch.zeros(0, dtype=torch.int64),
+            area=torch.zeros(0, dtype=torch.float64),
+            normal=torch.zeros((0, 3), dtype=torch.float64),
+            center=torch.zeros((0, 3), dtype=torch.float64),
+            is_boundary=torch.zeros(0, dtype=torch.bool),
+        ),
+        cells=Cells(
+            volume=torch.ones(1, dtype=torch.float64),
+            center=torch.tensor([[0.5, 0.5, 0.5]], dtype=torch.float64),
+        ),
+        points=torch.as_tensor(_HEX_CORNERS, dtype=torch.float64),
+        cell_nodes=torch.arange(8, dtype=torch.int64).reshape(1, 8),
+        cell_types=torch.full((1,), 12, dtype=torch.int64),
+    )
+
+
+def _case(tmp_path: Path, output_extra: str = "") -> Case:
+    """解析一个小算例，``[output]`` 里追加 ``output_extra`` 指定的键。"""
+    text = _TINY_CASE.replace('format = "vts"', 'format = "vtu"' + output_extra)
+    return load_case(_write_case(tmp_path, text))
+
+
+def _state(mesh: UnstructuredMesh) -> Conserved:
+    """与网格单元数一致的均匀场。"""
+    prim = Primitive(
+        rho=torch.ones(1, dtype=torch.float64),
+        vel=torch.zeros((1, 3), dtype=torch.float64),
+        p=torch.ones(1, dtype=torch.float64),
+        T=torch.ones(1, dtype=torch.float64),
+    )
+    return IdealGas(gamma=1.4).conserved_from_primitive(prim, mesh.cells.volume)
+
+
+def _report(steps: int = 7, time: float = 0.07) -> IntegrationReport:
+    return IntegrationReport(
+        steps=steps,
+        time=time,
+        residual_rms=1e-3,
+        relative_residual=1e-3,
+        converged=False,
+    )
+
+
+def test_run_rejects_every_on_structured_mesh(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """结构化网格 + ``every`` 必须报错，不能静默只写末态。
+
+    静默忽略会让用户以为「每 N 步一帧已经生效」，直到去翻输出目录才发现只有末态。
+    """
+    case_path = _write_case(
+        tmp_path, _TINY_CASE.replace('format = "vts"', 'format = "vts"\nevery = 2')
+    )
+
+    assert main(["run", str(case_path)]) == 1
+    err = capsys.readouterr().err
+    assert "every" in err
+    assert "结构化" in err
+
+
+def test_write_outputs_writes_final_frame_and_pvd(tmp_path: Path) -> None:
+    """非结构网格不设 ``every`` 也要写末态帧，并生成时序索引。"""
+    pytest.importorskip("pyvista")
+    case = _case(tmp_path)
+    mesh = _hex_mesh()
+
+    line = _write_outputs(case, mesh, _state(mesh), _report(), [])
+
+    assert (tmp_path / "out" / "tiny.vtu").is_file()
+    pvd = tmp_path / "out" / "series.pvd"
+    entries = ElementTree.parse(pvd).getroot().findall("./Collection/DataSet")
+    assert [entry.get("file") for entry in entries] == ["tiny.vtu"]
+    assert "1 帧" in line
+
+
+def test_write_outputs_reuses_frame_when_final_step_already_written(tmp_path: Path) -> None:
+    """``every`` 恰好整除总步数时复用已有帧，不写同一时刻的第二个文件。"""
+    pytest.importorskip("pyvista")
+    case = _case(tmp_path)
+    mesh = _hex_mesh()
+    already = tmp_path / "out" / "tiny_000007.vtu"
+    frames = [_Frame(step=7, time=0.07, path=already)]
+
+    _write_outputs(case, mesh, _state(mesh), _report(steps=7), frames)
+
+    assert not (tmp_path / "out" / "tiny.vtu").exists()
+    entries = (
+        ElementTree.parse(tmp_path / "out" / "series.pvd").getroot().findall("./Collection/DataSet")
+    )
+    assert [entry.get("file") for entry in entries] == ["tiny_000007.vtu"]
+
+
+def test_write_outputs_skips_pvd_when_disabled(tmp_path: Path) -> None:
+    """``pvd = false`` 只跳过索引，场文件照写。"""
+    pytest.importorskip("pyvista")
+    case = _case(tmp_path, "\npvd = false")
+    mesh = _hex_mesh()
+
+    _write_outputs(case, mesh, _state(mesh), _report(), [])
+
+    assert (tmp_path / "out" / "tiny.vtu").is_file()
+    assert not (tmp_path / "out" / "series.pvd").exists()

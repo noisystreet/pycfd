@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pycfd import __version__
@@ -22,7 +24,7 @@ from pycfd.mesh.unstructured import UnstructuredMesh
 if TYPE_CHECKING:
     from pycfd.case.schema import Case
     from pycfd.solver.state import Conserved
-    from pycfd.solver.time.integrate import StepCallback
+    from pycfd.solver.time.integrate import IntegrationReport, StepCallback
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -118,8 +120,24 @@ def _cmd_mesh_info(args: argparse.Namespace) -> int:
     return 0
 
 
-def _make_step_callback(case: Case, mesh: UnstructuredMesh, every: int) -> StepCallback:
-    """构造「每 N 步写一个 ``.vtu``」的回调。
+@dataclass(frozen=True, slots=True)
+class _Frame:
+    """一帧场输出：``(步号, 物理时间, 文件路径)``。
+
+    带步号是为了判断「末态是不是已经被 ``every`` 写过」。同一个时刻写两帧，在
+    ``series.pvd`` 里就是两条 ``timestep`` 相同的记录 —— ParaView 会当成两个不同
+    的时间点，内容却一模一样。
+    """
+
+    step: int
+    time: float
+    path: Path
+
+
+def _make_step_callback(
+    case: Case, mesh: UnstructuredMesh, every: int, frames: list[_Frame]
+) -> StepCallback:
+    """构造「每 N 步写一个 ``.vtu``」的回调，并把写出的帧记入 ``frames``。
 
     写盘逻辑只能由 cli 注入 —— ``solver/`` 不认识 `postprocess/`（AGENTS §2.1），
     ``integrate`` 只提供 ``on_step`` 这个挂载点。
@@ -130,16 +148,17 @@ def _make_step_callback(case: Case, mesh: UnstructuredMesh, every: int) -> StepC
     eos = IdealGas(gamma=case.physics.gamma)
     selection = FieldSelection(names=case.output.fields, gamma=case.physics.gamma)
 
-    def dump(step: int, _t: float, state: Conserved) -> None:
+    def dump(step: int, t: float, state: Conserved) -> None:
         if step % every:
             return
-        write_vtu(
+        path = write_vtu(
             case.output.dir / f"{case.name}_{step:06d}.vtu",
             mesh,
             state,
             eos.primitive(state),
             selection,
         )
+        frames.append(_Frame(step=step, time=t, path=path))
 
     return dump
 
@@ -154,6 +173,9 @@ def _resolve_output_format(case: Case, mesh: StructuredMesh | UnstructuredMesh) 
 
     所以 ``format`` 不是「想要什么」，而是「网格类型允许什么」。不匹配时直接报错，
     而不是悄悄换成另一种 —— 那会让用户以为配置生效了。
+
+    附带校验非结构网格是否带原始几何（``points`` / ``cell_nodes`` / ``cell_types``）：
+    缺了它 ``write_vtu`` 会抛 ``ValueError``，而那时已经跑完整个算例了。
     """
     structured = isinstance(mesh, StructuredMesh)
     fmt = case.output.format
@@ -169,7 +191,57 @@ def _resolve_output_format(case: Case, mesh: StructuredMesh | UnstructuredMesh) 
             f'{case.source}: [output] format = "vts" 但网格是非结构的：'
             'VTK StructuredGrid 需要逻辑维度，非结构网格没有。请改 "vtu" 或 "both"'
         )
+    if isinstance(mesh, UnstructuredMesh) and mesh.points is None:
+        # 几何缺失时 ``write_vtu`` 会抛 ValueError，那已经晚了一步 —— 推进几千步才
+        # 发现「没有场可写」是最浪费的失败方式。
+        raise CaseError(
+            f"{case.source}: [output] format = {fmt!r} 但网格没有保留原始几何"
+            "（points / cell_nodes / cell_types），写不出 .vtu。"
+            "只有 CGNS 文件读入的网格带这些信息"
+        )
     return fmt
+
+
+def _write_outputs(
+    case: Case,
+    mesh: StructuredMesh | UnstructuredMesh,
+    final: Conserved,
+    report: IntegrationReport,
+    frames: list[_Frame],
+) -> str:
+    """写出末态场与（必要时）时序索引，返回打印用的说明行。
+
+    非结构网格的末态**总是**写一帧：否则「跑了 200 步，输出目录里什么都没有」，
+    而结构化网格一直都有末态 ``.vts`` —— 同一个 ``run`` 有两种行为说不过去。
+
+    ``every`` 恰好整除总步数时，末态已经由 ``on_step`` 写过，这里复用那一帧，
+    不重复写同一时刻。
+    """
+    from pycfd.postprocess import FieldSelection, write_pvd, write_vts, write_vtu
+    from pycfd.solver.eos import IdealGas
+
+    primitive = IdealGas(gamma=case.physics.gamma).primitive(final)
+    selection = FieldSelection(names=case.output.fields, gamma=case.physics.gamma)
+
+    if isinstance(mesh, StructuredMesh):
+        return str(
+            write_vts(case.output.dir / f"{case.name}.vts", mesh, final, primitive, selection)
+        )
+
+    if frames and frames[-1].step == report.steps:
+        final_path = frames[-1].path
+    else:
+        final_path = write_vtu(
+            case.output.dir / f"{case.name}.vtu", mesh, final, primitive, selection
+        )
+        frames.append(_Frame(step=report.steps, time=report.time, path=final_path))
+
+    if not case.output.pvd:
+        return str(final_path)
+    pvd_path = write_pvd(
+        case.output.dir / "series.pvd", [(frame.time, frame.path) for frame in frames]
+    )
+    return f"{final_path}（共 {len(frames)} 帧，索引 {pvd_path}）"
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -185,8 +257,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     from pycfd.core.runtime import Runtime
     from pycfd.mesh.structured import StructuredMesh
     from pycfd.mesh.unstructured import UnstructuredMesh
-    from pycfd.postprocess import FieldSelection, write_residual_csv, write_vts
-    from pycfd.solver.eos import IdealGas
+    from pycfd.postprocess import write_residual_csv
     from pycfd.solver.time.integrate import IntegrateOptions, integrate
 
     case = load_case(args.case)
@@ -212,13 +283,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
     )
+    # 格式与网格类型不匹配时**在推进前**报错：跑完几千步才发现写不出场太浪费。
+    _resolve_output_format(case, mesh)
+
     # 每 N 步输出一次场快照（写盘逻辑由 _make_step_callback 注入）
     every = case.output.every
-    on_step = (
-        _make_step_callback(case, mesh, every)
-        if every is not None and isinstance(mesh, UnstructuredMesh)
-        else None
-    )
+    frames: list[_Frame] = []
+    on_step: StepCallback | None = None
+    if every is not None:
+        if not isinstance(mesh, UnstructuredMesh):
+            raise CaseError(
+                f"{case.source}: [output] every = {every} 但网格是结构化的："
+                "逐帧 .vts 输出尚未实现（见 docs/CASE_FORMAT.md §10）。"
+                "去掉 every 只用末态 .vts，或改用非结构网格"
+            )
+        on_step = _make_step_callback(case, mesh, every, frames)
 
     final, report = integrate(
         conserved,
@@ -230,21 +309,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         on_step=on_step,
     )
 
-    # 非结构的场输出走 on_step 逐帧写 .vtu；这里说明末态有没有写、写到哪
-    out_format = _resolve_output_format(case, mesh)
-    field_line = "（未配置 [output].every；非结构网格不写末态场）"
-    if out_format == "vts" and isinstance(mesh, StructuredMesh):
-        primitive = IdealGas(gamma=case.physics.gamma).primitive(final)
-        vts_path = write_vts(
-            case.output.dir / f"{case.name}.vts",
-            mesh,
-            final,
-            primitive,
-            FieldSelection(names=case.output.fields, gamma=case.physics.gamma),
-        )
-        field_line = str(vts_path)
-    elif every is not None:
-        field_line = f"每 {every} 步一帧 → {case.output.dir}/"
+    field_line = _write_outputs(case, mesh, final, report, frames)
 
     print(f"算例        {case.name}（{case.source}）")
     shape_text = f"shape={mesh.shape} / " if isinstance(mesh, StructuredMesh) else ""
