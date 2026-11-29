@@ -72,12 +72,56 @@ def _axis_slopes(grid: torch.Tensor, limiter: LimiterFn) -> torch.Tensor:
     return torch.stack(slopes, dim=3)
 
 
+def _pressure(state: torch.Tensor, gamma: float) -> torch.Tensor:
+    """由守恒量算静压 ``p = (γ-1)(E - ½|m|²/ρ)``，形状 ``(n_faces,)``。"""
+    rho = state[:, 0]
+    momentum = state[:, 1:4]
+    safe_rho = torch.where(rho > 0.0, rho, torch.ones_like(rho))
+    kinetic = 0.5 * (momentum * momentum).sum(dim=1) / safe_rho
+    return (gamma - 1.0) * (state[:, 4] - kinetic)
+
+
+def guard_positive_states(
+    q_left: torch.Tensor,
+    q_right: torch.Tensor,
+    left_center: torch.Tensor,
+    right_center: torch.Tensor,
+    *,
+    gamma: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """把密度或压力非正的重构面状态退回一阶（单元平均值）。
+
+    **为什么需要**：限制器保证的是**守恒量**落在相邻单元的区间内，而
+    :math:`p = (\\gamma-1)(E - \\tfrac12\\rho|V|^2)` 是它们的非线性组合 —— 各自有界
+    并不蕴含 ``p > 0``。梯度越准（尤其边界单元），拐角处的重构越锐，这个缺口越容易
+    暴露：`forestage` 用最小二乘梯度时，第 15 步就在台阶面与底壁的凹角出了负压。
+
+    做法取最小：哪一侧非正就把**那一侧**换成该单元的块平均值（等价于该侧一阶），
+    另一侧不动 —— 不因为一张面的问题把整个单元降阶。
+
+    Args:
+        q_left / q_right: 面两侧的重构状态，``(n_faces, 5)``。
+        left_center / right_center: 对应单元的块平均值，同形状（由 ``q[owner]`` /
+            ``q[neighbor]`` 取来）。
+        gamma: 比热比。
+
+    Returns:
+        修正后的 ``(q_left, q_right)``；保证两侧 ``rho > 0`` 且 ``p > 0``。
+    """
+    valid_left = (q_left[:, 0] > 0.0) & (_pressure(q_left, gamma) > 0.0)
+    valid_right = (q_right[:, 0] > 0.0) & (_pressure(q_right, gamma) > 0.0)
+    left = torch.where(valid_left.unsqueeze(1), q_left, left_center)
+    right = torch.where(valid_right.unsqueeze(1), q_right, right_center)
+    return left, right
+
+
 def muscl_face_states(
     conserved: Conserved,
     mesh: StructuredMesh,
     faces: Faces,
     *,
     limiter: LimiterFn,
+    gamma: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """MUSCL 重构后的面左右状态，顺序与 ``faces`` 一致（内部面在前）。
 
@@ -86,6 +130,8 @@ def muscl_face_states(
         mesh: 提供逻辑维度与单元编号顺序。
         faces: 面拓扑，须满足「内部面在前」。
         limiter: 斜率限制器（``minmod`` / ``van_leer`` / ``van_albada``）。
+        gamma: 给定时对重构状态做正性回退（见 :func:`guard_positive_states`）；
+            ``None`` 表示不检查，保持旧行为。
 
     Returns:
         ``(q_left, q_right)``，均为 ``(n_faces, 5)``。边界面两侧都取 owner 的值，
@@ -109,6 +155,11 @@ def muscl_face_states(
     # neighbor 侧沿 -sign 方向外推。
     left_inner = q[owner] + 0.5 * sign_i * slopes[owner, axis_i]
     right_inner = q[neighbor] - 0.5 * sign_i * slopes[neighbor, axis_i]
+
+    if gamma is not None:
+        left_inner, right_inner = guard_positive_states(
+            left_inner, right_inner, q[owner], q[neighbor], gamma=gamma
+        )
 
     boundary_owner = faces.owner[n_interior:]
     edge = q[boundary_owner]
@@ -164,6 +215,7 @@ def muscl_face_states_unstructured(
     *,
     limiter: LimiterFn,
     gradient: str = "green_gauss",
+    gamma: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """非结构网格的 MUSCL 面状态，顺序与 ``faces`` 一致（内部面在前）。
 
@@ -178,6 +230,8 @@ def muscl_face_states_unstructured(
         limiter: ``minmod`` / ``van_leer`` / ``van_albada``。
         gradient: 梯度格式 ``green_gauss``（默认）或 ``lsq``，见
             :func:`pycfd.solver.gradient.cell_gradient`。
+        gamma: 给定时对重构状态做正性回退（见 :func:`guard_positive_states`）；
+            ``None`` 表示不检查。
 
     Returns:
         ``(q_left, q_right)``，均为 ``(n_faces, 5)``。边界面两侧都取 owner 的值，
@@ -212,6 +266,11 @@ def muscl_face_states_unstructured(
 
     left_inner = q[owner] + psi_left[owner] * delta_left
     right_inner = q[neighbor] + psi_right[neighbor] * delta_right
+
+    if gamma is not None:
+        left_inner, right_inner = guard_positive_states(
+            left_inner, right_inner, q[owner], q[neighbor], gamma=gamma
+        )
 
     edge = q[faces.owner[n_interior:]]
     return (

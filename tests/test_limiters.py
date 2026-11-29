@@ -14,7 +14,7 @@ from pycfd.core.runtime import DEFAULT_RUNTIME
 from pycfd.mesh.loaders import build_structured
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.limiters import LIMITERS, minmod, resolve_limiter, van_albada, van_leer
-from pycfd.solver.reconstruct import muscl_face_states
+from pycfd.solver.reconstruct import guard_positive_states, muscl_face_states
 from pycfd.solver.state import Conserved, Primitive
 
 _GAMMA = 1.4
@@ -148,3 +148,64 @@ def test_muscl_does_not_create_new_extrema_at_discontinuity() -> None:
     left = q_left[:n_int, 0]
     assert bool((left >= lower - 1e-12).all()), "重构值低于相邻最小值（产生新极小）"
     assert bool((left <= upper + 1e-12).all()), "重构值高于相邻最大值（产生新极大）"
+
+
+# ---------------------------------------------------------------------------
+# 重构后的正性回退
+# ---------------------------------------------------------------------------
+
+#: 一个「压力为负」的守恒态：``E < ½|m|²/ρ`` 且动量非零，p = (γ-1)(E-½|m|²/ρ) < 0。
+_NONPHYSICAL = [1.0, 2.0, 0.0, 0.0, 1.0]
+
+
+def test_guard_replaces_only_the_nonphysical_side() -> None:
+    """哪一侧非正就换掉哪一侧，另一侧必须原样保留。"""
+    q_left = _t([_NONPHYSICAL])
+    q_right = _t([[1.0, 0.0, 0.0, 0.0, 2.5]])  # p = 1，合法
+    left_center = _t([[1.0, 0.0, 0.0, 0.0, 2.0]])
+    right_center = _t([[1.0, 0.0, 0.0, 0.0, 2.2]])
+
+    left, right = guard_positive_states(q_left, q_right, left_center, right_center, gamma=_GAMMA)
+
+    assert torch.equal(left, left_center)
+    assert torch.equal(right, q_right)
+
+
+def test_guard_replaces_nonpositive_density() -> None:
+    """密度非正同样要回退 —— 否则 ``p`` 的公式本身就会给出 inf/nan。"""
+    q_left = _t([[0.0, 0.0, 0.0, 0.0, 1.0]])
+    q_right = _t([[1.0, 0.0, 0.0, 0.0, 2.5]])
+    left_center = _t([[1.0, 0.0, 0.0, 0.0, 2.0]])
+    right_center = _t([[1.0, 0.0, 0.0, 0.0, 2.2]])
+
+    left, _ = guard_positive_states(q_left, q_right, left_center, right_center, gamma=_GAMMA)
+
+    assert torch.equal(left, left_center)
+
+
+def test_guard_is_identity_when_states_are_physical() -> None:
+    """合法状态必须逐位不变 —— 回退只在越界时生效，不改动正常重构。"""
+    q_left = _t([[1.0, 0.5, 0.0, 0.0, 2.6], [0.8, -0.2, 0.1, 0.0, 2.1]])
+    q_right = _t([[1.0, 0.4, 0.0, 0.0, 2.5], [1.2, 0.3, 0.0, 0.0, 2.9]])
+    left_center = _t([[1.0, 0.4, 0.0, 0.0, 2.5], [1.0, 0.0, 0.0, 0.0, 2.4]])
+    right_center = _t([[1.0, 0.5, 0.0, 0.0, 2.6], [1.0, 0.1, 0.0, 0.0, 2.5]])
+
+    left, right = guard_positive_states(q_left, q_right, left_center, right_center, gamma=_GAMMA)
+
+    assert torch.equal(left, q_left)
+    assert torch.equal(right, q_right)
+
+
+def test_muscl_with_gamma_matches_without_on_benign_field() -> None:
+    """温和场里正性回退**不该**触发：给不给 ``gamma`` 结果必须相同。
+
+    这条钉住「新机制不改变既有结果」—— 否则 Sod 那类基线的 L1 会无声漂移。
+    """
+    mesh = build_structured((8,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _linear_state(len(mesh.cells), mesh.cells.volume)
+
+    plain = muscl_face_states(conserved, mesh, mesh.faces, limiter=minmod)
+    guarded = muscl_face_states(conserved, mesh, mesh.faces, limiter=minmod, gamma=_GAMMA)
+
+    assert torch.equal(plain[0], guarded[0])
+    assert torch.equal(plain[1], guarded[1])

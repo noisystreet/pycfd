@@ -99,17 +99,21 @@ def _reconstruct(
     faces: Faces,
     limiter: LimiterFn,
     gradient: str,
+    gamma: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """按网格类型分派重构实现。
 
     两条路径的**接口**相同（面状态、顺序一致，边界面两侧取 owner 值），差别只在
     斜率怎么来：结构化用逐轴差分（要逻辑索引 ``shape``），非结构用梯度重构（只要
     面几何与单元中心）。``gradient`` 只影响非结构这一侧的梯度算子，结构化路径不用。
+
+    ``gamma`` 两条路径都传：重构状态可能组出非正的密度或压力（限制器只约束守恒量），
+    需要就地退回一阶（`:func:`pycfd.solver.reconstruct.guard_positive_states`）。
     """
     if isinstance(mesh, StructuredMesh):
-        return muscl_face_states(conserved, mesh, faces, limiter=limiter)
+        return muscl_face_states(conserved, mesh, faces, limiter=limiter, gamma=gamma)
     return muscl_face_states_unstructured(
-        conserved, mesh, faces, limiter=limiter, gradient=gradient
+        conserved, mesh, faces, limiter=limiter, gradient=gradient, gamma=gamma
     )
 
 
@@ -143,7 +147,7 @@ def _build_face_states(
         n_interior = faces.n_interior
 
         def muscl_states(conserved: Conserved) -> tuple[torch.Tensor, torch.Tensor]:
-            left, right = _reconstruct(conserved, mesh, faces, limiter, gradient)
+            left, right = _reconstruct(conserved, mesh, faces, limiter, gradient, options.gamma)
             return left[:n_interior], right[:n_interior]
 
         interior = muscl_states
