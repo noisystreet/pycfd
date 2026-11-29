@@ -72,13 +72,83 @@ def _axis_slopes(grid: torch.Tensor, limiter: LimiterFn) -> torch.Tensor:
     return torch.stack(slopes, dim=3)
 
 
-def _pressure(state: torch.Tensor, gamma: float) -> torch.Tensor:
-    """由守恒量算静压 ``p = (γ-1)(E - ½|m|²/ρ)``，形状 ``(n_faces,)``。"""
-    rho = state[:, 0]
-    momentum = state[:, 1:4]
-    safe_rho = torch.where(rho > 0.0, rho, torch.ones_like(rho))
-    kinetic = 0.5 * (momentum * momentum).sum(dim=1) / safe_rho
-    return (gamma - 1.0) * (state[:, 4] - kinetic)
+#: 正性下限。ADR 0003 已把压力/密度归一化到 O(1)，所以这里用绝对小量就够 —— 它的
+#: 作用只是避开「恰好 0」带来的声速 0 与除零，不是物理真空判据。
+_FLOOR = 1e-12
+
+
+def _positive_scaling(state: torch.Tensor, center: torch.Tensor, gamma: float) -> torch.Tensor:
+    """把 ``state`` 沿 ``center → state`` 的方向缩到密度与压力都不低于下限。
+
+    返回 ``center + θ(state - center)``，其中 θ ∈ [0, 1] 是满足约束的**最大值**；
+    θ = 1 时原样返回输入（逐位相同，不做任何算术），这样合规路径零开销、零扰动。
+
+    约束写成二次多项式求解而不是迭代：``p ≥ 0`` 与 ``2ρE - |m|² ≥ 0`` 同号
+    （``p = (γ-1)/(2ρ) · (2ρE - |m|²)``），而乘上 ``2ρ`` 之后它恰好是 θ 的**二次**
+    多项式，根有闭式解。一次求根、无循环，符合 AGENTS §2.3。
+
+    ``gamma`` 用于把压力下限折算成 ``2ρE - |m|²`` 的同一量纲：
+    ``p ≥ p_floor ⟺ 2ρE - |m|² ≥ 2ρ · p_floor/(γ-1)``，右端含 ρ（随 θ 线性），
+    移到左边后仍是 θ 的二次式，求根方式不变。
+    """
+    delta = state - center
+    rho_c = center[:, 0]
+    mom_c = center[:, 1:4]
+    energy_c = center[:, 4]
+    d_rho = delta[:, 0]
+    d_mom = delta[:, 1:4]
+    d_energy = delta[:, 4]
+
+    # 压力下限折成 (2ρE - |m|²) 的余量：k = p_floor/(γ-1)，约束为 f(θ) - 2kρ(θ) ≥ 0。
+    margin = _FLOOR / (gamma - 1.0)
+
+    quad_a = 2.0 * d_rho * d_energy - (d_mom * d_mom).sum(dim=1)
+    quad_b = (
+        2.0 * (rho_c * d_energy + d_rho * energy_c)
+        - 2.0 * (mom_c * d_mom).sum(dim=1)
+        - 2.0 * margin * d_rho
+    )
+    quad_c = 2.0 * rho_c * energy_c - (mom_c * mom_c).sum(dim=1) - 2.0 * margin * rho_c
+
+    discriminant = quad_b * quad_b - 4.0 * quad_a * quad_c
+    sqrt_disc = torch.sqrt(torch.clamp(discriminant, min=0.0))
+    safe_a = torch.where(quad_a != 0.0, quad_a, torch.ones_like(quad_a))
+    root_1 = (-quad_b - sqrt_disc) / (2.0 * safe_a)
+    root_2 = (-quad_b + sqrt_disc) / (2.0 * safe_a)
+    lower = torch.minimum(root_1, root_2)
+    upper = torch.maximum(root_1, root_2)
+
+    # f(0) = quad_c > 0（单元平均值是物理的）。可行区从 θ=0 出发的右端：
+    #   凸（a > 0）：f 在两根之外为正 → 只有 lower > 0 时才受限（θ = lower）；
+    #                两根都 < 0 或 lower ≤ 0 都表示 [0, 1] 全程可行（θ = 1）。
+    #   凹（a < 0）：f 在两根之内为正，且 0 必在区间内 → 右端是 upper。
+    #   线性（a = 0）：只剩 b < 0 的情况。
+    # 早期版本对凸情形直接取 lower，结果「两根都负」的合规状态被钳到 0、整侧被抹平 ——
+    # 由 test_guard_is_identity_when_states_are_physical 抓出。
+    linear = torch.where(
+        quad_b < 0.0,
+        quad_c / torch.where(quad_b < 0.0, -quad_b, torch.ones_like(quad_b)),
+        torch.full_like(quad_b, float("inf")),
+    )
+    theta_pressure = torch.where(
+        quad_a > 0.0,
+        torch.where(lower > 0.0, lower, torch.ones_like(lower)),
+        upper,
+    )
+    theta_pressure = torch.where(quad_a == 0.0, linear, theta_pressure)
+    # 无实根且 a > 0 → 恒正，不约束（a < 0 且无实根与 f(0) > 0 矛盾，不会出现）。
+    theta_pressure = torch.where(
+        discriminant < 0.0, torch.ones_like(theta_pressure), theta_pressure
+    )
+
+    d_rho_negative = torch.where(d_rho < 0.0, d_rho, torch.ones_like(d_rho))
+    theta_density = torch.where(
+        d_rho < 0.0, (_FLOOR - rho_c) / d_rho_negative, torch.ones_like(d_rho)
+    )
+
+    theta = torch.minimum(theta_pressure, theta_density).clamp(0.0, 1.0)
+    scaled = center + theta.unsqueeze(1) * delta
+    return torch.where((theta < 1.0).unsqueeze(1), scaled, state)
 
 
 def guard_positive_states(
@@ -89,30 +159,30 @@ def guard_positive_states(
     *,
     gamma: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """把密度或压力非正的重构面状态退回一阶（单元平均值）。
+    """把密度或压力非正的重构面状态**连续**缩到正性边界上。
 
     **为什么需要**：限制器保证的是**守恒量**落在相邻单元的区间内，而
     :math:`p = (\\gamma-1)(E - \\tfrac12\\rho|V|^2)` 是它们的非线性组合 —— 各自有界
     并不蕴含 ``p > 0``。梯度越准（尤其边界单元），拐角处的重构越锐，这个缺口越容易
-    暴露：`forestage` 用最小二乘梯度时，第 15 步就在台阶面与底壁的凹角出了负压。
+    暴露：`forestage` 上二阶 MUSCL 在 t ≈ 0.017 就在凹角附近越界。
 
-    做法取最小：哪一侧非正就把**那一侧**换成该单元的块平均值（等价于该侧一阶），
-    另一侧不动 —— 不因为一张面的问题把整个单元降阶。
+    **为什么是缩放而不是“退一阶”**：早期版本把越界的那一侧整体换成单元平均值（二值
+    跳变），代价是越界单元的白白降阶。这里改为取最大 θ 使状态**刚好**落在正性边界上
+    （Zhang–Shu 型 scaling limiter 的标量版）：越界轻微时 θ 接近 1、精度几乎不损失；
+    越界严重时 θ 趋近 0、退化为单元平均值。两侧互不影响。
 
     Args:
         q_left / q_right: 面两侧的重构状态，``(n_faces, 5)``。
-        left_center / right_center: 对应单元的块平均值，同形状（由 ``q[owner]`` /
-            ``q[neighbor]`` 取来）。
-        gamma: 比热比。
+        left_center / right_center: 对应单元的块平均值，同形状。
+        gamma: 比热比（保留形参，见 :func:`_positive_scaling`）。
 
     Returns:
-        修正后的 ``(q_left, q_right)``；保证两侧 ``rho > 0`` 且 ``p > 0``。
+        修正后的 ``(q_left, q_right)``：密度与压力均不低于 ``_FLOOR``；合规的侧逐位不变。
     """
-    valid_left = (q_left[:, 0] > 0.0) & (_pressure(q_left, gamma) > 0.0)
-    valid_right = (q_right[:, 0] > 0.0) & (_pressure(q_right, gamma) > 0.0)
-    left = torch.where(valid_left.unsqueeze(1), q_left, left_center)
-    right = torch.where(valid_right.unsqueeze(1), q_right, right_center)
-    return left, right
+    return (
+        _positive_scaling(q_left, left_center, gamma),
+        _positive_scaling(q_right, right_center, gamma),
+    )
 
 
 def muscl_face_states(

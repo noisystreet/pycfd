@@ -155,6 +155,28 @@ def hllc_flux(
             ),
         ),
     )
+    # ---- 正性 fallback：HLLC → HLLE ----
+    # HLLC 不保证「星区压力为正」。二阶重构把面状态推向强膨胀/近真空时，S_M 可能落到
+    # 让 p* 变负的位置，通量随之失去正性 —— 这正是 `forestage` 上二阶 MUSCL 失稳的一个
+    # 候选机制（docs/theory/unstructured_fvm.md §8）。这里逐面检查，只对出问题的面退回
+    # HLLE：HLLE 对 Euler 严格保正（Einfeldt 类波速 + CFL 条件），代价是这些面的接触
+    # 间断被抹厚。全局面改用 HLLE 会牺牲 Sod 这类算例的接触面分辨率，所以按面选择。
+    star_pressure_left = left.p + left.rho * (s_left - left.un) * (s_middle - left.un)
+    star_pressure_right = right.p + right.rho * (s_right - right.un) * (s_middle - right.un)
+    gap = s_right - s_left
+    fallback = (star_pressure_left <= 0.0) | (star_pressure_right <= 0.0) | (gap <= _EPS)
+
+    # HLLE：F = (S_R·F_L - S_L·F_R + S_L·S_R·(U_R - U_L)) / (S_R - S_L)。
+    # **系数别配错**：是 F_L 乘 S_R、F_R 乘 S_L。第一版写成 F_R·S_R - F_L·S_L，
+    # 数值上仍「看起来像通量」，只有拿独立参照逐分量比对才会暴露 —— 见
+    # tests/test_positivity.py 的 _hlle_reference。
+    hlle = (
+        flux_left * s_right.unsqueeze(-1)
+        - flux_right * s_left.unsqueeze(-1)
+        + (s_left * s_right).unsqueeze(-1) * (q_right - q_left)
+    ) / _safe(gap).unsqueeze(-1)
+    flux = torch.where(fallback.unsqueeze(-1), hlle, flux)
+
     result: torch.Tensor = flux * area.unsqueeze(-1)
     return result
 

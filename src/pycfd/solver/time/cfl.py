@@ -68,12 +68,28 @@ def cfl_dt(
         标量步长 ``dt``（无量纲，单位 ``t_ref``）。
 
     Raises:
-        ValueError: ``cfl`` 越界。
+        ValueError: ``cfl`` 越界；或当前状态的密度/压力非正（见下）。
     """
     if not 0.0 < cfl <= max_cfl:
         raise ValueError(f"cfl 必须落在 (0, {max_cfl}]，收到 {cfl!r}")
 
     prim = IdealGas(gamma=gamma).primitive(conserved)
+    # ``primitive`` 只校验密度为正。压力为负时 ``a = sqrt(γp/ρ)`` 是 nan，谱半径被污染，
+    # 下面的 ``total > 0.0`` 判 False 会让该单元退化成 ``V/1``，dt 于是从 ~5e-4 静默塌到
+    # 与单元体积同量级（实测 1.6e-6）—— 表现为「还在跑，但时间不再推进」，比直接报错难查得多。
+    # 走到这里说明**上一步更新**已经产生了非物理状态，继续推进没有意义，所以 fail fast。
+    nonpositive_pressure = prim.p <= 0.0
+    if bool(nonpositive_pressure.any()):
+        worst = int(prim.p.argmin().item())
+        worst_p = float(prim.p[worst].item())
+        worst_rho = float(prim.rho[worst].item())
+        count = int(nonpositive_pressure.sum().item())
+        raise ValueError(
+            f"推进前出现非正压力：{count} 个单元，最差为单元 {worst}"
+            f"（ρ = {worst_rho:.6e}，p = {worst_p:.6e}）。"
+            "上一步更新已产生非物理状态；负压会让声速变成 nan、dt 静默塌缩，"
+            "因此在这里中止而不是继续推进（参见 docs/theory/unstructured_fvm.md §8）。"
+        )
     n_interior = faces.n_interior
     owner = faces.owner
 

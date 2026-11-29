@@ -158,8 +158,19 @@ def test_muscl_does_not_create_new_extrema_at_discontinuity() -> None:
 _NONPHYSICAL = [1.0, 2.0, 0.0, 0.0, 1.0]
 
 
-def test_guard_replaces_only_the_nonphysical_side() -> None:
-    """哪一侧非正就换掉哪一侧，另一侧必须原样保留。"""
+def _pressure_of(state: torch.Tensor) -> torch.Tensor:
+    """由守恒量算压力 —— 测试里自己算，避免依赖被测模块的私有函数。"""
+    rho = state[:, 0]
+    mom = state[:, 1:4]
+    return (_GAMMA - 1.0) * (state[:, 4] - 0.5 * (mom * mom).sum(dim=1) / rho)
+
+
+def test_guard_scales_nonphysical_side_onto_the_positivity_boundary() -> None:
+    """越界的一侧被**连续**缩到正性边界上，另一侧逐位不动。
+
+    注意不是「换回单元平均值」：θ 应落在 (0, 1) 开区间 —— 这正是与早期二值版本的区别
+    （旧版会把整侧压成 center，白白降阶）。
+    """
     q_left = _t([_NONPHYSICAL])
     q_right = _t([[1.0, 0.0, 0.0, 0.0, 2.5]])  # p = 1，合法
     left_center = _t([[1.0, 0.0, 0.0, 0.0, 2.0]])
@@ -167,12 +178,15 @@ def test_guard_replaces_only_the_nonphysical_side() -> None:
 
     left, right = guard_positive_states(q_left, q_right, left_center, right_center, gamma=_GAMMA)
 
-    assert torch.equal(left, left_center)
     assert torch.equal(right, q_right)
+    assert bool((_pressure_of(left) >= 0.0).all()), "缩放后压力必须非负"
+    assert not torch.equal(left, left_center), "不应被压回单元平均值（那是旧版二值行为）"
+    theta = (left[0, 1] - left_center[0, 1]) / (q_left[0, 1] - left_center[0, 1])
+    assert 0.0 < float(theta) < 1.0
 
 
-def test_guard_replaces_nonpositive_density() -> None:
-    """密度非正同样要回退 —— 否则 ``p`` 的公式本身就会给出 inf/nan。"""
+def test_guard_handles_nonpositive_density() -> None:
+    """密度非正同样要被缩掉 —— 否则 ``p`` 的公式本身就会给出 inf/nan。"""
     q_left = _t([[0.0, 0.0, 0.0, 0.0, 1.0]])
     q_right = _t([[1.0, 0.0, 0.0, 0.0, 2.5]])
     left_center = _t([[1.0, 0.0, 0.0, 0.0, 2.0]])
@@ -180,11 +194,16 @@ def test_guard_replaces_nonpositive_density() -> None:
 
     left, _ = guard_positive_states(q_left, q_right, left_center, right_center, gamma=_GAMMA)
 
-    assert torch.equal(left, left_center)
+    assert float(left[0, 0]) > 0.0
+    assert bool(torch.isfinite(left).all())
 
 
 def test_guard_is_identity_when_states_are_physical() -> None:
-    """合法状态必须逐位不变 —— 回退只在越界时生效，不改动正常重构。"""
+    """合法状态必须逐位不变 —— 缩放只在越界时生效，不改动正常重构。
+
+    这条抓过一个真 bug：凸二次的**两个根都为负**时，可行域其实是整段 [0, 1]，
+    早期实现却无条件取 ``lower``，于是合规状态被钳到 θ=0、整侧被抹平。
+    """
     q_left = _t([[1.0, 0.5, 0.0, 0.0, 2.6], [0.8, -0.2, 0.1, 0.0, 2.1]])
     q_right = _t([[1.0, 0.4, 0.0, 0.0, 2.5], [1.2, 0.3, 0.0, 0.0, 2.9]])
     left_center = _t([[1.0, 0.4, 0.0, 0.0, 2.5], [1.0, 0.0, 0.0, 0.0, 2.4]])
