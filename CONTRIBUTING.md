@@ -64,6 +64,8 @@ just type       # basedpyright
 just secrets    # detect-secrets 密钥扫描
 just lint-docs  # Markdown 行宽
 just test       # pytest（跳过 slow/gpu）
+just test-slow  # 只跑 slow 标记
+just test-gpu   # 只跑 gpu 标记（需 CUDA）
 just check      # 以上全部  ← 提交前必跑
 just ci         # 同 check 但不跑 fmt（只读，CI 调用它）
 ```

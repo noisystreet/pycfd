@@ -1,6 +1,8 @@
 # pycfd 算例格式（v1）
 
-> 状态：M0（schema 已定，解析器待实现）。对应 `src/pycfd/case/`。
+> 状态：M1（解析器与校验已实现，见 `src/pycfd/case/`）。**M1 只支持结构化网格、
+> `first_order` 重构、`hllc` 通量、`rk4` 时间推进与 `outlet` / `symmetry` 边界**；
+> 其余枚举值合法，但会被 `CaseError` 明确拒绝（见 §13）。
 > 相关：[DATA_MODEL.md](DATA_MODEL.md)（字段对应的张量契约）· [ARCHITECTURE.md](ARCHITECTURE.md)（数据流）
 
 ---
@@ -259,11 +261,14 @@ rho = 0.125
 u   = 0.0
 p   = 0.1
 
+# M1 只实现零梯度边界（outlet / 退化方向的 symmetry）；wall（反射）待 solver/bc.py。
 [boundary.x_min]
-kind = "wall"
+kind = "outlet"
+p    = 1.0
 
 [boundary.x_max]
-kind = "wall"
+kind = "outlet"
+p    = 1.0
 
 [time]
 scheme     = "rk4"
@@ -272,9 +277,9 @@ t_end      = 0.2
 residual_tol = 1e-10
 
 [numerics]
-flux           = "hllc"
-reconstruction = "muscl"
-limiter        = "minmod"
+flux = "hllc"
+# M1 只实现一阶；muscl / limiter 待重构与限制器落地（当前会以 CaseError 拒绝）。
+reconstruction = "first_order"
 
 [output]
 dir    = "output/sod"

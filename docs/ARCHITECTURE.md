@@ -115,25 +115,25 @@ mesh/                            （★ = 已实现）
   unstructured.py ★ UnstructuredMesh：Faces/Cells/patches
 
 solver/
-  state.py        Conserved / Primitive / Residual / SolverState（冻结容器）
-  eos.py          IdealGas
-  flux/           roe.py · hllc.py · hanel.py（纯函数，签名一致）
-  reconstruct.py  一阶 / MUSCL
-  limiters.py     minmod / van Leer / van Albada
-  assemble.py     assemble_residual：面通量 → index_add_ 散射
-  jacobian.py     autograd 单元 Jacobian（jacrev + vmap）
-  time/           euler.py · rk4.py · dual_time.py
+  state.py        ★ Conserved / Primitive / Residual（冻结容器）
+  eos.py          ★ IdealGas
+  flux/           ★ hllc.py（一阶 HLLC）；roe.py / hanel.py 未实现
+  reconstruct.py  一阶 / MUSCL（MUSCL 未实现）
+  limiters.py     minmod / van Leer / van Albada（未实现）
+  assemble.py     ★ assemble_residual：面通量 → index_add_ 散射（边界仅零梯度）
+  jacobian.py     autograd 单元 Jacobian（未实现）
+  time/           ★ rk4.py · cfl.py · integrate.py；euler.py / dual_time.py 未实现
   linalg/         sparse.py · gmres.py · lusgs.py · precond.py
 
 postprocess/
-  write_vtu.py · write_vts.py · write_pvd.py
-  residual.py     残差 CSV 与曲线
-  probe.py        点/线探针
-  conservation.py 守恒量统计
+  writers.py      ★ write_vts（结构化网格 → .vts；pyvista 为可选依赖）
+  residual.py     ★ 残差 CSV
+  write_vtu.py / write_pvd.py / probe.py / conservation.py   未实现
 
 case/
-  spec.py         CaseSpec 与 load_case
-  validate.py     schema 校验（未知键报错）
+  schema.py       ★ 配置容器（Case 及各段 frozen dataclass）
+  parse.py        ★ TOML 解析 + CASE_FORMAT §13 的 14 条校验
+  build.py        ★ 配置 → 张量（网格 / 初场 / patch 双向核对）
 ```
 
 **边界说明**：`mesh/boundary.py` 放 `BoundaryKind` 与 patch 几何；**BC 的数值实现**（ghost 构造、入口/出口外推、壁面反射）归 `solver/`，因为它是离散格式的一部分，与通量、重构同层。
@@ -194,17 +194,20 @@ case/
 | `core/` | **已实现（M0）** | `Runtime`、错误层级、计时；无物理逻辑 |
 | `mesh/` 容器与几何度量 | **已实现（M0）** | `Faces`/`Cells`/`BoundaryPatch`、面积/法向/体积、七条几何自检 |
 | `mesh/` CGNS 读取 | **已实现（M0，单 zone）** | HDF5/ADF、结构化/非结构；BC 未读、多 zone 未支持 |
-| `mesh/` 结构化 1D | 待实现（M0–M1） | 扩散算例需要 |
+| `mesh/` 结构化网格生成 | **已实现（M1）** | `build_structured`：1D/2D/3D 均匀网格，内部展开成六面体 |
 | `mesh/` 非结构 2D | 待实现（M2） | |
-| `solver/` 通量与重构 | 待实现（M1） | Roe / HLLC / Hanel；一阶 + MUSCL |
-| `solver/` 时间推进（显式） | 待实现（M1） | Euler / RK4 |
+| `solver/` 残差装配 | **已实现（M1）** | HLLC 面通量 → `index_add_` 散射 |
+| `solver/` 通量 | 部分实现（M1） | HLLC 已实现；Roe / Hanel 未实现 |
+| `solver/` 重构与限制器 | 待实现（M1） | MUSCL + minmod / van Leer / van Albada |
+| `solver/` 时间推进（显式） | 部分实现（M1） | RK4 + CFL 已实现；Euler 未实现 |
+| `solver/` 边界条件 | 部分实现（M1） | 仅零梯度；wall / inlet / farfield / periodic 未实现 |
 | `solver/` 时间推进（隐式） | 待实现（M3） | dual-time、LU-SGS |
 | `solver/` 线性求解 | 待实现（M3） | GMRES + 预条件 |
 | `solver/` Jacobian | 待实现（M3） | autograd |
-| `postprocess/` | 待实现（M1 起） | VTS 先行，VTU/PVD 随后 |
-| `case/` | 待实现（M0） | schema 见 CASE_FORMAT.md |
-| `cli.py` | 待实现（M0） | `run` / `check-mesh` |
-| 工程配置 | **已创建** | `pyproject.toml` / `justfile` / `pre-commit` / CI workflow（未实跑） |
+| `postprocess/` | 部分实现（M1） | `.vts` 写出、残差 CSV；VTU / PVD / 探针 / 守恒统计未实现 |
+| `case/` | **已实现（M1）** | TOML 解析 + §13 校验 + 网格/初场构建 + patch 双向核对 |
+| `cli.py` | 部分实现（M1） | `run` / `mesh check` / `mesh info` / `--version` |
+| 工程配置 | **已创建** | `pyproject.toml` / `justfile` / `pre-commit` / CI workflow（runner 上未实跑） |
 
 > 本表随实现推进更新。**任何「已实现」的表述必须能被 `just check` 或实际运行证实。**
 

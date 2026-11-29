@@ -3,9 +3,48 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-当前阶段为 **M0（文档与契约）**，尚无发布版本。所有条目暂列于 `[Unreleased]`。
+当前阶段为 **M1（1D 可压 Euler 主链路）**，尚无发布版本。所有条目暂列于 `[Unreleased]`。
 
 ## [Unreleased]
+
+### Added（M1：1D 可压 Euler 主链路）
+
+算例 TOML → `.vts` 的完整链路已打通：`load_case` → `build_mesh` → `build_initial`
+→ `integrate` → `write_vts` / `write_residual_csv`。
+
+- **`solver/assemble.py`**：面通量 → 单元残差（DATA_MODEL §6 的 `dU/dt = -(1/V)∮F·n·A`）。
+  owner 加、neighbor 减，最后统一取负再除体积；三个易错点分别由「内部面/边界面分段
+  处理」「显式取负」「先散射后除体积」保证。**边界目前只有零梯度（透射）**。
+- **`solver/time/`**：`rk4.py`（经典四阶，**非 SSP** —— 当前一阶空间离散的耗散已足以
+  抑制振荡；将来引入 MUSCL 时必须换 SSP-RK3）、`cfl.py`（谱半径取面**两侧最大值**，
+  只看 owner 会在间断处低估步长）、`integrate.py`（推进到 `t_end` 并记录残差历史）。
+- **`case/`**：`schema.py`（冻结容器）、`parse.py`（TOML + §13 的 14 条校验）、
+  `build.py`（配置 → 张量）。**合法但未实现的枚举值一律以 `CaseError` 拒绝**，不让用户
+  以为参数生效了。退化方向的 patch 自动补 `symmetry`：1D 展开成 `(nx,1,1)` 后有 4 组
+  退化 patch，要求用户手写四段无意义配置不合理。
+- **`postprocess/`**：`writers.py`（`.vts`，`StructuredGrid`；pyvista 为可选依赖）、
+  `residual.py`（残差 CSV）。只消费 `solver.state` 容器，不 import `solver.eos`。
+- **`cli.py run <case>`**：串起全链路并输出步数/时间/残差与产物路径；
+  `--cfl` / `--t-end` / `--max-steps` 供调试覆盖。
+- **`cases/sod.toml`** 与 `tests/sod_exact.py`（Toro 精确解，仅测试用）。
+
+**端到端实测**（400 单元，RK4，CFL=0.5，t=0.2，381 步）：`L1(ρ)=0.008432`、
+`L1(u)=0.013297`、`L1(p)=0.006829`；ρ 与 p 严格落在初值区间内，无过冲。误差排序
+`p < ρ < u` 与理论一致（压力跨接触间断连续、速度在膨胀扇内梯度最陡），说明误差主要
+来自接触间断的数值抹平而非解错。该组数字作为 M1 回归基线。
+
+### Fixed（`StructuredMesh.index()` 与 `build_structured` 编号约定不一致）
+
+`index()` 按 i 最快（`i + nx*j`），而 builder 实际生成的是 k 最快
+（`k + nz*(j+ny*i)`）。实测 `(3,2)` 网格 6 个格点里只有 2 个角点碰巧对上，其余 4 个全错。
+
+改 `index()` 去迁就 builder（文档本就要求两者一致），并把 `docs/DATA_MODEL.md` §4.3、
+类与方法 docstring 由「x 最快（C 顺序）」改为「k 最快（Fortran 顺序）」。
+
+防再次漂移的不是改过的 6 处断言（下次改 builder 照样能改测试来「修好」），而是新增的
+`test_index_agrees_with_cell_centers`：拿 `index()` 的返回值去查 `cells.center`，要求它
+等于该格点的物理坐标 —— 不看公式形式。覆盖 1D/2D/3D，其中 `(2,3,2)` 这类非立方形状
+能抓「碰巧对称」的假通过（这次正是栽在这种巧合上）。
 
 ### Changed（破坏性：求解器内部改用无量纲量）
 
