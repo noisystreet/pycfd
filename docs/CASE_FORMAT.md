@@ -184,7 +184,7 @@ p    = 1.0
 
 | 键 | 类型 | 默认 | 约束 |
 |----|------|------|------|
-| `scheme` | str | 必填 | `euler` / `rk4`（M1） / `dual_time`（M3） |
+| `scheme` | str | 必填 | `rk4` / `ssp_rk3`（M1） / `euler` / `dual_time`（M3） |
 | `cfl` | float | 必填 | `> 0`，`<= 10` 警告 |
 | `t_end` | float | 与 `max_steps` 二选一 | `> 0`，单位 s |
 | `max_steps` | int | 与 `t_end` 二选一 | `> 0` |
@@ -271,7 +271,7 @@ kind = "outlet"
 p    = 1.0
 
 [time]
-scheme     = "rk4"
+scheme     = "ssp_rk3"
 cfl        = 0.5
 t_end      = 0.2
 residual_tol = 1e-10
