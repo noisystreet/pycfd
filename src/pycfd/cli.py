@@ -1,8 +1,6 @@
 """命令行入口：参数解析、串联、退出码。
 
-已接入：``--version``、``mesh check``、``mesh info``。
-``run <case>`` 待 ``case/`` 与 ``solver/`` 落地后接入 —— 在此之前不提供占位子命令，
-避免把「能跑但什么都没做」当成已实现。
+已接入：``--version``、``mesh check``、``mesh info``、``run <case>``。
 
 依赖方向：cli 位于最上层，可以 import ``mesh`` / ``case`` / ``solver``；反向不允许
 （AGENTS.md §2.1）。
@@ -15,7 +13,7 @@ import sys
 from collections.abc import Sequence
 
 from pycfd import __version__
-from pycfd.core.errors import PyCfdError
+from pycfd.core.errors import CaseError, PyCfdError
 from pycfd.mesh.check import check_mesh
 from pycfd.mesh.unstructured import UnstructuredMesh
 
@@ -47,6 +45,15 @@ def build_parser() -> argparse.ArgumentParser:
     info = actions.add_parser("info", help="打印网格规模与总体积")
     _add_load_options(info)
     info.set_defaults(handler=_cmd_mesh_info)
+
+    run = subcommands.add_parser("run", help="按算例文件推进并写出结果")
+    run.add_argument("case", help="算例 TOML 路径")
+    run.add_argument("--cfl", type=float, default=None, help="覆盖算例里的 CFL")
+    run.add_argument("--t-end", type=float, default=None, dest="t_end", help="覆盖算例里的 t_end")
+    run.add_argument(
+        "--max-steps", type=int, default=None, dest="max_steps", help="覆盖算例里的 max_steps"
+    )
+    run.set_defaults(handler=_cmd_run)
 
     return parser
 
@@ -101,6 +108,68 @@ def _cmd_mesh_info(args: argparse.Namespace) -> int:
     print(f"边界面      {n_faces - n_interior}")
     print(f"边界分组    {len(mesh.patches)}")
     print(f"总体积      {total_volume:.6e} m^3")
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    """跑一个算例：解析 → 网格 → 初场 → 推进 → 写结果。
+
+    各步骤都在函数内 import，理由同 ``_load_mesh``：只查 ``--version`` 时不该
+    付出 torch / pyvista 的导入开销。
+
+    ``--cfl`` / ``--t-end`` / ``--max-steps`` 三个覆盖项是给调试用的 —— 想先用
+    小步长快跑一遍看是否稳定，不必改算例文件。
+    """
+    from pycfd.case import build_initial, build_mesh, check_boundaries, load_case
+    from pycfd.core.runtime import Runtime
+    from pycfd.postprocess import FieldSelection, write_residual_csv, write_vts
+    from pycfd.solver.eos import IdealGas
+    from pycfd.solver.time.integrate import IntegrateOptions, integrate
+
+    case = load_case(args.case)
+    runtime = Runtime.from_spec(case.compute.dtype, case.compute.device)
+    mesh = build_mesh(case, runtime)
+    check_boundaries(case, mesh)
+    conserved = build_initial(case, mesh, runtime)
+
+    t_end = args.t_end if args.t_end is not None else case.time.t_end
+    if t_end is None:
+        raise CaseError(
+            f"{case.source}: [time] 没有 t_end；run 需要显式时长"
+            "（加 --t-end，或在算例里给出 t_end）"
+        )
+
+    options = IntegrateOptions(
+        gamma=case.physics.gamma,
+        cfl=args.cfl if args.cfl is not None else case.time.cfl,
+        t_end=t_end,
+        max_steps=args.max_steps if args.max_steps is not None else case.time.max_steps,
+        residual_tol=case.time.residual_tol,
+    )
+    final, report = integrate(conserved, mesh.faces, options)
+
+    primitive = IdealGas(gamma=case.physics.gamma).primitive(final)
+    vts_path = write_vts(
+        case.output.dir / f"{case.name}.vts",
+        mesh,
+        final,
+        primitive,
+        FieldSelection(names=case.output.fields, gamma=case.physics.gamma),
+    )
+
+    print(f"算例        {case.name}（{case.source}）")
+    print(f"网格        shape={mesh.shape} / {len(mesh.cells)} 单元 / {len(mesh.faces)} 面")
+    print(f"推进        {report.steps} 步，t = {report.time:.6g} / {t_end:.6g}")
+    print(f"残差 RMS    {report.residual_rms:.6e}（相对首步 {report.relative_residual:.3e}）")
+    # 中性表述：瞬态算例（Sod 等）残差不趋于零是正常的，稳态算例才有收敛含义。
+    # 这里只报「是否达到判据」，不替用户下「结果好坏」的结论。
+    reached = "达到" if report.converged else "未达到"
+    print(f"收敛判据    {reached} residual_tol={case.time.residual_tol:g}")
+    print(f"场          {vts_path}")
+
+    if case.output.residual_csv:
+        csv_path = write_residual_csv(case.output.dir / "residual.csv", report.history)
+        print(f"残差曲线    {csv_path}")
     return 0
 
 

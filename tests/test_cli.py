@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -93,3 +95,109 @@ def test_mesh_check_missing_path_exits_with_usage_error() -> None:
     with pytest.raises(SystemExit) as excinfo:
         main(["mesh", "check"])
     assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# run <case>
+# ---------------------------------------------------------------------------
+
+#: 小到能秒跑完的算例：8 单元、t_end=0.02。CLI 测试只关心「串联与退出码」，
+#: 数值正确性由 test_sod_e2e.py 对精确解负责。
+_TINY_CASE = """\
+schema_version = 1
+name = "tiny"
+
+[mesh]
+kind = "structured"
+dim = 1
+nx = 8
+x_min = 0.0
+x_max = 1.0
+
+[physics]
+model = "euler"
+gamma = 1.4
+
+[initial]
+kind = "piecewise"
+split = 0.5
+
+[initial.left]
+rho = 1.0
+u = 0.0
+p = 1.0
+
+[initial.right]
+rho = 0.125
+u = 0.0
+p = 0.1
+
+[boundary.x_min]
+kind = "outlet"
+p = 1.0
+
+[boundary.x_max]
+kind = "outlet"
+p = 1.0
+
+[time]
+scheme = "rk4"
+cfl = 0.5
+t_end = 0.02
+
+[numerics]
+flux = "hllc"
+reconstruction = "first_order"
+
+[output]
+dir = "out"
+format = "vts"
+"""
+
+
+def _write_case(tmp_path: Path, text: str = _TINY_CASE) -> Path:
+    path = tmp_path / "tiny.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_run_writes_vts_and_residual_csv(tmp_path: Path) -> None:
+    """``run`` 跑通，并把场与残差曲线写到 ``[output].dir``。"""
+    pytest.importorskip("pyvista")
+    case_path = _write_case(tmp_path)
+
+    assert main(["run", str(case_path)]) == 0
+
+    assert (tmp_path / "out" / "tiny.vts").is_file()
+    assert (tmp_path / "out" / "residual.csv").is_file()
+
+
+def test_run_reports_progress_to_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """stdout 给出步数、时间与输出路径 —— 用户要能核对「跑了什么」。"""
+    pytest.importorskip("pyvista")
+    case_path = _write_case(tmp_path)
+
+    assert main(["run", str(case_path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "推进" in out
+    assert "残差 RMS" in out
+    assert "tiny.vts" in out
+
+
+def test_run_without_t_end_reports_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """只有 max_steps、没有 t_end 时必须明确报错，而不是替用户猜一个时长。"""
+    case_path = _write_case(tmp_path, _TINY_CASE.replace("t_end = 0.02", "max_steps = 5"))
+
+    assert main(["run", str(case_path)]) == 1
+    assert "t_end" in capsys.readouterr().err
+
+
+def test_run_accepts_t_end_override(tmp_path: Path) -> None:
+    """``--t-end`` 覆盖算例里的时长，便于先用小步长快跑验证稳定性。"""
+    pytest.importorskip("pyvista")
+    case_path = _write_case(tmp_path)
+
+    assert main(["run", str(case_path), "--t-end", "0.005"]) == 0
