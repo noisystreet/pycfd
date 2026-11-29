@@ -264,11 +264,17 @@ p    = 1.0
 `lsq` 对线性场精确（GG 在歪斜面处不是），边界单元误差降 **2.6 倍**，代价是每次梯度
 约 2 倍耗时（8 ms → 16 ms）。
 
-**为什么默认仍是 `green_gauss`**：`forestage` 算例 20 步内，`lsq` 在台阶面与底壁的
-凹角（边界单元）出现**负压**（p_min = −0.0235，第 15 步起），GG 同处为 0.557。
-根因是限制器约束的是守恒量、不是压力：梯度变准后拐角处重构更锐，`E − ½ρ|V|²`
-可以组出负压。要用 `lsq`，先得有重构后的正性回退（见
-[theory/unstructured_fvm.md](theory/unstructured_fvm.md) §6）。
+**为什么默认仍是 `green_gauss`**：`lsq` 的梯度更准，但重构出的**面状态**更容易越过
+正性边界。`forestage` 20 步实测：
+
+| 梯度 | 正性回退 | p_min |
+|------|----------|-------|
+| `green_gauss` | 关 / 开 | +0.5572 / +0.5580 |
+| `lsq` | 关 / **开** | **−0.0235** / **+0.2715** |
+
+正性回退（`reconstruct.guard_positive_states`，默认启用）把 LSQ 的负压治住了，但只验到
+20 步；完整一趟（≈1850 步）未跑。所以默认仍保守地留在 `green_gauss`，等全程验证完成
+再决定是否切换。详见 [theory/unstructured_fvm.md](theory/unstructured_fvm.md) §6.2–6.3。
 
 ## 10. `[output]` —— 输出
 
