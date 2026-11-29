@@ -118,7 +118,8 @@ solver/
   state.py        ★ Conserved / Primitive / Residual（冻结容器）
   eos.py          ★ IdealGas
   flux/           ★ hllc.py（一阶 HLLC）；roe.py / hanel.py 未实现
-  reconstruct.py  ★ MUSCL 重构（结构化网格逐轴受限斜率）
+  reconstruct.py  ★ MUSCL 重构（结构化逐轴受限斜率 / 非结构 Green–Gauss + 比例限幅）
+  gradient.py     ★ 单元格梯度（Green–Gauss / 逆距离加权最小二乘，面-单元散射）
   limiters.py     ★ minmod / van Leer / van Albada（向量化纯函数）
   bc.py           ★ 边界 ghost：wall / symmetry / inlet / outlet / farfield
   assemble.py     ★ assemble_residual：面通量 → index_add_ 散射（内部重构 + 边界 ghost）
@@ -199,7 +200,7 @@ case/
 | `mesh/` 非结构 2D | 待实现（M2） | |
 | `solver/` 残差装配 | **已实现（M1）** | HLLC 面通量 → `index_add_` 散射 |
 | `solver/` 通量 | 部分实现（M1） | HLLC 已实现；Roe / Hanel 未实现 |
-| `solver/` 重构与限制器 | **已实现（M1）** | MUSCL + minmod / van Leer / van Albada（限结构化网格；须配 SSP） |
+| `solver/` 重构与限制器 | **已实现（M1/M2）** | 结构化逐轴差分；非结构 GG 梯度 + 限幅（须配 SSP） |
 | `solver/` 时间推进（显式） | 部分实现（M1） | RK4 / SSP-RK3 + CFL（上限按格式区分）；Euler 未实现 |
 | `solver/` 边界条件 | 部分实现（M1） | wall / symmetry / inlet / outlet / farfield；periodic 未实现 |
 | `solver/` 时间推进（隐式） | 待实现（M3） | dual-time、LU-SGS |

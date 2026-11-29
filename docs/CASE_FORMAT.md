@@ -227,6 +227,7 @@ p    = 1.0
 | `flux` | str | `"hllc"` | `roe` / `hllc` / `hanel` |
 | `reconstruction` | str | `"first_order"` | `first_order` / `muscl` |
 | `limiter` | str | `"minmod"` | `minmod` / `van_leer` / `van_albada`（仅 `muscl` 时生效） |
+| `gradient` | str | `"green_gauss"` | `green_gauss` / `lsq`（**仅非结构网格**） |
 
 `reconstruction = "first_order"` 时给 `limiter` 抛警告性质的日志（不报错）。
 
@@ -234,6 +235,40 @@ p    = 1.0
 在解析阶段校验）。MUSCL 的单调性保证只在 SSP 时间推进下成立：经典 RK4 非 SSP，会在
 下一步引入新极值，把限制器压住的振荡放回来。这一条直接拒绝，不等到结果看着不对才
 发现。
+
+**两种网格都支持 `muscl`，但内部走两套不同的斜率**：结构化网格用逐轴差分（需要
+逻辑维度），非结构网格用 Green–Gauss 梯度（只需要面几何）。差别与限制见
+[docs/theory/unstructured_fvm.md](theory/unstructured_fvm.md)；对用户而言配置写法
+完全一样，不必按网格类型换字段。
+
+限制器强度也按网格类型略有不同：`minmod` 在两种网格上都严格满足离散极值原理；
+`van_leer` / `van_albada` 更锐利，但允许轻微越界（压缩区里限幅因子大于 minmod）。
+
+### 9.1 `gradient` —— 只在非结构网格上生效
+
+`gradient` 选择非结构 MUSCL 的**梯度算子**。结构化网格走逐轴差分（`mesh.shape`），
+不看这个键 —— 显式给出时会**直接报错**（`case/parse.py`），避免「配了但不生效」。
+
+| 取值 | 做法 | 状态 |
+|------|------|------|
+| `green_gauss`（默认） | 闭合面积分 + 法向投影比插值 | 已实现，边界单元偏耗散但稳健 |
+| `lsq` | 逆距离加权最小二乘（arXiv:2111.02182 的 `LS(q)`，q=3） | 已实现，更准但**未做正性保护** |
+
+两者在 `stru_hdf`（69 412 六面体）上的实测（相对误差，均值 / 最大值）：
+
+| | 线性场 | tanh 场 | 内部单元 | **边界单元** |
+|---|---|---|---|---|
+| `green_gauss` | 6.7e-2 / 5.3e-1 | 2.50e-1 / 5.83e-1 | 2.12e-2 | **4.62e-1** |
+| `lsq` | **1.7e-14 / 1.2e-13** | 1.03e-1 / 2.26e-1 | 2.13e-2 | **1.78e-1** |
+
+`lsq` 对线性场精确（GG 在歪斜面处不是），边界单元误差降 **2.6 倍**，代价是每次梯度
+约 2 倍耗时（8 ms → 16 ms）。
+
+**为什么默认仍是 `green_gauss`**：`forestage` 算例 20 步内，`lsq` 在台阶面与底壁的
+凹角（边界单元）出现**负压**（p_min = −0.0235，第 15 步起），GG 同处为 0.557。
+根因是限制器约束的是守恒量、不是压力：梯度变准后拐角处重构更锐，`E − ½ρ|V|²`
+可以组出负压。要用 `lsq`，先得有重构后的正性回退（见
+[theory/unstructured_fvm.md](theory/unstructured_fvm.md) §6）。
 
 ## 10. `[output]` —— 输出
 

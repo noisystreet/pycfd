@@ -31,6 +31,8 @@
 | $\mathbf R$ | `Residual.dudt` | 残差 $d\mathbf U/dt$ | 见 DATA_MODEL §5.3 |
 | $\lambda$ | — | 谱半径 / 最大特征速度 | — |
 | $\phi$ | — | 限制器函数 | — |
+| $\nabla \mathbf U$ | `cell_gradient` 返回值 | 单元梯度（Green–Gauss） | $\mathbf U$ 的单位 / m |
+| $r_f,\ \psi_i$ | — | 面比值（邻差/外推增量）、单元限幅因子 | — |
 | $h$ | — | 网格尺度 | m |
 
 **索引约定**：$i$ 循环单元，$f$ 循环面；`owner(f)` 与 `neighbor(f)` 分别为面 $f$ 的左右单元。
@@ -85,7 +87,7 @@ $$
 | `reconstruction.md` | MUSCL、限制器（minmod / van Leer / van Albada）、TVD 条件 | M1 | 待写 |
 | `boundary_conditions.md` | 壁面 / 远场 / 入口出口 / 对称 / 周期的 ghost 构造 | M1 | 待写 |
 | `time_integration.md` | Euler / RK4 稳定性域、CFL 与 dt 估计（谱半径） | M1 | 待写 |
-| `unstructured_fvm.md` | 非结构面几何、梯度重构（LSQ / Green-Gauss） | M2 | 待写 |
+| `unstructured_fvm.md` | 非结构面几何、梯度重构（LSQ / Green-Gauss） | M2 | Green–Gauss + 限幅已写；LSQ 未做 |
 | `dual_time.md` | dual-time 推导、BDF1/BDF2、存储项符号与量纲 | M3 | 待写 |
 | `lu_sgs.md` | LU-SGS 双扫推导、对角正性处理、与伪时间步的关系 | M3 | 待写 |
 | `gmres.md` | GMRES 算法、重启策略、预条件（ILU0 / LU-SGS sweep） | M3 | 待写 |
