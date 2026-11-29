@@ -10,7 +10,9 @@
 
 - **是什么**：基于 PyTorch 的有限体积 CFD 求解器，`mesh` / `solver` / `postprocess` 三模块主干。
 - **不是什么**：不是 GUI 应用、不是深度学习训练框架、不是通用 PDE 库。
-- **当前阶段**：M0（文档与契约）。任何「已实现」的表述都必须能被 `just check` 与实际运行证实。
+- **当前阶段**：M0（工程骨架与契约）。`core/`、`mesh/` 已实现；`solver/`、`case/`、`postprocess/`
+  与 `cli.py` 的子命令未实现。**逐模块状态以 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7 为唯一准绳**，
+  本文件不复制该表。任何「已实现」的表述都必须能被 `just ci` 或实际运行证实。
 
 ## 2. 硬约束（违反即视为缺陷）
 
@@ -62,6 +64,7 @@ core 被所有层依赖，且不依赖任何领域模块
 | `postprocess/` | VTU/VTS/PVD 写出、残差 CSV 与曲线、探针、守恒统计 | 任何影响解的计算 |
 | `case/` | TOML 解析、schema 校验、构建 mesh + solver 配置 | 数值算法 |
 | `cli.py` | 参数解析、串联、退出码 | 业务逻辑 |
+| `.github/workflows/` | CI 门禁：只调用 `just` 配方，不内联命令 | 门禁逻辑本身（真源在 `justfile`） |
 
 ## 4. 修改前必须人工确认的变更
 
@@ -77,12 +80,20 @@ core 被所有层依赖，且不依赖任何领域模块
 ## 5. 工作流
 
 ```bash
-just fmt      # ruff format + ruff check --fix
-just lint     # ruff check
-just type     # basedpyright
-just test     # pytest -q
-just check    # fmt lint type test（提交前必跑）
+just fmt        # ruff format + ruff check --fix（会改写文件）
+just lint       # ruff check + ruff format --check（只读）
+just complexity # lizard：CCN / 函数长度 / 参数个数
+just type       # basedpyright
+just secrets    # detect-secrets 密钥扫描
+just lint-docs  # Markdown 行宽
+just test       # pytest -q（跳过 slow / gpu）
+just check      # 以上 7 步（含 fmt）—— 提交前必跑
+just ci         # 同 check 但不跑 fmt —— CI 与其它只读场景用这个
 ```
+
+**`just ci` 不是可选项。** `check` 的第一步 `fmt` 会就地重写文件；在 CI 里跑 `check`
+等于「改写后再判定通过」，格式门禁形同虚设。workflow 各 job 只调用 `just` 配方，
+不要在 `.github/workflows/ci.yml` 里内联命令。
 
 - 提交信息遵循 Conventional Commits（`feat|fix|refactor|perf|test|docs|chore|build|ci` + 可选 scope）。
 - 每次提交应可独立通过 `just check`；不要提交「下一个提交会修好」的中间态。
@@ -98,6 +109,7 @@ just check    # fmt lint type test（提交前必跑）
 | 新增分层或依赖规则 | `docs/ARCHITECTURE.md` + `tests/test_architecture.py` |
 | 做出影响深远的架构选择 | 新增 `docs/adr/NNNN-*.md` |
 | 引入新的数值格式 | `docs/theory/` 对应条目 |
+| 新增/修改 just 配方或 CI 门禁 | `AGENTS.md` §5 + `docs/TESTING.md` §9–§10 + `.github/workflows/ci.yml` |
 
 ## 7. 排障与验证纪律
 
@@ -105,3 +117,6 @@ just check    # fmt lint type test（提交前必跑）
 - 无法验证时，明确写「未验证」及原因，不要用「应该可以」表述。
 - 性能结论必须附测量方式与规模（单元数、步数、设备、dtype）；不接受「感觉变快了」。
 - 数值结论必须附误差度量（L2 / L∞）与网格分辨率，否则不构成收敛性证据。
+- 主干 CI 全绿（`.github/workflows/ci.yml` 的 6 个 job）是「主干可用」的前提。`audit` 阻塞：
+  遇到 CVE 应升级依赖，或确认无影响后加 `--ignore-vuln` **并写明理由与复查日期**，
+  不得改成 `continue-on-error` 了事。
