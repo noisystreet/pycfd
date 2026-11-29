@@ -1,19 +1,33 @@
 """postprocess 的写出测试。
 
-VTS 部分做**往返**验证：写完再读回，确认单元数、字段名与数值都对。只断言
-「文件存在」是不够的 —— 写坏的 VTK 文件同样存在，而且在 ParaView 里才会暴露。
+VTS / VTU 部分都做**往返**验证：写完再读回，确认单元数、顶点数、字段名与数值
+都对得上。只断言「文件存在」不够 —— 写坏的 VTK 文件同样存在，而且在 ParaView 里
+才会暴露。VTS 用几何次序重排、VTU 用单元→顶点连接拼装，两者错位都**不会报错**，
+所以断言要能反查到位。
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+from xml.etree import ElementTree
 
+import numpy as np
 import pytest
 import torch
 
 from pycfd.core.runtime import DEFAULT_RUNTIME
+from pycfd.mesh.cells import Cells
 from pycfd.mesh.loaders import build_structured
-from pycfd.postprocess import FieldSelection, write_residual_csv, write_vts
+from pycfd.mesh.topology import Faces
+from pycfd.mesh.unstructured import UnstructuredMesh
+from pycfd.postprocess import (
+    FieldSelection,
+    write_pvd,
+    write_residual_csv,
+    write_vts,
+    write_vtu,
+)
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.state import Conserved, Primitive
 
@@ -161,3 +175,179 @@ def test_write_vts_field_alignment(tmp_path: Path) -> None:
     for center, value in zip(got_centers, got_rho, strict=True):
         expected = 1.0 + center[0] + 2.0 * center[1]
         assert value == pytest.approx(expected, rel=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# VTU（非结构网格）
+# ---------------------------------------------------------------------------
+
+#: VTK 单元类型码：10 = 四面体，12 = 六面体。
+_VTK_TET = 10
+_VTK_HEX = 12
+
+#: 单位立方体的 8 个顶点，按 VTK hexahedron 的顶点顺序（底面逆时针 → 顶面）。
+_HEX_CORNERS = np.array(
+    [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ]
+)
+
+
+def _unstructured(
+    points: np.ndarray, cell_nodes: np.ndarray, cell_types: np.ndarray
+) -> UnstructuredMesh:
+    """构造只带几何的非结构网格。
+
+    面拓扑留空：写出器只读 ``points`` / ``cell_nodes`` / ``cell_types``，
+    造面的工作量换不来任何额外覆盖。
+    """
+    n_cells = len(cell_nodes)
+    return UnstructuredMesh(
+        faces=Faces(
+            owner=torch.zeros(0, dtype=torch.int64),
+            neighbor=torch.zeros(0, dtype=torch.int64),
+            area=torch.zeros(0, dtype=torch.float64),
+            normal=torch.zeros((0, 3), dtype=torch.float64),
+            center=torch.zeros((0, 3), dtype=torch.float64),
+            is_boundary=torch.zeros(0, dtype=torch.bool),
+        ),
+        cells=Cells(
+            volume=torch.ones(n_cells, dtype=torch.float64),
+            center=torch.zeros((n_cells, 3), dtype=torch.float64),
+        ),
+        points=torch.as_tensor(points, dtype=torch.float64),
+        cell_nodes=torch.as_tensor(cell_nodes, dtype=torch.int64),
+        cell_types=torch.as_tensor(cell_types, dtype=torch.int64),
+    )
+
+
+def _two_hex() -> UnstructuredMesh:
+    """两个单位六面体沿 x 相邻，形心 x = 0.5 与 1.5。"""
+    points = np.vstack([_HEX_CORNERS, _HEX_CORNERS + np.array([1.0, 0.0, 0.0])])
+    nodes = np.array([[0, 1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14, 15]])
+    return _unstructured(points, nodes, np.full(2, _VTK_HEX))
+
+
+def test_write_vtu_roundtrip(tmp_path: Path) -> None:
+    """写完读回：顶点数、单元数、类型码、几何范围与场值都要对得上。
+
+    ``.vtu`` 比 ``.vts`` 多一层风险：单元→顶点连接是写入方拼的，拼错时文件照样
+    能打开，只是单元形状或场值错位。所以这里按**形心坐标**反查场值，而不是只看
+    数组长度。
+    """
+    pv = pytest.importorskip("pyvista")
+    mesh = _two_hex()
+    prim = Primitive(
+        rho=DEFAULT_RUNTIME.tensor([1.5, 2.5]),  # = 1 + 形心 x
+        vel=DEFAULT_RUNTIME.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+        p=DEFAULT_RUNTIME.tensor([1.0, 1.0]),
+        T=DEFAULT_RUNTIME.tensor([1.0, 0.5]),
+    )
+    conserved = IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, mesh.cells.volume)
+
+    path = write_vtu(
+        tmp_path / "field.vtu", mesh, conserved, prim, FieldSelection(names=("rho", "p"))
+    )
+
+    grid = pv.read(str(path))
+    assert grid.n_cells == 2
+    assert grid.n_points == 16
+    assert set(grid.cell_data.keys()) == {"rho", "p"}
+    assert np.unique(grid.celltypes).tolist() == [_VTK_HEX]
+    for center, value in zip(grid.cell_centers().points, grid.cell_data["rho"], strict=True):
+        assert value == pytest.approx(1.0 + center[0])
+    # bounds = (xmin, xmax, ymin, ymax, zmin, zmax)
+    assert grid.bounds[0] == pytest.approx(0.0)
+    assert grid.bounds[1] == pytest.approx(2.0)
+    assert grid.bounds[3] == pytest.approx(1.0)
+    assert grid.bounds[5] == pytest.approx(1.0)
+
+
+def test_write_vtu_handles_padded_mixed_cells(tmp_path: Path) -> None:
+    """混合单元：四面体用 ``-1`` 补齐到 8 列，补齐位不能被当成顶点编号。
+
+    ``cell_nodes`` 是等宽数组，短单元靠 ``-1`` 占位。补齐位一旦被写进连接表，
+    VTK 会把不存在的顶点拉进来 —— 单元形状「看着像样」，形心却是错的。
+    """
+    pv = pytest.importorskip("pyvista")
+    tetra = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    points = np.vstack([tetra, _HEX_CORNERS + np.array([3.0, 0.0, 0.0])])
+    nodes = np.array([[0, 1, 2, 3, -1, -1, -1, -1], [4, 5, 6, 7, 8, 9, 10, 11]])
+    mesh = _unstructured(points, nodes, np.array([_VTK_TET, _VTK_HEX]))
+    conserved, prim = _fields(2, mesh.cells.volume)
+
+    path = write_vtu(tmp_path / "mixed.vtu", mesh, conserved, prim, FieldSelection(names=("rho",)))
+
+    grid = pv.read(str(path))
+    assert grid.n_cells == 2
+    assert np.unique(grid.celltypes).tolist() == [_VTK_TET, _VTK_HEX]
+    # 四面体的 4 个顶点都在 [0,1]^3 内，形心必是 (0.25, 0.25, 0.25)
+    assert grid.cell_centers().points[0] == pytest.approx([0.25, 0.25, 0.25])
+
+
+def test_write_vtu_rejects_mesh_without_geometry(tmp_path: Path) -> None:
+    """没有原始几何的网格必须明确拒绝，不能写出一个打不开的 ``.vtu``。"""
+    mesh = replace(_two_hex(), points=None)
+    conserved, prim = _fields(2, mesh.cells.volume)
+
+    with pytest.raises(ValueError, match="没有保留原始几何"):
+        write_vtu(tmp_path / "bad.vtu", mesh, conserved, prim, FieldSelection())
+
+
+# ---------------------------------------------------------------------------
+# PVD（时序索引）
+# ---------------------------------------------------------------------------
+
+
+def test_write_pvd_lists_frames_with_relative_paths(tmp_path: Path) -> None:
+    """``file`` 是相对索引目录的路径：整个输出目录搬走也要能打开。"""
+    out = tmp_path / "out"
+    frames = [(0.0, out / "sod_000000.vtu"), (0.05, out / "sod_000010.vtu")]
+
+    path = write_pvd(out / "series.pvd", frames)
+
+    root = ElementTree.parse(path).getroot()
+    assert root.tag == "VTKFile"
+    assert root.get("type") == "Collection"
+    entries = root.findall("./Collection/DataSet")
+    assert [entry.get("file") for entry in entries] == ["sod_000000.vtu", "sod_000010.vtu"]
+    assert [entry.get("part") for entry in entries] == ["0", "0"]
+    assert [float(entry.get("timestep", "nan")) for entry in entries] == [0.0, 0.05]
+
+
+def test_write_pvd_keeps_small_distinct_timesteps(tmp_path: Path) -> None:
+    """相邻小步长不能被格式化成同一个字符串，否则 ParaView 认为两帧同时刻。"""
+    frames = [(0.0, tmp_path / "a_000000.vtu"), (1e-5, tmp_path / "a_000001.vtu")]
+
+    path = write_pvd(tmp_path / "series.pvd", frames)
+
+    entries = ElementTree.parse(path).getroot().findall("./Collection/DataSet")
+    times = [float(entry.get("timestep", "nan")) for entry in entries]
+    assert times[0] != times[1]
+    assert times[1] == pytest.approx(1e-5)
+
+
+def test_write_pvd_handles_frames_in_subdirectory(tmp_path: Path) -> None:
+    """帧收在子目录时 ``file`` 要带相对前缀，否则 ParaView 找不到文件。"""
+    frames = [(0.1, tmp_path / "out" / "frames" / "a_000010.vtu")]
+
+    path = write_pvd(tmp_path / "out" / "series.pvd", frames)
+
+    entry = ElementTree.parse(path).getroot().find("./Collection/DataSet")
+    assert entry is not None
+    assert entry.get("file") == "frames/a_000010.vtu"
+
+
+def test_write_pvd_empty_frames_writes_empty_collection(tmp_path: Path) -> None:
+    """空序列写出合法的空集合，不静默跳过（跳过会让调用方以为写过）。"""
+    path = write_pvd(tmp_path / "empty.pvd", [])
+
+    root = ElementTree.parse(path).getroot()
+    assert root.findall("./Collection/DataSet") == []
