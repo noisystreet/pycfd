@@ -1,0 +1,525 @@
+"""TOML 解析与 schema 校验（docs/CASE_FORMAT.md §13）。
+
+校验顺序即 §13 的表序；报错消息统一带 ``文件:键路径`` 与合法值或合法范围。
+
+**关于行号**：``tomllib`` 只在 **TOML 语法**错误时给出行号，语义错误（未知键、
+越界、枚举非法）没有行号可用。消息因此以键路径定位为主 —— 伪造一个行号比不给
+更糟，用户会去改一行无关的配置。
+
+**关于未实现能力**：枚举值合法但 M1 尚未实现的组合（``muscl`` / ``roe`` /
+``dual_time`` / ``navier_stokes`` / ``restart``）会抛出明确的 ``CaseError``，
+而不是解析成功后在深层以别的方式失败。宁可早失败，也不要让用户以为参数生效了。
+"""
+
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+from typing import Any, NoReturn
+
+from pycfd.case.schema import (
+    BoundarySpec,
+    Case,
+    ComputeConfig,
+    FreestreamConfig,
+    InitialConfig,
+    MeshConfig,
+    NumericsConfig,
+    OutputConfig,
+    PhysicsConfig,
+    StateSpec,
+    TimeConfig,
+)
+from pycfd.core.errors import CaseError
+from pycfd.mesh.boundary import BoundaryKind
+
+_SCHEMA_VERSION = 1
+
+_TOP_KEYS = frozenset(
+    {
+        "schema_version",
+        "name",
+        "compute",
+        "mesh",
+        "physics",
+        "freestream",
+        "initial",
+        "boundary",
+        "time",
+        "numerics",
+        "output",
+        "restart",
+    }
+)
+_COMPUTE_KEYS = frozenset({"device", "dtype"})
+_MESH_STRUCTURED_KEYS = frozenset(
+    {"kind", "dim", "nx", "ny", "nz", "x_min", "x_max", "y_min", "y_max", "z_min", "z_max"}
+)
+_MESH_FILE_KEYS = frozenset({"kind", "path", "format"})
+_PHYSICS_KEYS = frozenset({"model", "gamma", "gas_constant", "mu", "prandtl"})
+_FREESTREAM_KEYS = frozenset({"mach", "pressure", "temperature"})
+_INITIAL_KEYS = frozenset({"kind", "state", "split", "left", "right", "path"})
+_STATE_KEYS = frozenset({"rho", "u", "v", "w", "p"})
+_BOUNDARY_COMMON_KEYS = frozenset({"kind", "state", "p", "pair"})
+_TIME_KEYS = frozenset({"scheme", "cfl", "t_end", "max_steps", "residual_tol", "output_interval"})
+_NUMERICS_KEYS = frozenset({"flux", "reconstruction", "limiter"})
+_OUTPUT_KEYS = frozenset({"dir", "format", "fields", "residual_csv", "pvd"})
+
+#: M1 已实现的枚举取值。不在此集合内的合法枚举值会被明确拒绝。
+_IMPLEMENTED = {
+    "mesh.kind": ("structured",),
+    "mesh.format": ("auto",),
+    "physics.model": ("euler",),
+    "initial.kind": ("uniform", "piecewise"),
+    "time.scheme": ("rk4",),
+    "numerics.flux": ("hllc",),
+    "numerics.reconstruction": ("first_order",),
+}
+
+
+def _fail(source: Path, where: str, message: str) -> NoReturn:
+    raise CaseError(f"{source}: [{where}] {message}")
+
+
+def _reject_unknown(raw: dict[str, Any], allowed: frozenset[str], where: str, source: Path) -> None:
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        _fail(
+            source,
+            where,
+            f"未知键 {unknown}；合法键：{sorted(allowed)}",
+        )
+
+
+def _get_float(
+    raw: dict[str, Any], key: str, where: str, source: Path, default: float | None = None
+) -> float:
+    if key not in raw:
+        if default is None:
+            _fail(source, where, f"缺少必填键 {key!r}")
+        return default
+    value = raw[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _fail(source, where, f"{key!r} 必须是数值，收到 {value!r}（{type(value).__name__}）")
+    return float(value)
+
+
+def _get_int(
+    raw: dict[str, Any], key: str, where: str, source: Path, default: int | None = None
+) -> int:
+    if key not in raw:
+        if default is None:
+            _fail(source, where, f"缺少必填键 {key!r}")
+        return default
+    value = raw[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        _fail(source, where, f"{key!r} 必须是整数，收到 {value!r}（{type(value).__name__}）")
+    return value
+
+
+def _get_optional_float(raw: dict[str, Any], key: str, where: str, source: Path) -> float | None:
+    """可选浮点键：缺失返回 ``None``，给了就按标量规则校验类型。
+
+    不能用 ``_get_float(..., default=None)`` 表达「可选」——那里 ``None`` 已经被
+    占用来表示「没有默认值，因此必填」。两种语义必须分开，否则 ``mu`` / ``t_end``
+    这类可选键会在缺失时被误报成缺必填项。
+    """
+    if key not in raw:
+        return None
+    return _get_float(raw, key, where, source)
+
+
+def _get_optional_int(raw: dict[str, Any], key: str, where: str, source: Path) -> int | None:
+    """可选整数键：缺失返回 ``None``。"""
+    if key not in raw:
+        return None
+    return _get_int(raw, key, where, source)
+
+
+def _get_str(
+    raw: dict[str, Any], key: str, where: str, source: Path, default: str | None = None
+) -> str:
+    if key not in raw:
+        if default is None:
+            _fail(source, where, f"缺少必填键 {key!r}")
+        return default
+    value = raw[key]
+    if not isinstance(value, str):
+        _fail(source, where, f"{key!r} 必须是字符串，收到 {value!r}（{type(value).__name__}）")
+    return value
+
+
+def _get_bool(
+    raw: dict[str, Any], key: str, where: str, source: Path, default: bool | None = None
+) -> bool:
+    if key not in raw:
+        if default is None:
+            _fail(source, where, f"缺少必填键 {key!r}")
+        return default
+    value = raw[key]
+    if not isinstance(value, bool):
+        _fail(source, where, f"{key!r} 必须是布尔值，收到 {value!r}（{type(value).__name__}）")
+    return value
+
+
+def _choice(value: str, allowed: tuple[str, ...], key: str, where: str, source: Path) -> str:
+    if value not in allowed:
+        _fail(source, where, f"{key} 必须是 {list(allowed)} 之一，收到 {value!r}")
+    return value
+
+
+def _require_implemented(value: str, key: str, where: str, source: Path) -> str:
+    """枚举值合法但 M1 未实现时给出明确拒绝，避免「配了却没生效」。"""
+    implemented = _IMPLEMENTED.get(f"{where}.{key}")
+    if implemented is not None and value not in implemented:
+        _fail(
+            source,
+            where,
+            f"{key} = {value!r} 尚未实现（M1 仅支持 {list(implemented)}）；"
+            "该取值合法，但需要后续里程碑的数值内核",
+        )
+    return value
+
+
+def _positive(value: float, key: str, where: str, source: Path) -> float:
+    if not value > 0.0:
+        _fail(source, where, f"{key} 必须 > 0，收到 {value!r}")
+    return value
+
+
+def _parse_state(raw: dict[str, Any], where: str, source: Path) -> StateSpec:
+    _reject_unknown(raw, _STATE_KEYS, where, source)
+    return StateSpec(
+        rho=_positive(_get_float(raw, "rho", where, source), "rho", where, source),
+        u=_get_float(raw, "u", where, source),
+        v=_get_float(raw, "v", where, source, 0.0),
+        w=_get_float(raw, "w", where, source, 0.0),
+        p=_positive(_get_float(raw, "p", where, source), "p", where, source),
+    )
+
+
+def _parse_compute(raw: dict[str, Any], source: Path) -> ComputeConfig:
+    where = "compute"
+    _reject_unknown(raw, _COMPUTE_KEYS, where, source)
+    device = _get_str(raw, "device", where, source, "cpu")
+    dtype = _choice(
+        _get_str(raw, "dtype", where, source, "float64"),
+        ("float64", "float32"),
+        "dtype",
+        where,
+        source,
+    )
+    return ComputeConfig(device=device, dtype=dtype)
+
+
+def _parse_structured(
+    raw: dict[str, Any], dim: int, source: Path
+) -> tuple[tuple[int, ...], tuple[tuple[float, float], ...]]:
+    """解析 ``structured`` 网格的 ``shape`` / ``bounds``。"""
+    where = "mesh"
+    axes: list[tuple[int, tuple[float, float]]] = []
+    for axis in ("x", "y", "z")[:dim]:
+        n_key = f"n{axis}"
+        n = _get_int(raw, n_key, where, source)
+        if n < 2:
+            _fail(source, where, f"{n_key} 必须 >= 2，收到 {n}")
+        lo = _get_float(raw, f"{axis}_min", where, source)
+        hi = _get_float(raw, f"{axis}_max", where, source)
+        if not hi > lo:
+            _fail(
+                source,
+                where,
+                f"{axis}_max 必须 > {axis}_min，收到 {axis}_max={hi!r} {axis}_min={lo!r}",
+            )
+        axes.append((n, (lo, hi)))
+    return tuple(n for n, _ in axes), tuple(b for _, b in axes)
+
+
+def _parse_mesh(raw: dict[str, Any], source: Path) -> MeshConfig:
+    where = "mesh"
+    kind = _get_str(raw, "kind", where, source)
+    _choice(kind, ("structured", "file"), "kind", where, source)
+    if kind == "file":
+        _reject_unknown(raw, _MESH_FILE_KEYS, where, source)
+        # 先校验必填与合法值，再报「未实现」：让用户看到键写对了，问题在能力边界
+        _get_str(raw, "path", where, source)
+        _choice(
+            _get_str(raw, "format", where, source, "auto"),
+            ("auto", "vts", "vtu", "cgns"),
+            "format",
+            where,
+            source,
+        )
+        _fail(source, where, "M1 尚未实现文件网格接线（读取能力已在 mesh/loaders.py）")
+
+    _reject_unknown(raw, _MESH_STRUCTURED_KEYS, where, source)
+    dim = _get_int(raw, "dim", where, source)
+    _choice(str(dim), ("1", "2", "3"), "dim", where, source)
+    shape, bounds = _parse_structured(raw, dim, source)
+    return MeshConfig(kind=kind, dim=dim, shape=shape, bounds=bounds)
+
+
+def _parse_physics(raw: dict[str, Any], source: Path) -> PhysicsConfig:
+    where = "physics"
+    _reject_unknown(raw, _PHYSICS_KEYS, where, source)
+    model = _choice(
+        _get_str(raw, "model", where, source), ("euler", "navier_stokes"), "model", where, source
+    )
+    _require_implemented(model, "model", where, source)
+    gamma = _get_float(raw, "gamma", where, source, 1.4)
+    if not gamma > 1.0:
+        _fail(source, where, f"gamma 必须 > 1.0，收到 {gamma!r}")
+    gas_constant = _positive(
+        _get_float(raw, "gas_constant", where, source, 287.0), "gas_constant", where, source
+    )
+    return PhysicsConfig(
+        model=model,
+        gamma=gamma,
+        gas_constant=gas_constant,
+        mu=_get_optional_float(raw, "mu", where, source),
+        prandtl=_positive(
+            _get_float(raw, "prandtl", where, source, 0.72), "prandtl", where, source
+        ),
+    )
+
+
+def _parse_freestream(raw: dict[str, Any], source: Path) -> FreestreamConfig:
+    where = "freestream"
+    _reject_unknown(raw, _FREESTREAM_KEYS, where, source)
+    return FreestreamConfig(
+        mach=_positive(_get_float(raw, "mach", where, source), "mach", where, source),
+        pressure=_positive(_get_float(raw, "pressure", where, source), "pressure", where, source),
+        temperature=_positive(
+            _get_float(raw, "temperature", where, source), "temperature", where, source
+        ),
+    )
+
+
+def _parse_initial(raw: dict[str, Any], source: Path) -> InitialConfig:
+    where = "initial"
+    _reject_unknown(raw, _INITIAL_KEYS, where, source)
+    kind = _choice(
+        _get_str(raw, "kind", where, source),
+        ("uniform", "piecewise", "file"),
+        "kind",
+        where,
+        source,
+    )
+    _require_implemented(kind, "kind", where, source)
+
+    if kind == "uniform":
+        state_raw = raw.get("state")
+        if not isinstance(state_raw, dict):
+            _fail(source, where, 'kind = "uniform" 需要 [initial.state] 段')
+        return InitialConfig(kind=kind, uniform=_parse_state(state_raw, "initial.state", source))
+
+    split = _get_float(raw, "split", where, source)
+    left_raw = raw.get("left")
+    right_raw = raw.get("right")
+    if not isinstance(left_raw, dict) or not isinstance(right_raw, dict):
+        _fail(source, where, 'kind = "piecewise" 需要 [initial.left] 与 [initial.right] 两段')
+    return InitialConfig(
+        kind=kind,
+        left=_parse_state(left_raw, "initial.left", source),
+        right=_parse_state(right_raw, "initial.right", source),
+        split=split,
+    )
+
+
+def _parse_boundary_spec(raw: dict[str, Any], name: str, source: Path) -> BoundarySpec:
+    where = f"boundary.{name}"
+    _reject_unknown(raw, _BOUNDARY_COMMON_KEYS, where, source)
+    kind_text = _get_str(raw, "kind", where, source)
+    try:
+        kind = BoundaryKind(kind_text)
+    except ValueError:
+        legal = [k.value for k in BoundaryKind]
+        _fail(source, where, f"kind 必须是 {legal} 之一，收到 {kind_text!r}")
+
+    if kind in (BoundaryKind.FARFIELD, BoundaryKind.INLET):
+        state_raw = raw.get("state")
+        if not isinstance(state_raw, dict):
+            _fail(source, where, f'kind = "{kind_text}" 需要 [boundary.{name}.state] 段')
+        return BoundarySpec(
+            name=name, kind=kind, state=_parse_state(state_raw, f"{where}.state", source)
+        )
+    if kind is BoundaryKind.OUTLET:
+        pressure = _positive(_get_float(raw, "p", where, source), "p", where, source)
+        return BoundarySpec(name=name, kind=kind, pressure=pressure)
+    if kind is BoundaryKind.PERIODIC:
+        return BoundarySpec(name=name, kind=kind, pair=_get_str(raw, "pair", where, source))
+    return BoundarySpec(name=name, kind=kind)
+
+
+def _parse_boundaries(raw: dict[str, Any], source: Path) -> tuple[BoundarySpec, ...]:
+    specs = tuple(
+        _parse_boundary_spec(section, name, source)
+        for name, section in raw.items()
+        if isinstance(section, dict)
+    )
+    # §13 第 11 条：periodic.pair 必须互指
+    by_name = {spec.name: spec for spec in specs}
+    for spec in specs:
+        if spec.kind is not BoundaryKind.PERIODIC or spec.pair is None:
+            continue
+        other = by_name.get(spec.pair)
+        if other is None:
+            _fail(source, f"boundary.{spec.name}", f"pair 指向不存在的 patch {spec.pair!r}")
+        if other.kind is not BoundaryKind.PERIODIC or other.pair != spec.name:
+            _fail(
+                source,
+                f"boundary.{spec.name}",
+                f"pair 必须互指：{spec.pair!r} 的 pair 是 {other.pair!r}，期望 {spec.name!r}",
+            )
+    return specs
+
+
+def _parse_time(raw: dict[str, Any], source: Path) -> TimeConfig:
+    where = "time"
+    _reject_unknown(raw, _TIME_KEYS, where, source)
+    scheme = _choice(
+        _get_str(raw, "scheme", where, source),
+        ("euler", "rk4", "dual_time"),
+        "scheme",
+        where,
+        source,
+    )
+    _require_implemented(scheme, "scheme", where, source)
+    cfl = _positive(_get_float(raw, "cfl", where, source), "cfl", where, source)
+
+    t_end = _get_optional_float(raw, "t_end", where, source)
+    max_steps = _get_optional_int(raw, "max_steps", where, source)
+    if t_end is None and max_steps is None:
+        _fail(source, where, "t_end 与 max_steps 至少给一个")
+    if t_end is not None:
+        _positive(t_end, "t_end", where, source)
+    if max_steps is not None and max_steps <= 0:
+        _fail(source, where, f"max_steps 必须 > 0，收到 {max_steps}")
+
+    return TimeConfig(
+        scheme=scheme,
+        cfl=cfl,
+        t_end=t_end,
+        max_steps=max_steps,
+        residual_tol=_positive(
+            _get_float(raw, "residual_tol", where, source, 1e-8), "residual_tol", where, source
+        ),
+        output_interval=_get_int(raw, "output_interval", where, source, 100),
+    )
+
+
+def _parse_numerics(raw: dict[str, Any], source: Path) -> NumericsConfig:
+    where = "numerics"
+    _reject_unknown(raw, _NUMERICS_KEYS, where, source)
+    flux = _choice(
+        _get_str(raw, "flux", where, source, "hllc"),
+        ("roe", "hllc", "hanel"),
+        "flux",
+        where,
+        source,
+    )
+    _require_implemented(flux, "flux", where, source)
+    reconstruction = _choice(
+        _get_str(raw, "reconstruction", where, source, "first_order"),
+        ("first_order", "muscl"),
+        "reconstruction",
+        where,
+        source,
+    )
+    _require_implemented(reconstruction, "reconstruction", where, source)
+    limiter = _choice(
+        _get_str(raw, "limiter", where, source, "minmod"),
+        ("minmod", "van_leer", "van_albada"),
+        "limiter",
+        where,
+        source,
+    )
+    return NumericsConfig(flux=flux, reconstruction=reconstruction, limiter=limiter)
+
+
+def _parse_output(raw: dict[str, Any], name: str, source: Path) -> OutputConfig:
+    where = "output"
+    _reject_unknown(raw, _OUTPUT_KEYS, where, source)
+    fmt = _choice(
+        _get_str(raw, "format", where, source, "vts"),
+        ("vts", "vtu", "both"),
+        "format",
+        where,
+        source,
+    )
+    fields_raw = raw.get("fields", ["rho", "u", "p"])
+    if not isinstance(fields_raw, list) or not all(isinstance(f, str) for f in fields_raw):
+        _fail(source, where, f"fields 必须是字符串数组，收到 {fields_raw!r}")
+    legal_fields = ("rho", "u", "v", "w", "p", "T", "Mach", "E")
+    bad = [f for f in fields_raw if f not in legal_fields]
+    if bad:
+        _fail(source, where, f"fields 含非法项 {bad}；合法项：{list(legal_fields)}")
+
+    dir_text = _get_str(raw, "dir", where, source, f"output/{name}")
+    return OutputConfig(
+        dir=source.parent / dir_text,
+        format=fmt,
+        fields=tuple(fields_raw),
+        residual_csv=_get_bool(raw, "residual_csv", where, source, True),
+        pvd=_get_bool(raw, "pvd", where, source, True),
+    )
+
+
+def load_case(path: str | Path) -> Case:
+    """读取并校验算例文件。
+
+    Args:
+        path: TOML 文件路径。
+
+    Returns:
+        校验通过的 :class:`Case`。
+
+    Raises:
+        CaseError: 文件不存在、语法错误、未知键、缺键、枚举非法、取值越界，
+            或使用了 M1 尚未实现的能力。
+    """
+    source = Path(path)
+    if not source.is_file():
+        raise CaseError(f"{source}: 算例文件不存在")
+    try:
+        raw = tomllib.loads(source.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise CaseError(f"{source}: TOML 解析失败：{exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise CaseError(f"{source}: 文件不是合法 UTF-8：{exc}") from exc
+
+    _reject_unknown(raw, _TOP_KEYS, "顶层", source)
+
+    version = _get_int(raw, "schema_version", "顶层", source)
+    if version != _SCHEMA_VERSION:
+        _fail(
+            source,
+            "顶层",
+            f"schema_version 必须是 {_SCHEMA_VERSION}，收到 {version}",
+        )
+    if "restart" in raw:
+        _fail(source, "restart", "M1 尚未实现续算")
+
+    name = _get_str(raw, "name", "顶层", source, source.stem)
+
+    def section(key: str) -> dict[str, Any]:
+        value = raw.get(key, {})
+        if not isinstance(value, dict):
+            _fail(source, key, f"{key} 必须是表（[table]），收到 {type(value).__name__}")
+        return value
+
+    return Case(
+        name=name,
+        source=source,
+        compute=_parse_compute(section("compute"), source),
+        mesh=_parse_mesh(section("mesh"), source),
+        physics=_parse_physics(section("physics"), source),
+        initial=_parse_initial(section("initial"), source),
+        boundaries=_parse_boundaries(section("boundary"), source),
+        time=_parse_time(section("time"), source),
+        numerics=_parse_numerics(section("numerics"), source),
+        output=_parse_output(section("output"), name, source),
+        freestream=(
+            _parse_freestream(section("freestream"), source) if "freestream" in raw else None
+        ),
+    )

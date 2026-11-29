@@ -1,0 +1,58 @@
+schema_version = 1
+name = "sod"
+
+[compute]
+device = "cpu"
+dtype  = "float64"
+
+[mesh]
+kind  = "structured"
+dim   = 1
+nx    = 400
+x_min = 0.0
+x_max = 1.0
+
+[physics]
+model        = "euler"
+gamma        = 1.4
+gas_constant = 287.0
+
+[initial]
+kind  = "piecewise"
+split = 0.5
+
+[initial.left]
+rho = 1.0
+u   = 0.0
+p   = 1.0
+
+[initial.right]
+rho = 0.125
+u   = 0.0
+p   = 0.1
+
+# 两端用 outlet（零梯度透射）。Sod 在 t=0.2 时膨胀波头约在 x=0.26、
+# 激波前沿约在 x=0.85，两端都还没被扰动到，所以边界类型对结果影响很小；
+# 但 wall（反射）在 M1 尚未实现，这里不用它。
+[boundary.x_min]
+kind = "outlet"
+p    = 1.0
+
+[boundary.x_max]
+kind = "outlet"
+p    = 1.0
+
+[time]
+scheme       = "rk4"
+cfl          = 0.5
+t_end        = 0.2
+residual_tol = 1e-10
+
+[numerics]
+flux           = "hllc"
+reconstruction = "first_order"
+
+[output]
+dir    = "output/sod"
+format = "vts"
+fields = ["rho", "u", "p", "Mach"]
