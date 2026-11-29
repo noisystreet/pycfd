@@ -19,6 +19,10 @@ dependencies = [
 post = [
     "pyvista>=0.44",
     "matplotlib>=3.9",
+    # CGNS 的 BC 树只能经 h5py 读（VTK 9.6 的 vtkCGNSReader 不暴露 BC API）。
+    # 归入 post 而非必需依赖：只有「读带边界条件的 CGNS」才需要它，
+    # 纯几何读取与求解主路径不依赖。ADF 容器的 CGNS 读不了，属已知限制。
+    "h5py>=3.10",
 ]
 dev = [
     "pytest>=8.0",

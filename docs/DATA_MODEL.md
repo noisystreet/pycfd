@@ -90,6 +90,11 @@ class Faces:
 
 `mesh/boundary.py` **只做分类与几何**；`kind` 对应的 ghost 构造与通量处理在 `solver/`（属于离散格式，见 ARCHITECTURE.md §4.3）。
 
+**`kind` 的来源**：算例 TOML 的 `[boundary.<name>.kind]` 是权威来源。从 CGNS 读网格时
+（`mesh/cgns_bc.py`），只有 family 名可用，因此按 `wall` / `symm` / `in` / `out` / `farfield` /
+`periodic` 等常见命名做**启发式判定**；判不出就抛 `MeshError` 要求显式配置，不静默当成 `wall`
+—— 静默兜底会让边界条件整体错用，且求解时表现为「内部面上被加了通量」，极难回溯。
+
 ### 4.4 法向方向约定（易错，单独强调）
 
 - **内部面**：`normal` 从 `owner` 指向 `neighbor`，即满足

@@ -7,6 +7,33 @@
 
 ## [Unreleased]
 
+### Added（CGNS 边界条件读取）
+
+- **`mesh/cgns_bc.py`**：读 CGNS 的 ZoneBC 树并填充 `BoundaryPatch`。此前 `patches` 恒为空 ——
+  solver 一开工就没有任何边界条件可用，`CASE_FORMAT.md` §7 的 patch 双向核对也无从实现。
+  - **只有 h5py 能读**：VTK 9.6 的 `vtkCGNSReader` 不暴露任何 BC API（实测确认，连
+    `GetNumberOfBCDataArrays` 都不存在）。h5py 归入 `post` extra，代码里函数内 import。
+  - **结构化**（`PointRange` + `GridLocation=Vertex`）：顶点范围 → 方向 → 该方向局部面 →
+    全局面号，无损映射。为此 `loaders` 新增「(单元, 局部面号) → 全局面号」查找表；
+    公开的 `build_faces` 签名保持不变。
+  - **非结构明确报错**：BC 用 `ParentElementsPosition` 给出面号，而 CGNS 与 VTK 的单元面编号
+    顺序不同，映射表未查清前宁可报错，不给一份位置错误的 patch。
+  - **按 family 聚合** patch（`wall`/`symm`/`in` → wall/symmetry/inlet），判不出类型即报错，
+    不静默当成 wall。
+  - ADF 容器读不了（h5py 只支持 HDF5）；`load_cgns` 新增 `read_boundary` 开关供纯几何场景用。
+
+### Fixed（BC 映射实测暴露的三处错误）
+
+- **zone 名对不上**：VTK 报出的是它的类名（`vtkStructuredGrid`），CGNS 里是 `blk-1`。
+  几何读取不用这个名字所以一直没暴露，接 BC 才撞上；单 zone 时回退到唯一的 `Zone_t`。
+- **顶点范围多算一层**：顶点 `[1,100]` 对应单元 `[0,98]`（99 个），写成 `[0,99]` 会多出一整层，
+  边界条件落到域外。
+- **单元编号约定**：`_structured_cell_nodes` 经 `meshgrid(...).ravel()` 展开，是 **k 最快**，
+  而 CGNS 自身是 i 最快。映射复现的是本项目内部顺序，测试专门钉住这一点。
+
+验证：`lidcavity.cgns`（99×99×9）读出 3 个 patch —— symm 19602 + wall 2673 + in 891 = **23166**，
+与边界面总数一致、无重叠、全部落在边界面区间。
+
 ### Added（网格容器拆分）
 
 - **`mesh/unstructured.py` / `mesh/structured.py`**：把原先定义在 `loaders.py` 里的 `Mesh`

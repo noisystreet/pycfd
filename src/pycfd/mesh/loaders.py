@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -32,6 +33,7 @@ from pycfd.core.errors import IoError, MeshError, MissingOptionalDependency
 from pycfd.core.runtime import Runtime
 from pycfd.mesh.boundary import BoundaryKind, BoundaryPatch
 from pycfd.mesh.cells import Cells
+from pycfd.mesh.cgns_bc import read_patches as read_bc_patches
 from pycfd.mesh.metrics import (
     cell_centroid_from_faces,
     cell_volume_from_faces,
@@ -69,6 +71,10 @@ VTK_CELL_NAMES: dict[int, str] = {
     14: "pyramid",
 }
 
+#: 单个单元的最大局部面数（hexahedron 6；wedge/pyramid 5；tetra 4）。
+#: 用于「(单元, 局部面号) → 全局面号」查找表的宽度。
+MAX_LOCAL_FACES: int = max(len(faces) for faces in LOCAL_FACES.values())
+
 
 def build_faces(
     points: np.ndarray,
@@ -78,26 +84,11 @@ def build_faces(
 ) -> tuple[Faces, Cells]:
     """由「点坐标 + 单元→节点连接 + 单元类型」构造面拓扑与单元几何。
 
-    支持**混合单元类型**：同一网格里可以同时存在四面体与棱柱。这在真实算例里
-    是常态（复杂几何用四面体、边界层用棱柱），不是边缘情况。
-
-    算法（全局去重，非逐单元）：
-
-    1. 按单元类型分组，用各自的局部面模板展开出全部面；
-    2. 三角形面补齐到最长面（**用该面首顶点填充**，不是 -1）；
-    3. 对每张面的顶点编号排序后作为键，重复键即同一个面；
-    4. 出现 2 次的为内部面，1 次的为边界面；
-    5. 用**几何**修正法向：内部面须由 owner 指向 neighbor，边界面须朝外；
-    6. 重排为「内部面在前、边界面在后」。
-
-    补齐位的选择很关键：重复该面的首顶点会在扇形三角化里产生零面积三角形，
-    对面积 / 法向 / 面心的求和均无影响；而若用 -1 填充，``points[-1]`` 会静默
-    取到**最后一个点**，把面几何算错。
+    算法（全局去重，非逐单元）与各参数含义见 :func:`_build_faces_with_map`。
 
     Args:
         points: ``(n_points, 3)`` 点坐标。
-        cell_nodes: ``(n_cells, max_vertices)``，按类型对齐后补齐；每行只用该
-            类型的前 ``_n_vertices(kind)`` 列。
+        cell_nodes: ``(n_cells, max_vertices)``，按类型对齐后补齐。
         cell_kinds: ``(n_cells,)`` 单元类型名，取值须在 ``LOCAL_FACES`` 内。
         runtime: 决定输出张量的 dtype/device。
 
@@ -107,8 +98,40 @@ def build_faces(
     Raises:
         MeshError: 单元类型未知、存在重复单元、或面出现 3 次以上（非流形）。
     """
+    faces, cells, _cell_local = _build_faces_with_map(points, cell_nodes, cell_kinds, runtime)
+    return faces, cells
+
+
+def _build_faces_with_map(
+    points: np.ndarray,
+    cell_nodes: np.ndarray,
+    cell_kinds: np.ndarray,
+    runtime: Runtime,
+) -> tuple[Faces, Cells, np.ndarray]:
+    """``build_faces`` 的实现，额外返回「(单元, 局部面号) → 全局面号」映射。
+
+    为什么需要它：CGNS 的边界条件给的是「单元 + 该单元的哪个局部面」
+    （结构化用 PointRange 顶点范围，非结构用 ParentElementsPosition），
+    而 ``Faces`` 只存 ``owner`` / ``neighbor``，没有局部面号。
+
+    返回的映射表形状 ``(n_cells, MAX_LOCAL_FACES)``，``-1`` 表示该单元不存在
+    这个局部面（例如四面体只有 4 个）。
+
+    算法（全局去重，非逐单元）：
+
+    1. 按单元类型分组，用各自的局部面模板展开出全部面；
+    2. 三角形面补齐到最长面（**用该面首顶点填充**，不是 -1）；
+    3. 对每张面的顶点编号排序后作为键，重复键即同一个面；
+    4. 出现 2 次的为内部面，1 次的为边界面；
+    5. 法向由绕序决定（模板统一朝外，且 owner 取编号较小侧）；
+    6. 重排为「内部面在前、边界面在后」。
+
+    补齐位的选择很关键：重复该面的首顶点会在扇形三角化里产生零面积三角形，
+    对面积 / 法向 / 面心的求和均无影响；而若用 -1 填充，``points[-1]`` 会静默
+    取到**最后一个点**，把面几何算错。
+    """
     n_cells = _validate_cells(cell_nodes, cell_kinds)
-    flat_nodes, raw_owner, real_len = _expand_face_nodes(cell_nodes, cell_kinds)
+    flat_nodes, raw_owner, real_len, raw_local = _expand_face_nodes(cell_nodes, cell_kinds)
     first, second, owner, neighbor, is_interior = _match_faces(flat_nodes, raw_owner, real_len)
 
     # 直接用 owner 侧的绕序算几何：模板统一朝外，且 `_match_faces` 保证面绕序取
@@ -117,9 +140,7 @@ def build_faces(
     area, normal, center = _face_geometry(points[flat_nodes[first]])
 
     # 绕序自检：同一张内部面在两侧单元下的绕序必须严格反向（面积向量点积 ≈ -1）。
-    # 这是不依赖几何中心的强判据 —— 形心连线在长宽比极大的扁平单元上会误判，
-    # 而「两侧绕序相反」对任意长宽比都成立。实测 mix.cgns 的 4 751 917 个内部面
-    # 全部严格成立（无一例外），而形心判据会误报 992 个。
+    # 这是不依赖几何中心的强判据 —— 形心连线在长宽比极大的扁平单元上会误判。
     if bool(is_interior.any()):
         partner = second[is_interior]
         _, partner_normal, _ = _face_geometry(points[flat_nodes[partner]])
@@ -134,12 +155,19 @@ def build_faces(
                 "与单元类型不匹配。"
             )
 
-    return _assemble(
+    faces, cells, perm = _assemble(
         faces_inputs=(area, normal, center, owner, neighbor),
         is_interior=is_interior,
         runtime=runtime,
         n_cells=n_cells,
     )
+    table = _build_cell_local_map(
+        n_cells,
+        raw_owner,
+        raw_local,
+        _FaceMatch(first=first, second=second, is_interior=is_interior, perm=perm),
+    )
+    return faces, cells, table
 
 
 def _validate_cells(cell_nodes: np.ndarray, cell_kinds: np.ndarray) -> int:
@@ -173,7 +201,7 @@ def _validate_cells(cell_nodes: np.ndarray, cell_kinds: np.ndarray) -> int:
 
 def _expand_face_nodes(
     cell_nodes: np.ndarray, cell_kinds: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """按单元类型分组展开出全部原始面，并补齐到最长面。
 
     Returns:
@@ -184,6 +212,7 @@ def _expand_face_nodes(
     node_blocks: list[np.ndarray] = []
     owner_blocks: list[np.ndarray] = []
     len_blocks: list[np.ndarray] = []
+    local_blocks: list[np.ndarray] = []
     for kind in np.unique(cell_kinds):
         name = str(kind)
         mask = cell_kinds == kind
@@ -194,6 +223,8 @@ def _expand_face_nodes(
         node_blocks.append(raw.reshape(-1, raw.shape[2]))
         owner_blocks.append(np.repeat(np.nonzero(mask)[0], local.shape[0]))
         len_blocks.append(np.tile([len(face) for face in faces], int(mask.sum())))
+        # 局部面号：与 owner_blocks 同序推进，供 BC 映射使用（见 _build_cell_local_map）
+        local_blocks.append(np.tile(np.arange(local.shape[0]), int(mask.sum())))
 
     # 补齐到最长面：重复首顶点 → 零面积三角形，几何能直接用
     widest = max(block.shape[1] for block in node_blocks)
@@ -211,6 +242,7 @@ def _expand_face_nodes(
         flat_nodes,
         np.concatenate(owner_blocks),
         np.concatenate(len_blocks).astype(np.int64),
+        np.concatenate(local_blocks).astype(np.int64),
     )
 
 
@@ -325,12 +357,16 @@ def _assemble(
     is_interior: np.ndarray,
     runtime: Runtime,
     n_cells: int,
-) -> tuple[Faces, Cells]:
+) -> tuple[Faces, Cells, np.ndarray]:
     """把 numpy 结果转成 torch 容器，并重排为「内部面在前」。
 
     重排不是装饰：``Faces.n_interior`` 与残差装配的无掩码切片都依赖这个顺序
     （DATA_MODEL §4.1 的性能契约）。``np.unique`` 的输出顺序不保证内部面在前，
     所以这里必须显式拼接，不能依赖输入顺序。
+
+    Returns:
+        ``(faces, cells, perm)``。``perm`` 是重排索引，满足
+        ``faces.field[k] == raw_field[perm[k]]``，BC 映射需要它反查全局面号。
     """
     area, normal, center, owner, neighbor = faces_inputs
     perm = np.concatenate([np.nonzero(is_interior)[0], np.nonzero(~is_interior)[0]])
@@ -346,39 +382,93 @@ def _assemble(
     )
     volume = cell_volume_from_faces(faces, n_cells)
     centroid = cell_centroid_from_faces(faces, volume, n_cells)
-    return faces, Cells(volume=volume, center=centroid)
+    return faces, Cells(volume=volume, center=centroid), perm
 
 
-def load_cgns(path: str | Path, runtime: Runtime) -> UnstructuredMesh:
-    """读取单 zone CGNS 网格。
+class _FaceMatch(NamedTuple):
+    """``_match_faces`` 的去重结果与重排索引。
 
-    几何一律经 VTK 读取（同时支持 HDF5 与 ADF 两种容器）。
-    **BC 读不到就明确说读不到** —— 不假装成全是 wall。
+    打包在一起是为了让「(单元, 局部面号) → 全局面号」的反查只需一个参数 ——
+    分开传会撞上 lizard 的参数个数上限（>6）。
+    """
+
+    first: np.ndarray
+    second: np.ndarray
+    is_interior: np.ndarray
+    perm: np.ndarray
+
+
+def _build_cell_local_map(
+    n_cells: int,
+    raw_owner: np.ndarray,
+    raw_local: np.ndarray,
+    match: _FaceMatch,
+) -> np.ndarray:
+    """构造「(单元, 局部面号) → 全局面号」查找表。
+
+    形状 ``(n_cells, MAX_LOCAL_FACES)``，``-1`` 表示该单元没有这个局部面。
+    内部面在 owner 与 neighbor 两侧都登记 —— CGNS 的 ParentElementsPosition
+    给出的是「该面所属单元 + 局部面号」，两侧都可能被引用。
+    """
+    n_unique = int(match.first.size)
+    global_of_unique = np.empty(n_unique, dtype=np.int64)
+    global_of_unique[match.perm] = np.arange(n_unique, dtype=np.int64)
+
+    table = np.full((n_cells, MAX_LOCAL_FACES), -1, dtype=np.int64)
+    table[raw_owner[match.first], raw_local[match.first]] = global_of_unique
+
+    if bool(match.is_interior.any()):
+        idx = np.nonzero(match.is_interior)[0]
+        table[raw_owner[match.second[idx]], raw_local[match.second[idx]]] = global_of_unique[idx]
+    return table
+
+
+def load_cgns(
+    path: str | Path, runtime: Runtime, *, read_boundary: bool = True
+) -> UnstructuredMesh:
+    """读取单 zone CGNS 网格，并（可选）解析边界条件。
+
+    几何一律经 VTK 读取（同时支持 HDF5 与 ADF 两种容器）；**边界条件只有 h5py
+    能读**，且仅支持 HDF5 容器 —— ADF 文件请传 ``read_boundary=False``。
+    **BC 读不到就明确说读不到**，不假装成全是 wall。
 
     Args:
         path: CGNS 文件路径。
         runtime: 决定输出 dtype/device。
+        read_boundary: 是否解析 ZoneBC。几何校验场景可关掉，避开「只看几何
+            也要求 h5py + HDF5 容器」这个无关约束。
 
     Returns:
-        :class:`UnstructuredMesh`。``patches`` 可能为空（当 BC 不可读时）。
+        :class:`UnstructuredMesh`。``read_boundary=False`` 或文件没有 ZoneBC 时
+        ``patches`` 为空元组。
 
     Raises:
         IoError: 文件不存在、无法读取、或含多个 zone（多 zone 合并尚未实现）。
-        MissingOptionalDependency: 未安装 pyvista/vtk。
+        MissingOptionalDependency: 未安装 pyvista/vtk；需读 BC 时未装 h5py。
+        MeshError: BC 与网格不自洽（如 family 名无法判定类型）。
     """
     file_path = Path(path)
     if not file_path.is_file():
         raise IoError(f"网格文件不存在：{file_path}")
 
-    points, cell_nodes, cell_kinds, _zone_name = _read_zone_via_vtk(file_path)
-    faces, cells = build_faces(points, cell_nodes, cell_kinds, runtime)
-    return UnstructuredMesh(faces=faces, cells=cells, patches=())
+    points, cell_nodes, cell_kinds, zone_name, cell_dims = _read_zone_via_vtk(file_path)
+    faces, cells, face_map = _build_faces_with_map(points, cell_nodes, cell_kinds, runtime)
+
+    patches: tuple[BoundaryPatch, ...] = ()
+    if read_boundary:
+        patches = read_bc_patches(file_path, zone_name, face_map=face_map, cell_dims=cell_dims)
+
+    return UnstructuredMesh(faces=faces, cells=cells, patches=patches)
 
 
 def _read_zone_via_vtk(
     path: Path,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
-    """用 VTK 读出单 zone 的点坐标与单元连接。"""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, tuple[int, int, int] | None]:
+    """用 VTK 读出单 zone 的点坐标、单元连接，以及（结构化时）单元尺寸。
+
+    第五个返回值是 ``(ncx, ncy, ncz)``，非结构 zone 为 ``None`` —— BC 映射需要
+    它才能把顶点范围换算成单元范围。
+    """
     try:
         import vtk
     except ImportError as exc:  # pragma: no cover - 环境相关
@@ -410,11 +500,12 @@ def _read_zone_via_vtk(
         grid.GetDimensions(dims)
         cell_nodes = _structured_cell_nodes(*dims)
         cell_kinds = np.full(cell_nodes.shape[0], "hexahedron", dtype="<U16")
-        return points, cell_nodes, cell_kinds, zone_name
+        cell_dims = (dims[0] - 1, dims[1] - 1, dims[2] - 1)
+        return points, cell_nodes, cell_kinds, zone_name, cell_dims
 
     if grid.IsA("vtkUnstructuredGrid"):
         cell_kinds, cell_nodes = _unstructured_cell_nodes(grid)
-        return points, cell_nodes, cell_kinds, zone_name
+        return points, cell_nodes, cell_kinds, zone_name, None
 
     raise IoError(f"不支持的 zone 类型 {grid.GetClassName()}（仅支持结构/非结构网格）")
 

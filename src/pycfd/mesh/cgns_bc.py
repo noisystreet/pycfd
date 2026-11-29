@@ -1,0 +1,349 @@
+"""读 CGNS 的 ZoneBC 树并转成 mesh 层的 ``BoundaryPatch``。
+
+**只有 h5py 能读 BC**：VTK 9.6 的 ``vtkCGNSReader`` 不暴露任何 BC API
+（``GetNumberOfBCDataArrays`` / ``GetBCDataArray`` 之类根本不存在，实测确认）。
+ADF 容器的 CGNS 连 h5py 也读不了，属已知限制。
+
+两条路径的能力差异（不是实现取巧，是数据本身不同）：
+
+- **结构化**：BC 给的是顶点范围（``PointRange`` + ``GridLocation=Vertex``），
+  可以无损映射到「单元 + 该单元哪个方向的局部面」。本项目已支持。
+- **非结构**：BC 给的是面元素范围（``GridLocation=FaceCenter``），要落到具体面
+  必须解释 CGNS 自己的局部面编号（``ParentElementsPosition``）。CGNS 与 VTK 的
+  单元面编号顺序**不同**，映射表不查清就会静默错位 —— 因此尚未实现，遇到时
+  明确报错而不是给一份看起来能用、实则错位的 patch。
+
+按 **family 名**聚合 patch 而不是按 BC 名：一个算例的边界条件是按物理含义分的
+（wall / symm / inlet），而 BC 名常是 ``dom-1`` 这类无语义编号。
+"""
+
+# pyright: reportAttributeAccessIssue=false
+# pyright: reportIndexIssue=false
+# pyright: reportOperatorIssue=false
+# h5py 不发布类型存根，Group / Dataset 的 __contains__、__getitem__ 与属性访问都无法
+# 静态校验；它还是可选依赖（函数内 import），静态分析本就看不到。范围仅限本模块 ——
+# 与 loaders.py 对 VTK 的处理同一理由。真正的错误由 tests/ 的真实网格用例暴露。
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from pycfd.core.errors import IoError, MeshError, MissingOptionalDependency
+from pycfd.mesh.boundary import BoundaryKind, BoundaryPatch
+
+#: family 名（小写）→ 边界类型。猜不出时报错，不静默当成 wall。
+_FAMILY_TO_KIND: dict[str, BoundaryKind] = {
+    "wall": BoundaryKind.WALL,
+    "symm": BoundaryKind.SYMMETRY,
+    "symmetry": BoundaryKind.SYMMETRY,
+    "in": BoundaryKind.INLET,
+    "inlet": BoundaryKind.INLET,
+    "inflow": BoundaryKind.INLET,
+    "out": BoundaryKind.OUTLET,
+    "outlet": BoundaryKind.OUTLET,
+    "outflow": BoundaryKind.OUTLET,
+    "farfield": BoundaryKind.FARFIELD,
+    "far_field": BoundaryKind.FARFIELD,
+    "periodic": BoundaryKind.PERIODIC,
+}
+
+#: 结构化单元在「某个方向为常量」时，对应本项目 ``LOCAL_FACES["hexahedron"]``
+#: 的哪个局部面（索引即 VTK 的 hexahedron 面顺序）。
+#: 0: i-min, 1: i-max, 2: j-min, 3: j-max, 4: k-min, 5: k-max
+_AXIS_MIN_LOCAL = (0, 2, 4)
+_AXIS_MAX_LOCAL = (1, 3, 5)
+
+
+@dataclass(frozen=True, slots=True)
+class _RawBC:
+    """一条 BC 的原始读入结果，尚未映射到面编号。"""
+
+    name: str
+    family: str | None
+    location: str
+    point_range: tuple[int, ...]
+
+    @property
+    def label(self) -> str:
+        """用于 patch 名与报错的标识：优先 family，退回 BC 名。"""
+        return self.family or self.name
+
+
+@dataclass
+class _Aggregate:
+    """按 family 聚合的中间态。"""
+
+    kind: BoundaryKind
+    faces: list[np.ndarray] = field(default_factory=list)
+
+
+def read_patches(
+    path: str | Path,
+    zone_name: str,
+    *,
+    face_map: np.ndarray,
+    cell_dims: tuple[int, int, int] | None,
+) -> tuple[BoundaryPatch, ...]:
+    """读单 zone 的 ZoneBC，返回按 family 聚合的边界分组。
+
+    Args:
+        path: CGNS 文件路径（须为 HDF5 容器）。
+        zone_name: zone 名，须与网格几何所用的 zone 一致。
+        face_map: ``(n_cells, MAX_LOCAL_FACES)``，``(单元, 局部面号) → 全局面号``，
+            ``-1`` 表示该单元没有这个局部面。由 ``loaders._build_faces_with_map`` 产出。
+        cell_dims: 结构化的单元尺寸 ``(ncx, ncy, ncz)``；非结构传 ``None``。
+
+    Returns:
+        边界分组元组；没有 ZoneBC 时为空元组（**不假装成全是 wall**）。
+
+    Raises:
+        MissingOptionalDependency: 未安装 h5py。
+        IoError: 文件或 zone 不存在，或容器不是 HDF5。
+        MeshError: BC 与网格不自洽（面缺失、family 名无法判定类型、非结构暂不支持）。
+    """
+    try:
+        import h5py
+    except ImportError as exc:
+        raise MissingOptionalDependency("h5py", extra="post") from exc
+
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise IoError(f"网格文件不存在：{file_path}")
+    if not _is_hdf5(file_path):
+        raise IoError(
+            f"CGNS 容器不是 HDF5（可能是 ADF），无法读取边界条件：{file_path}。"
+            "h5py 只支持 HDF5 容器；请用 cgnsconvert 转成 HDF5 后重试。"
+        )
+
+    with h5py.File(file_path, "r") as handle:
+        zone = _find_zone(handle, zone_name)
+        if "ZoneBC" not in zone:
+            return ()
+
+        raw_bcs = _read_zone_bc(zone["ZoneBC"])
+        if not raw_bcs:
+            return ()
+
+    if cell_dims is None:
+        raise MeshError(
+            "非结构 zone 的 BC 映射尚未实现：CGNS 用 ParentElementsPosition 给出局部面号，"
+            "其面编号顺序与 VTK（本项目 LOCAL_FACES）不同，需要一张按单元类型区分的映射表。"
+            "在此之前请为该网格手工配置边界，或提供结构化网格。"
+        )
+
+    return _structured_patches(raw_bcs, face_map=face_map, cell_dims=cell_dims)
+
+
+def _is_hdf5(path: Path) -> bool:
+    """按魔数判断是否为 HDF5 容器（ADF 的魔数是 'ADF Database'）。"""
+    with path.open("rb") as handle:
+        head = handle.read(8)
+    return head.startswith(b"\x89HDF\r\n\x1a\n")
+
+
+def _attr_text(node: object, key: str) -> str:
+    """读 CGNS 节点在 HDF5 attrs 里的字符串元数据（如 ``label``）。"""
+    value = node.attrs.get(key)  # type: ignore[attr-defined]
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", "replace")
+    return str(value)
+
+
+def _find_zone(handle: object, zone_name: str) -> object:
+    """在 ``Base`` 下定位 zone 节点。
+
+    VTK 报出的 zone 名是**它自己的类名**（``vtkStructuredGrid``），而 CGNS 里的
+    zone 节点名是 ``blk-1`` 这类名字，两者对不上 —— 这是实测踩到的：几何读取
+    不用这个名字所以一直没暴露，接 BC 才撞上。
+
+    当前只支持单 zone（多 zone 在几何读取阶段已报错），因此名字对不上时回退到
+    唯一的 ``Zone_t``；有多个则明确报错而不是猜。
+    """
+    base = handle["Base"]  # type: ignore[index]
+    if zone_name in base:
+        return base[zone_name]
+
+    candidates = [key for key in base if _attr_text(base[key], "label") == "Zone_t"]
+    if len(candidates) == 1:
+        return base[candidates[0]]
+    raise IoError(
+        f"CGNS 中无法确定 zone：VTK 报出的名字是 {zone_name!r}，"
+        f"而 CGNS 里有 {len(candidates)} 个 Zone_t（{candidates}）。"
+    )
+
+
+def _text_of(node: object, key: str = " data") -> str:
+    """读 CGNS 的字符型 `` data`` 节点并解码。"""
+    raw = np.asarray(node[key][()])  # type: ignore[index]
+    return bytes(raw.ravel().astype("uint8")).decode("utf-8", "replace").rstrip("\x00 ")
+
+
+def _read_zone_bc(zone_bc: object) -> list[_RawBC]:
+    """遍历 ZoneBC 下每条 BC，取回名称、family、GridLocation 与 PointRange。"""
+    collected: list[_RawBC] = []
+    for name in zone_bc:  # type: ignore[attr-defined]
+        node = zone_bc[name]  # type: ignore[index]
+        if not hasattr(node, "keys") or "PointRange" not in node:
+            # 没有 PointRange 的 BC 无法定位到面（例如只给了 FamilySpecified）
+            continue
+        family = _text_of(node["FamilyName"]) if "FamilyName" in node else None
+        location = _text_of(node["GridLocation"]) if "GridLocation" in node else ""
+        point_range = tuple(int(v) for v in np.asarray(node["PointRange"][" data"][()]).ravel())
+        collected.append(
+            _RawBC(
+                name=name,
+                family=family or None,
+                location=location,
+                point_range=point_range,
+            )
+        )
+    return collected
+
+
+def _structured_patches(
+    raw_bcs: list[_RawBC],
+    *,
+    face_map: np.ndarray,
+    cell_dims: tuple[int, int, int],
+) -> tuple[BoundaryPatch, ...]:
+    """结构化 zone：顶点范围 → (单元, 局部面号) → 全局面号。"""
+    vertex_dims: tuple[int, int, int] = (
+        cell_dims[0] + 1,
+        cell_dims[1] + 1,
+        cell_dims[2] + 1,
+    )  # 顶点数 = 单元数 + 1
+
+    aggregates: dict[str, _Aggregate] = {}
+    for bc in raw_bcs:
+        if bc.location != "Vertex":
+            raise MeshError(
+                f"BC {bc.name!r} 的 GridLocation 是 {bc.location!r}，结构化 zone 需要 'Vertex'"
+            )
+        global_faces = _structured_face_ids(
+            bc, face_map=face_map, cell_dims=cell_dims, vertex_dims=vertex_dims
+        )
+        kind = _kind_of(bc)
+        entry = aggregates.setdefault(bc.label, _Aggregate(kind=kind))
+        if entry.kind is not kind:
+            raise MeshError(
+                f"family {bc.label!r} 对应了多种边界类型：{entry.kind} 与 {kind}。"
+                "同一 family 的物理含义必须一致。"
+            )
+        entry.faces.append(global_faces)
+
+    return tuple(
+        BoundaryPatch(
+            name=name,
+            kind=aggregate.kind,
+            face_index=_to_int64_tensor(
+                np.concatenate(aggregate.faces) if aggregate.faces else np.empty(0)
+            ),
+        )
+        for name, aggregate in aggregates.items()
+    )
+
+
+def _structured_face_ids(
+    bc: _RawBC,
+    *,
+    face_map: np.ndarray,
+    cell_dims: tuple[int, int, int],
+    vertex_dims: tuple[int, int, int],
+) -> np.ndarray:
+    """把一个顶点范围的 BC 映射成全局面号数组。
+
+    ``PointRange`` 是 1-based 的 ``(i1, j1, k1, i2, j2, k2)`` 顶点范围。恰好有一个
+    方向退化为常量时，它表示该方向的一个整面：常量在 1 侧取 min 面、在 ``n_vertex``
+    侧取 max 面。其余两维给出单元范围 ``[lo-1, hi-1]``。
+    """
+    if len(bc.point_range) != 6:
+        raise MeshError(
+            f"BC {bc.name!r} 的 PointRange 有 {len(bc.point_range)} 个值，结构化 zone 需要 6 个"
+        )
+
+    lo = [bc.point_range[0], bc.point_range[1], bc.point_range[2]]
+    hi = [bc.point_range[3], bc.point_range[4], bc.point_range[5]]
+
+    axis = next((d for d in range(3) if lo[d] == hi[d]), None)
+    if axis is None:
+        raise MeshError(
+            f"BC {bc.name!r} 的 PointRange 没有任何方向退化：对于结构化 zone，这既不是"
+            "边界面也不是已支持的内部面。"
+        )
+
+    fixed = lo[axis]
+    n_vertex = vertex_dims[axis]
+    if fixed == 1:
+        local_face = _AXIS_MIN_LOCAL[axis]
+        plane_index = 0
+    elif fixed == n_vertex:
+        local_face = _AXIS_MAX_LOCAL[axis]
+        plane_index = cell_dims[axis] - 1
+    else:
+        raise MeshError(
+            f"BC {bc.name!r} 在 {axis} 方向的固定值是 {fixed}，既不是 1 也不是顶点数"
+            f" {n_vertex}：位于域内部的面不能当作边界条件。"
+        )
+
+    ranges = []
+    for d in range(3):
+        if d == axis:
+            ranges.append((plane_index, plane_index + 1))
+        else:
+            # 顶点 [lo, hi] 对应单元 [lo-1, hi-2]（0-based，含端点）：单元 j 覆盖
+            # 顶点 j..j+1，必须整体落在该顶点范围内，因此右端取 hi-1（开区间）。
+            # 写成 hi 会多出整整一层单元 —— 实测 lidcavity 上就是这条越界报错。
+            ranges.append((lo[d] - 1, hi[d] - 1))
+    ii, jj, kk = np.meshgrid(
+        np.arange(*ranges[0]), np.arange(*ranges[1]), np.arange(*ranges[2]), indexing="ij"
+    )
+    cells = _structured_cell_ids(ii.ravel(), jj.ravel(), kk.ravel(), cell_dims)
+    faces = face_map[cells, local_face]
+    missing = int(np.count_nonzero(faces < 0))
+    if missing:
+        raise MeshError(
+            f"BC {bc.name!r} 映射时有 {missing} 个单元在该方向没有边界面。"
+            "常见原因：网格单元顺序与 CGNS 的 i/j/k 约定不一致。"
+        )
+    return faces.astype(np.int64)
+
+
+def _structured_cell_ids(
+    i: np.ndarray, j: np.ndarray, k: np.ndarray, cell_dims: tuple[int, int, int]
+) -> np.ndarray:
+    """(i, j, k) → 单元行号。**必须与 ``loaders._structured_cell_nodes`` 同序**。
+
+    后者用 ``np.meshgrid(..., indexing="ij").ravel()`` 展开单元，C 顺序意味着
+    **k 最快**；CGNS 自身按 i 最快编号，两者不同，容易静默错位。这里复现的是
+    本项目内部的顺序，因此与 ``face_map`` 的行号一致。
+    """
+    ncx, ncy, ncz = cell_dims
+    if np.any(i >= ncx) or np.any(j >= ncy) or np.any(k >= ncz):
+        raise MeshError(
+            f"BC 的单元范围越界：({i.max()}, {j.max()}, {k.max()}) 超出 单元尺寸 {cell_dims}"
+        )
+    return (k + ncz * (j + ncy * i)).astype(np.int64)
+
+
+def _kind_of(bc: _RawBC) -> BoundaryKind:
+    """由 family 名判定边界类型；判不出就报错，不静默当成 wall。"""
+    key = bc.label.strip().lower()
+    kind = _FAMILY_TO_KIND.get(key)
+    if kind is None:
+        raise MeshError(
+            f"无法从 {key!r} 判定边界类型（BC {bc.name!r}）。"
+            f"已知可识别的名字：{', '.join(sorted(_FAMILY_TO_KIND))}。"
+            "请在算例的 [boundary.<name>] 里显式指定 kind。"
+        )
+    return kind
+
+
+def _to_int64_tensor(values: np.ndarray) -> torch.Tensor:
+    """把面编号数组转成 int64 张量（与 ``Faces`` 索引的 dtype 约定一致）。"""
+    return torch.from_numpy(np.ascontiguousarray(values, dtype=np.int64))

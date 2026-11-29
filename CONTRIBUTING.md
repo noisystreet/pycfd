@@ -49,7 +49,7 @@ uv pip install -e ".[dev,post]"
 
 | extra | 内容 | 何时需要 |
 |-------|------|----------|
-| `post` | `pyvista`、`matplotlib` | 后处理、可视化、残差曲线 |
+| `post` | `pyvista`、`matplotlib`、`h5py` | 后处理、可视化、残差曲线；读 CGNS 边界条件（仅 HDF5） |
 | `dev` | `pytest`、`ruff`、`basedpyright`、`lizard` | 开发与 CI |
 
 核心只依赖 `torch` + `numpy`。新增运行时依赖需在 PR 中说明理由（见 `AGENTS.md` §2.5）。
