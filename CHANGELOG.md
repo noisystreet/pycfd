@@ -16,8 +16,11 @@
   - **结构化**（`PointRange` + `GridLocation=Vertex`）：顶点范围 → 方向 → 该方向局部面 →
     全局面号，无损映射。为此 `loaders` 新增「(单元, 局部面号) → 全局面号」查找表；
     公开的 `build_faces` 签名保持不变。
-  - **非结构明确报错**：BC 用 `ParentElementsPosition` 给出面号，而 CGNS 与 VTK 的单元面编号
-    顺序不同，映射表未查清前宁可报错，不给一份位置错误的 patch。
+  - **非结构**（`GridLocation=FaceCenter`）：BC 的元素范围指向 zone 下的 `Elements_t` 面元素集
+    （TRI_3 / QUAD_4），按**顶点集合**匹配落地。刻意不走 `ParentElementsPosition` ——
+    CGNS 与 VTK 的单元面编号顺序不同，逐类型手写映射表错一次就全盘错位，而顶点集合无歧义。
+    一条 BC 的范围可能跨多个元素集（实测 `mix.cgns` 的 OUT 同时覆盖 tri_OUT 与 quad_OUT），
+    因此逐集求交集。
   - **按 family 聚合** patch（`wall`/`symm`/`in` → wall/symmetry/inlet），判不出类型即报错，
     不静默当成 wall。
   - ADF 容器读不了（h5py 只支持 HDF5）；`load_cgns` 新增 `read_boundary` 开关供纯几何场景用。
@@ -31,8 +34,10 @@
 - **单元编号约定**：`_structured_cell_nodes` 经 `meshgrid(...).ravel()` 展开，是 **k 最快**，
   而 CGNS 自身是 i 最快。映射复现的是本项目内部顺序，测试专门钉住这一点。
 
-验证：`lidcavity.cgns`（99×99×9）读出 3 个 patch —— symm 19602 + wall 2673 + in 891 = **23166**，
+验证：`lidcavity.cgns`（结构化 99×99×9）读出 3 个 patch —— symm 19602 + wall 2673 + in 891 = **23166**，
 与边界面总数一致、无重叠、全部落在边界面区间。
+`mix.cgns`（非结构 221 万单元 TET+WEDGE）读出 IN 14605 + OUT 15537 + WALL 28664 = **58806**，
+同样与边界面总数一致、无重叠。
 
 ### Added（网格容器拆分）
 

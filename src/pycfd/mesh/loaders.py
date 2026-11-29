@@ -107,7 +107,7 @@ def _build_faces_with_map(
     cell_nodes: np.ndarray,
     cell_kinds: np.ndarray,
     runtime: Runtime,
-) -> tuple[Faces, Cells, np.ndarray]:
+) -> tuple[Faces, Cells, FaceIndex]:
     """``build_faces`` 的实现，额外返回「(单元, 局部面号) → 全局面号」映射。
 
     为什么需要它：CGNS 的边界条件给的是「单元 + 该单元的哪个局部面」
@@ -161,13 +161,12 @@ def _build_faces_with_map(
         runtime=runtime,
         n_cells=n_cells,
     )
-    table = _build_cell_local_map(
-        n_cells,
-        raw_owner,
-        raw_local,
-        _FaceMatch(first=first, second=second, is_interior=is_interior, perm=perm),
+    match = _FaceMatch(first=first, second=second, is_interior=is_interior, perm=perm)
+    index = FaceIndex(
+        cell_local=_build_cell_local_map(n_cells, raw_owner, raw_local, match),
+        boundary_by_vertices=_boundary_vertex_lookup(flat_nodes, real_len, match),
     )
-    return faces, cells, table
+    return faces, cells, index
 
 
 def _validate_cells(cell_nodes: np.ndarray, cell_kinds: np.ndarray) -> int:
@@ -388,14 +387,37 @@ def _assemble(
 class _FaceMatch(NamedTuple):
     """``_match_faces`` 的去重结果与重排索引。
 
-    打包在一起是为了让「(单元, 局部面号) → 全局面号」的反查只需一个参数 ——
-    分开传会撞上 lizard 的参数个数上限（>6）。
+    打包在一起是为了让反查只需一个参数 —— 分开传会撞上 lizard 的参数个数上限（>6）。
     """
 
     first: np.ndarray
     second: np.ndarray
     is_interior: np.ndarray
     perm: np.ndarray
+
+
+class FaceIndex(NamedTuple):
+    """拓扑构造期产出的两种反查表，供 CGNS 的 BoundaryPatch 映射使用。
+
+    CGNS 有两种定位边界面的方式，两种都备好，调用方不必重算拓扑：
+
+    - **结构化**给「单元 + 该单元的哪个局部面」（``PointRange`` + ``GridLocation=Vertex``），
+      用 ``cell_local`` 反查。
+    - **非结构**给面元素的顶点连接（``GridLocation=FaceCenter`` 的元素集），用
+      ``boundary_by_vertices`` 按顶点集合反查。这条路径**不依赖** CGNS 的局部面编号：
+      CGNS 与 VTK 的单元面顺序不同，逐类型手写映射表错一次就是全盘错位。
+    """
+
+    cell_local: np.ndarray
+    boundary_by_vertices: dict[tuple[int, ...], int]
+
+
+def _global_of_unique(match: _FaceMatch) -> np.ndarray:
+    """唯一面序号 → 重排后的全局面号。"""
+    n_unique = int(match.first.size)
+    global_of_unique = np.empty(n_unique, dtype=np.int64)
+    global_of_unique[match.perm] = np.arange(n_unique, dtype=np.int64)
+    return global_of_unique
 
 
 def _build_cell_local_map(
@@ -410,9 +432,7 @@ def _build_cell_local_map(
     内部面在 owner 与 neighbor 两侧都登记 —— CGNS 的 ParentElementsPosition
     给出的是「该面所属单元 + 局部面号」，两侧都可能被引用。
     """
-    n_unique = int(match.first.size)
-    global_of_unique = np.empty(n_unique, dtype=np.int64)
-    global_of_unique[match.perm] = np.arange(n_unique, dtype=np.int64)
+    global_of_unique = _global_of_unique(match)
 
     table = np.full((n_cells, MAX_LOCAL_FACES), -1, dtype=np.int64)
     table[raw_owner[match.first], raw_local[match.first]] = global_of_unique
@@ -421,6 +441,27 @@ def _build_cell_local_map(
         idx = np.nonzero(match.is_interior)[0]
         table[raw_owner[match.second[idx]], raw_local[match.second[idx]]] = global_of_unique[idx]
     return table
+
+
+def _boundary_vertex_lookup(
+    flat_nodes: np.ndarray,
+    real_len: np.ndarray,
+    match: _FaceMatch,
+) -> dict[tuple[int, ...], int]:
+    """边界面「顶点集合（升序）→ 全局面号」。
+
+    非结构 CGNS 的 BC 指向面元素集，而 ``ElementConnectivity`` 是顶点编号 ——
+    用顶点集合匹配是**唯一无歧义**的落点方式。
+
+    这里是面级的 Python 循环（不是单元级，且只在初始化期跑一次）。
+    """
+    lookup: dict[tuple[int, ...], int] = {}
+    global_of_unique = _global_of_unique(match)
+    for unique_id in np.nonzero(~match.is_interior)[0]:
+        raw = int(match.first[unique_id])
+        vertices = flat_nodes[raw][: int(real_len[raw])]
+        lookup[tuple(sorted(int(v) for v in vertices))] = int(global_of_unique[unique_id])
+    return lookup
 
 
 def load_cgns(
@@ -452,11 +493,17 @@ def load_cgns(
         raise IoError(f"网格文件不存在：{file_path}")
 
     points, cell_nodes, cell_kinds, zone_name, cell_dims = _read_zone_via_vtk(file_path)
-    faces, cells, face_map = _build_faces_with_map(points, cell_nodes, cell_kinds, runtime)
+    faces, cells, index = _build_faces_with_map(points, cell_nodes, cell_kinds, runtime)
 
     patches: tuple[BoundaryPatch, ...] = ()
     if read_boundary:
-        patches = read_bc_patches(file_path, zone_name, face_map=face_map, cell_dims=cell_dims)
+        patches = read_bc_patches(
+            file_path,
+            zone_name,
+            cell_local=index.cell_local,
+            boundary_by_vertices=index.boundary_by_vertices,
+            cell_dims=cell_dims,
+        )
 
     return UnstructuredMesh(faces=faces, cells=cells, patches=patches)
 

@@ -4,14 +4,14 @@
 （``GetNumberOfBCDataArrays`` / ``GetBCDataArray`` 之类根本不存在，实测确认）。
 ADF 容器的 CGNS 连 h5py 也读不了，属已知限制。
 
-两条路径的能力差异（不是实现取巧，是数据本身不同）：
+两条路径按 zone 类型区分，定位方式完全不同：
 
-- **结构化**：BC 给的是顶点范围（``PointRange`` + ``GridLocation=Vertex``），
-  可以无损映射到「单元 + 该单元哪个方向的局部面」。本项目已支持。
-- **非结构**：BC 给的是面元素范围（``GridLocation=FaceCenter``），要落到具体面
-  必须解释 CGNS 自己的局部面编号（``ParentElementsPosition``）。CGNS 与 VTK 的
-  单元面编号顺序**不同**，映射表不查清就会静默错位 —— 因此尚未实现，遇到时
-  明确报错而不是给一份看起来能用、实则错位的 patch。
+- **结构化**：BC 给顶点范围（``PointRange`` + ``GridLocation=Vertex``），映射到
+  「单元 + 该单元哪个方向的局部面」。
+- **非结构**：BC 给面元素编号范围（``GridLocation=FaceCenter``），该范围指向 zone 下的
+  ``Elements_t`` 面元素集（TRI_3 / QUAD_4）。这里**按顶点集合匹配**落到全局面号，
+  刻意不走 ``ParentElementsPosition`` —— CGNS 与 VTK 的单元面编号顺序不同，
+  逐类型手写映射表错一次就是全盘错位，而顶点集合匹配无歧义。
 
 按 **family 名**聚合 patch 而不是按 BC 名：一个算例的边界条件是按物理含义分的
 （wall / symm / inlet），而 BC 名常是 ``dom-1`` 这类无语义编号。
@@ -85,7 +85,8 @@ def read_patches(
     path: str | Path,
     zone_name: str,
     *,
-    face_map: np.ndarray,
+    cell_local: np.ndarray,
+    boundary_by_vertices: dict[tuple[int, ...], int],
     cell_dims: tuple[int, int, int] | None,
 ) -> tuple[BoundaryPatch, ...]:
     """读单 zone 的 ZoneBC，返回按 family 聚合的边界分组。
@@ -93,8 +94,10 @@ def read_patches(
     Args:
         path: CGNS 文件路径（须为 HDF5 容器）。
         zone_name: zone 名，须与网格几何所用的 zone 一致。
-        face_map: ``(n_cells, MAX_LOCAL_FACES)``，``(单元, 局部面号) → 全局面号``，
-            ``-1`` 表示该单元没有这个局部面。由 ``loaders._build_faces_with_map`` 产出。
+        cell_local: ``(n_cells, MAX_LOCAL_FACES)``，``(单元, 局部面号) → 全局面号``，
+            ``-1`` 表示该单元没有这个局部面。结构化 zone 用它反查。
+        boundary_by_vertices: ``边界面顶点集合（升序，0-based）→ 全局面号``。
+            非结构 zone 用它反查。
         cell_dims: 结构化的单元尺寸 ``(ncx, ncy, ncz)``；非结构传 ``None``。
 
     Returns:
@@ -103,7 +106,7 @@ def read_patches(
     Raises:
         MissingOptionalDependency: 未安装 h5py。
         IoError: 文件或 zone 不存在，或容器不是 HDF5。
-        MeshError: BC 与网格不自洽（面缺失、family 名无法判定类型、非结构暂不支持）。
+        MeshError: BC 与网格不自洽（面缺失、family 名无法判定类型、找不到面元素集）。
     """
     try:
         import h5py
@@ -128,14 +131,12 @@ def read_patches(
         if not raw_bcs:
             return ()
 
-    if cell_dims is None:
-        raise MeshError(
-            "非结构 zone 的 BC 映射尚未实现：CGNS 用 ParentElementsPosition 给出局部面号，"
-            "其面编号顺序与 VTK（本项目 LOCAL_FACES）不同，需要一张按单元类型区分的映射表。"
-            "在此之前请为该网格手工配置边界，或提供结构化网格。"
-        )
+        # 非结构路径还要继续读 zone 下的 Elements_t，必须在文件关闭前做完 ——
+        # 把 zone 带到 with 块外再用会得到 Invalid group id（实测踩到）。
+        if cell_dims is None:
+            return _unstructured_patches(raw_bcs, zone, boundary_by_vertices=boundary_by_vertices)
 
-    return _structured_patches(raw_bcs, face_map=face_map, cell_dims=cell_dims)
+    return _structured_patches(raw_bcs, cell_local=cell_local, cell_dims=cell_dims)
 
 
 def _is_hdf5(path: Path) -> bool:
@@ -206,10 +207,120 @@ def _read_zone_bc(zone_bc: object) -> list[_RawBC]:
     return collected
 
 
+#: CGNS 面元素类型 → 每个元素的顶点数（5 = TRI_3，7 = QUAD_4）。
+#: 其余类型（10 = TETRA_4、13 = PENTA_6、12 = HEXA_8 …）是体单元，不是边界面。
+_FACE_ELEMENTS: dict[int, int] = {5: 3, 7: 4}
+
+
+def _unstructured_patches(
+    raw_bcs: list[_RawBC],
+    zone: object,
+    *,
+    boundary_by_vertices: dict[tuple[int, ...], int],
+) -> tuple[BoundaryPatch, ...]:
+    """非结构 zone：BC 的元素编号范围 → 面元素顶点 → 全局面号。"""
+    element_sets = _read_face_element_sets(zone)
+    if not element_sets:
+        raise MeshError(
+            "非结构 zone 有 ZoneBC 但找不到面元素集（Elements_t 中类型为 TRI_3 / QUAD_4 的集合），"
+            "无法把 BC 落到具体面上。"
+        )
+
+    aggregates: dict[str, _Aggregate] = {}
+    for bc in raw_bcs:
+        if bc.location != "FaceCenter":
+            raise MeshError(
+                f"BC {bc.name!r} 的 GridLocation 是 {bc.location!r}，非结构 zone 需要 'FaceCenter'"
+            )
+        faces = _faces_in_span(_element_span(bc), element_sets, boundary_by_vertices, name=bc.name)
+        _accumulate(aggregates, bc, faces)
+
+    return _to_patches(aggregates)
+
+
+def _read_face_element_sets(zone: object) -> list[tuple[int, int, int, np.ndarray]]:
+    """读 zone 下所有面元素集，返回 ``(start, end, n_verts, connectivity)``。"""
+    sets: list[tuple[int, int, int, np.ndarray]] = []
+    for key in zone:  # type: ignore[attr-defined]
+        node = zone[key]  # type: ignore[index]
+        if not hasattr(node, "keys") or _attr_text(node, "label") != "Elements_t":
+            continue
+        if "ElementRange" not in node or "ElementConnectivity" not in node:
+            continue
+        n_verts = _FACE_ELEMENTS.get(int(np.asarray(node[" data"][()]).ravel()[0]))
+        if n_verts is None:
+            continue
+        bounds = np.asarray(node["ElementRange"][" data"][()]).ravel()
+        connectivity = np.asarray(node["ElementConnectivity"][" data"][()]).ravel()
+        sets.append((int(bounds[0]), int(bounds[1]), n_verts, connectivity.astype(np.int64)))
+    return sets
+
+
+def _element_span(bc: _RawBC) -> tuple[int, int]:
+    """非结构 BC 的 PointRange 是元素编号范围（含端点，1-based）。"""
+    if len(bc.point_range) != 2:
+        raise MeshError(
+            f"BC {bc.name!r} 的 PointRange 有 {len(bc.point_range)} 个值，"
+            "非结构 zone 需要 2 个（元素编号范围）"
+        )
+    return bc.point_range[0], bc.point_range[1]
+
+
+def _faces_in_span(
+    span: tuple[int, int],
+    element_sets: list[tuple[int, int, int, np.ndarray]],
+    lookup: dict[tuple[int, ...], int],
+    *,
+    name: str,
+) -> np.ndarray:
+    """把一段元素编号范围落到全局面号上。
+
+    范围可能跨越多个元素集 —— 实测 mix.cgns 的 OUT 就同时覆盖 tri_OUT 与 quad_OUT，
+    因此逐集求交集，而不是假定一条 BC 只对应一个集合。
+    """
+    first, last = span
+    pieces: list[np.ndarray] = []
+    for start, end, n_verts, connectivity in element_sets:
+        lo = max(first, start)
+        hi = min(last, end)
+        if lo > hi:
+            continue
+        offset = lo - start
+        count = hi - lo + 1
+        block = connectivity[offset * n_verts : (offset + count) * n_verts]
+        pieces.append(_match_vertices(block.reshape(count, n_verts), lookup, name=name))
+
+    if not pieces:
+        raise MeshError(f"BC {name!r} 的元素范围 [{first}, {last}] 不与任何面元素集相交")
+    return np.concatenate(pieces)
+
+
+def _match_vertices(
+    block: np.ndarray, lookup: dict[tuple[int, ...], int], *, name: str
+) -> np.ndarray:
+    """按顶点集合把面元素匹配到全局面号。
+
+    CGNS 的顶点编号是 1-based，本项目内部是 0-based，这里统一减一。顶点集合取
+    升序元组作键 —— 面元素的顶点列出次序不可依赖，形状相同而顺序不同的面
+    必须归一到同一个键。
+    """
+    ids = np.empty(block.shape[0], dtype=np.int64)
+    for row in range(block.shape[0]):
+        key = tuple(sorted(int(v) - 1 for v in block[row]))
+        face = lookup.get(key)
+        if face is None:
+            raise MeshError(
+                f"BC {name!r} 的第 {row} 个面元素 {key} 在网格边界面上找不到匹配。"
+                "常见原因：该面不在边界上，或顶点编号基准不一致。"
+            )
+        ids[row] = face
+    return ids
+
+
 def _structured_patches(
     raw_bcs: list[_RawBC],
     *,
-    face_map: np.ndarray,
+    cell_local: np.ndarray,
     cell_dims: tuple[int, int, int],
 ) -> tuple[BoundaryPatch, ...]:
     """结构化 zone：顶点范围 → (单元, 局部面号) → 全局面号。"""
@@ -225,18 +336,28 @@ def _structured_patches(
             raise MeshError(
                 f"BC {bc.name!r} 的 GridLocation 是 {bc.location!r}，结构化 zone 需要 'Vertex'"
             )
-        global_faces = _structured_face_ids(
-            bc, face_map=face_map, cell_dims=cell_dims, vertex_dims=vertex_dims
+        faces = _structured_face_ids(
+            bc, cell_local=cell_local, cell_dims=cell_dims, vertex_dims=vertex_dims
         )
-        kind = _kind_of(bc)
-        entry = aggregates.setdefault(bc.label, _Aggregate(kind=kind))
-        if entry.kind is not kind:
-            raise MeshError(
-                f"family {bc.label!r} 对应了多种边界类型：{entry.kind} 与 {kind}。"
-                "同一 family 的物理含义必须一致。"
-            )
-        entry.faces.append(global_faces)
+        _accumulate(aggregates, bc, faces)
 
+    return _to_patches(aggregates)
+
+
+def _accumulate(aggregates: dict[str, _Aggregate], bc: _RawBC, faces: np.ndarray) -> None:
+    """把一条 BC 的面并入对应 family 的聚合。"""
+    kind = _kind_of(bc)
+    entry = aggregates.setdefault(bc.label, _Aggregate(kind=kind))
+    if entry.kind is not kind:
+        raise MeshError(
+            f"family {bc.label!r} 对应了多种边界类型：{entry.kind} 与 {kind}。"
+            "同一 family 的物理含义必须一致。"
+        )
+    entry.faces.append(faces)
+
+
+def _to_patches(aggregates: dict[str, _Aggregate]) -> tuple[BoundaryPatch, ...]:
+    """聚合结果 → BoundaryPatch 元组。"""
     return tuple(
         BoundaryPatch(
             name=name,
@@ -252,7 +373,7 @@ def _structured_patches(
 def _structured_face_ids(
     bc: _RawBC,
     *,
-    face_map: np.ndarray,
+    cell_local: np.ndarray,
     cell_dims: tuple[int, int, int],
     vertex_dims: tuple[int, int, int],
 ) -> np.ndarray:
@@ -304,7 +425,7 @@ def _structured_face_ids(
         np.arange(*ranges[0]), np.arange(*ranges[1]), np.arange(*ranges[2]), indexing="ij"
     )
     cells = _structured_cell_ids(ii.ravel(), jj.ravel(), kk.ravel(), cell_dims)
-    faces = face_map[cells, local_face]
+    faces = cell_local[cells, local_face]
     missing = int(np.count_nonzero(faces < 0))
     if missing:
         raise MeshError(
@@ -321,7 +442,7 @@ def _structured_cell_ids(
 
     后者用 ``np.meshgrid(..., indexing="ij").ravel()`` 展开单元，C 顺序意味着
     **k 最快**；CGNS 自身按 i 最快编号，两者不同，容易静默错位。这里复现的是
-    本项目内部的顺序，因此与 ``face_map`` 的行号一致。
+    本项目内部的顺序，因此与 ``cell_local`` 的行号一致。
     """
     ncx, ncy, ncz = cell_dims
     if np.any(i >= ncx) or np.any(j >= ncy) or np.any(k >= ncz):
