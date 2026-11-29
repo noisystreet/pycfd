@@ -7,6 +7,34 @@
 
 ## [Unreleased]
 
+### Added（局部时间步长 `[time] local_stepping`，稳态加速）
+
+全场共用 `min(dt)` 时，边界层里 `1e-4 m` 的密单元会让远场 `~1e-3 m` 的大单元一起慢下来
+—— 平板算例 109,668 单元、显式 12,380 步才到 `t=0.1`。
+
+现在 `[time] local_stepping = true` 让每个单元按自己的 `V_i / Σ(|u·n|+a)_f A_f` 走步：
+
+| 位置 | 改动 |
+|---|---|
+| `cfl.py` | 新增 `cfl_dt_per_cell(...)`，返回 `(n_cells,)`；`cfl_dt(...)` 改为它的 `.min()` |
+| `step_size.py` | 新增 `as_column` / `check_nonnegative`（步长的列向量转换与非负校验） |
+| `rk4.py` / `ssp_rk3.py` | `dt` 接受标量或 `(n_cells,)` 张量 |
+| `integrate.py` | 抽出 `_step_sizes(...)`；局部模式下逐单元夹紧 `remaining`，`t` 取最慢单元 |
+
+**必须声明的限制**：各单元推进的物理时间不同，**时间精度丢失**。`time` 只记「最慢
+单元」的值。只能用于**稳态**问题（解与路径无关）；激波传播、涡脱落这类瞬态过程用它
+会得到一条不存在的「时间」轨迹。
+
+**验收**（三条不变量进 `tests/test_local_stepping.py`）：
+
+- `cfl_dt_per_cell(...).min()` **逐位等于** `cfl_dt(...)`；
+- 全场 `dt` 同值时，张量路径与标量路径**逐位相同**（验证 `unsqueeze(-1)` 的广播没错）；
+- 张量 `dt` 含负分量时拒绝（张量路径也要有守卫）。
+
+**重构中抓到的一处真实浮点陷阱**：把 `cfl * (V/total).min()` 改写成
+`(cfl*V/total).min()` —— 数学等价，但**先乘后除 ≠ 先除后乘**，1 ulp 差异累积 88 步后
+使三个基线算例全部 `bitwise=False`。改回原运算顺序后逐位一致。
+
 ### Changed（抽离空间算子，ADR 0004 步骤 1–2 完成）
 
 `rk4_step` / `ssp_rk3_step` 原来各自内联一个 `residual(state)` 闭包（内部调 `assemble`），

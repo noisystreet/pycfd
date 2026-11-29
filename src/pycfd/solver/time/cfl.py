@@ -87,14 +87,37 @@ def cfl_dt(
     Raises:
         ValueError: ``cfl`` 越界；或当前状态的密度/压力非正（见下）。
     """
+    return float(
+        cfl_dt_per_cell(
+            conserved, faces, gamma=gamma, cfl=cfl, max_cfl=max_cfl, viscous=viscous
+        ).min()
+    )
+
+
+def cfl_dt_per_cell(
+    conserved: Conserved,
+    faces: Faces,
+    *,
+    gamma: float,
+    cfl: float,
+    max_cfl: float = MAX_CFL,
+    viscous: ViscousModel | None = None,
+) -> torch.Tensor:
+    """每个单元**各自**的 CFL 步长上限（局部时间步长用）。
+
+    与 :func:`cfl_dt` 的唯一区别是**不取全场最小值**。各单元按自己的 ``V_i`` 与谱半径和
+    得到各自的 ``dt_i``，于是远场的大单元可以走比边界层密单元大得多的步。
+
+    **只适用于稳态问题**：每个单元推进的物理时间不同，时间精度丢失。稳态解与路径无关，
+    所以最终的稳态仍然可比较；但**任何依赖瞬态的过程（激波传播、涡脱落）都不能用它**。
+
+    Returns:
+        ``(n_cells,)``，无量纲步长上限。``cfl_dt(...)`` 等于本函数结果的最小值。
+    """
     if not 0.0 < cfl <= max_cfl:
         raise ValueError(f"cfl 必须落在 (0, {max_cfl}]，收到 {cfl!r}")
 
     prim = IdealGas(gamma=gamma).primitive(conserved)
-    # ``primitive`` 只校验密度为正。压力为负时 ``a = sqrt(γp/ρ)`` 是 nan，谱半径被污染，
-    # 下面的 ``total > 0.0`` 判 False 会让该单元退化成 ``V/1``，dt 于是从 ~5e-4 静默塌到
-    # 与单元体积同量级（实测 1.6e-6）—— 表现为「还在跑，但时间不再推进」，比直接报错难查得多。
-    # 走到这里说明**上一步更新**已经产生了非物理状态，继续推进没有意义，所以 fail fast。
     nonpositive_pressure = prim.p <= 0.0
     if bool(nonpositive_pressure.any()):
         worst = int(prim.p.argmin().item())
@@ -120,17 +143,15 @@ def cfl_dt(
             faces.area[:n_interior],
             gamma,
         )
-        # 内部面取两侧最大，边界面保持 owner 侧
         spectral = torch.cat([torch.maximum(spectral[:n_interior], right), spectral[n_interior:]])
 
     total = torch.zeros_like(conserved.volume)
     total.index_add_(0, owner, spectral)
-    # 孤立单元（总和为 0）没有步长限制，用 1 避免除零；它本身会被几何自检拦住。
     safe_total = torch.where(total > 0.0, total, torch.ones_like(total))
-    convective = float(cfl * (conserved.volume / safe_total).min())
+    dt_conv = cfl * (conserved.volume / safe_total)
     if viscous is None:
-        return convective
-    return min(convective, _viscous_dt(conserved, faces, prim, viscous))
+        return dt_conv
+    return torch.minimum(dt_conv, _viscous_dt_per_cell(conserved, faces, prim, viscous))
 
 
 def _cell_spacing(conserved: Conserved, faces: Faces) -> torch.Tensor:
@@ -153,14 +174,14 @@ def _cell_spacing(conserved: Conserved, faces: Faces) -> torch.Tensor:
     return conserved.volume / safe_area
 
 
-def _viscous_dt(
+def _viscous_dt_per_cell(
     conserved: Conserved, faces: Faces, prim: Primitive, viscous: ViscousModel
-) -> float:
-    """显式扩散步长上限 ``C·Δx²/(2ν)``，取全场最小值。
+) -> torch.Tensor:
+    """显式扩散步长上限 ``C·Δx²/(2ν)``，**逐单元**。
 
     ``ν = mu_hat(T_hat) / (Re * rho_hat)`` —— ``Re`` 在分母：它**越大**（粘性越小），
     允许的步长越大，Euler 极限下这条限制自动消失。
     """
     kinematic = viscous.dynamic_viscosity(prim.T) / (viscous.reynolds * prim.rho)
     spacing = _cell_spacing(conserved, faces)
-    return float((VISCOUS_SAFETY * spacing * spacing / (2.0 * kinematic)).min())
+    return VISCOUS_SAFETY * spacing * spacing / (2.0 * kinematic)

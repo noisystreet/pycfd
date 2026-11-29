@@ -66,7 +66,9 @@ _FREESTREAM_KEYS = frozenset({"mach", "pressure", "temperature"})
 _INITIAL_KEYS = frozenset({"kind", "state", "split", "left", "right", "path"})
 _STATE_KEYS = frozenset({"rho", "u", "v", "w", "p"})
 _BOUNDARY_COMMON_KEYS = frozenset({"kind", "state", "p", "pair", "temperature"})
-_TIME_KEYS = frozenset({"scheme", "cfl", "t_end", "max_steps", "residual_tol", "output_interval"})
+_TIME_KEYS = frozenset(
+    {"scheme", "cfl", "t_end", "max_steps", "residual_tol", "output_interval", "local_stepping"}
+)
 _NUMERICS_KEYS = frozenset({"flux", "reconstruction", "limiter", "gradient"})
 _OUTPUT_KEYS = frozenset({"dir", "format", "fields", "residual_csv", "pvd", "every"})
 
@@ -554,6 +556,7 @@ def _parse_time(raw: dict[str, Any], source: Path) -> TimeConfig:
             _get_float(raw, "residual_tol", where, source, 1e-8), "residual_tol", where, source
         ),
         output_interval=_get_int(raw, "output_interval", where, source, 100),
+        local_stepping=_get_bool(raw, "local_stepping", where, source, False),
     )
 
 

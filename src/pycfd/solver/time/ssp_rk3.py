@@ -23,22 +23,26 @@
 
 from __future__ import annotations
 
+import torch
+
 from pycfd.solver.operator import SpatialOperator
 from pycfd.solver.state import Conserved, Residual
+from pycfd.solver.time.step_size import as_column, check_nonnegative
 
 
 def ssp_rk3_step(
     conserved: Conserved,
     operator: SpatialOperator,
     *,
-    dt: float,
+    dt: float | torch.Tensor,
 ) -> tuple[Conserved, Residual]:
     """推进一个 SSP-RK3 步。
 
     Args:
         conserved: 当前守恒量（无量纲）。
         operator: 空间算子；每个阶段调一次 ``residual``（粘性通量按该阶段状态重算）。
-        dt: 无量纲时间步长，须 ``>= 0``。
+        dt: 无量纲时间步长，须 ``>= 0``。可为标量，也可为 ``(n_cells,)`` 张量
+            （局部时间步长）。
 
     Returns:
         ``(新状态, k1)``。``k1`` 是本步起始处的残差，供监控收敛用 ——
@@ -47,8 +51,8 @@ def ssp_rk3_step(
     Raises:
         ValueError: ``dt`` 为负。
     """
-    if not dt >= 0.0:
-        raise ValueError(f"dt 不能为负，收到 {dt!r}")
+    check_nonnegative(dt)
+    dt = as_column(dt)
 
     volume = conserved.volume
     q0 = conserved.q

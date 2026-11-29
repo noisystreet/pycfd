@@ -292,8 +292,23 @@ temperature = 280.0    # K（有 [freestream] 时）；不给则绝热
 | `max_steps` | int | 与 `t_end` 二选一 | `> 0` |
 | `residual_tol` | float | `1e-8` | `> 0`，L2 相对残差收敛判据 |
 | `output_interval` | int | `100` | `> 0`，每 N 步输出一次 |
+| `local_stepping` | bool | `false` | **仅稳态**：每单元走自己的 `dt`；时间精度丢失 |
 
 `t_end` 与 `max_steps` **至少给一个**；同时给出时以先到者为准。
+
+### 8.1 `local_stepping` —— 稳态加速
+
+```toml
+[time]
+local_stepping = true     # 只能用于求稳态
+```
+
+开启后每个单元按自己的 `V_i / Σ(|u·n|+a)_f A_f` 走步，远场大单元不再被边界层密单元
+拖慢。**时间精度丢失**：各单元推进的物理时间不同，`IntegrationReport.time` 只记
+「最慢单元」的时间。
+
+适用：稳态问题（解与路径无关，可与文献的稳态结果对比）。**不适用**任何依赖瞬态的
+过程（激波传播、涡脱落）—— 那会得到一条不存在的「时间」轨迹。
 
 ## 9. `[numerics]` —— 空间离散
 

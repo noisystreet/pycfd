@@ -24,7 +24,7 @@ from pycfd.solver.limiters import LimiterFn, resolve_limiter
 from pycfd.solver.operator import ExplicitOperator
 from pycfd.solver.reconstruct import muscl_face_states, muscl_face_states_unstructured
 from pycfd.solver.state import Conserved, Residual
-from pycfd.solver.time.cfl import SCHEME_MAX_CFL, cfl_dt
+from pycfd.solver.time.cfl import SCHEME_MAX_CFL, cfl_dt, cfl_dt_per_cell
 from pycfd.solver.time.rk4 import rk4_step
 from pycfd.solver.time.ssp_rk3 import ssp_rk3_step
 from pycfd.solver.viscous import ViscousModel, ViscousOperator
@@ -60,6 +60,13 @@ class IntegrateOptions:
     #: （显式扩散限制）。这两个必须一起生效：只加通量不限步长会在细网格上必炸，
     #: 只限步长不加通量则是在白算慢。
     viscous: ViscousModel | None = None
+    #: 局部时间步长（local time stepping）。``True`` 时每个单元按自己的
+    #: ``V_i / Σ(|u·n|+a)_f A_f`` 走各自的步，远场大单元不再被边界层密单元拖慢。
+    #:
+    #: **只用于稳态问题**：各单元推进的物理时间不同，**时间精度丢失**。稳态解与路径
+    #: 无关，所以最终的稳态仍可与文献比较；但任何依赖瞬态的过程（激波传播、涡脱落）
+    #: **不能**用它 —— 那会得到一条不存在的「时间」轨迹。
+    local_stepping: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +204,46 @@ def _build_viscous_operator(
     )
 
 
+def _step_sizes(
+    options: IntegrateOptions,
+    state: Conserved,
+    faces: Faces,
+    max_cfl: float,
+    remaining: float,
+) -> tuple[float, float | torch.Tensor]:
+    """算本步步长。
+
+    Returns:
+        ``(dt_advance, dt_step)``。``dt_advance`` 用于累加 ``t`` —— 局部时间步长时取
+        **最慢单元**的值（``t`` 只有收尾判断的语义）；``dt_step`` 直接交给 stepper，
+        标量（全场同步）或 ``(n_cells,)`` 张量（逐单元）。
+    """
+    if options.local_stepping:
+        # 逐单元步长：先逐元素夹到 remaining，保证谁都不越过终点。
+        dt_cell = cfl_dt_per_cell(
+            state,
+            faces,
+            gamma=options.gamma,
+            cfl=options.cfl,
+            max_cfl=max_cfl,
+            viscous=options.viscous,
+        ).clamp(max=remaining)
+        return float(dt_cell.min()), dt_cell
+
+    dt = min(
+        cfl_dt(
+            state,
+            faces,
+            gamma=options.gamma,
+            cfl=options.cfl,
+            max_cfl=max_cfl,
+            viscous=options.viscous,
+        ),
+        remaining,
+    )
+    return dt, dt
+
+
 def integrate(
     conserved: Conserved,
     faces: Faces,
@@ -249,22 +296,12 @@ def integrate(
         if options.max_steps is not None and steps >= options.max_steps:
             break
 
-        dt = min(
-            cfl_dt(
-                state,
-                faces,
-                gamma=options.gamma,
-                cfl=options.cfl,
-                max_cfl=max_cfl,
-                viscous=options.viscous,
-            ),
-            remaining,
-        )
-        if dt <= 0.0:
+        dt_advance, dt_step = _step_sizes(options, state, faces, max_cfl, remaining)
+        if dt_advance <= 0.0:
             break
 
-        state, residual = stepper(state, operator, dt=dt)
-        t += dt
+        state, residual = stepper(state, operator, dt=dt_step)
+        t += dt_advance
         steps += 1
         current_rms = _rms(residual.dudt)
         records.append((t, current_rms))

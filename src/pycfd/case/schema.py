@@ -147,6 +147,9 @@ class TimeConfig:
     max_steps: int | None = None
     residual_tol: float = 1e-8
     output_interval: int = 100
+    #: 局部时间步长（稳态加速）。每个单元走自己的 ``V_i / Σ(|u·n|+a)_f A_f``，
+    #: 远场大单元不再被边界层密单元拖慢。**时间精度丢失** —— 只能用于求稳态。
+    local_stepping: bool = False
 
     def __post_init__(self) -> None:
         if self.t_end is None and self.max_steps is None:
