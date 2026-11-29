@@ -67,6 +67,35 @@
 降幅 3.2–3.9 倍，步数完全相同 —— 是纯格式改进，不是靠多算。误差排序 `p < ρ < u`
 在两种格式下都保持，说明改进没有破坏物理一致性。
 
+### Added（边界条件 ghost：wall / symmetry / inlet / outlet / farfield）
+
+边界不另设通量格式 —— 它只是给边界面一个外部状态，走同一套 HLLC。这样边界与内部
+的离散一致，不会出现两套通量实现彼此漂移。
+
+- **`solver/bc.py`**：`BoundaryRegion` + `make_ghost_states_fn`。`wall` / `symmetry`
+  法向速度取反（`u - 2(u·n)n`），使界面质量通量恰为 0；`inlet` 取给定状态；
+  `outlet` 零梯度外推 + 钉静压；`farfield` 按 `u·n` 符号在远场与零梯度间切换
+  （简化判断，未按 Riemann 不变量区分声波方向）。`periodic` 未实现：需要面配对信息，
+  而 `BoundaryPatch` 只存面号。
+- **`assemble` 的 `FaceStates`**：把「内部面重构」与「边界面 ghost」打包成一个对象。
+  两个回调平铺会让 stepper 超过 6 个参数，撞上复杂度门禁。
+- **`integrate(..., boundary_regions=...)`**、**`case.build_boundary_regions`**。
+- `_M1_SUPPORTED` 放开到 5 种，只剩 `periodic`。
+
+**接通后暴露出的配置错误**（这条比新增功能本身更值得记）：
+
+`cases/sod.toml` 的 `[boundary.x_max] p = 1.0` 一直是错的 —— 右侧初始压力是 0.1。
+在零梯度路径下 `outlet` 的 `p` 根本没被读取，错误因此不显形；接通 ghost 后边界真的
+钉压力，凭空造出 1.0 vs 0.1 的阶跃，波反射回计算域，`L1(ρ)` 从 `0.002543` 暴涨到
+`0.107655`（42 倍）。修正为 `p = 0.1` 后 L1 精确回到原值。
+
+**「参数被解析但不被使用」是最难发现的错误形态**：不报错，只让配置里写错的值一直
+沉默，直到某天接通消费方。同一模式本轮出现五次（`scheme`、`reconstruction`、
+`limiter`、`mesh`、`boundary_regions` 各漏传或未接通一次）。
+
+新增 8 条测试：wall 法向速度取反 / 压力不变、inlet 给值、outlet 钉压、farfield
+流向切换、未覆盖面报错、未知 kind 报错、必填字段缺失报错。
+
 ### Fixed（`StructuredMesh.index()` 与 `build_structured` 编号约定不一致）
 
 `index()` 按 i 最快（`i + nx*j`），而 builder 实际生成的是 k 最快

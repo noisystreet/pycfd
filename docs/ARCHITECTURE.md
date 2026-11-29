@@ -120,7 +120,8 @@ solver/
   flux/           ★ hllc.py（一阶 HLLC）；roe.py / hanel.py 未实现
   reconstruct.py  ★ MUSCL 重构（结构化网格逐轴受限斜率）
   limiters.py     ★ minmod / van Leer / van Albada（向量化纯函数）
-  assemble.py     ★ assemble_residual：面通量 → index_add_ 散射（边界仅零梯度）
+  bc.py           ★ 边界 ghost：wall / symmetry / inlet / outlet / farfield
+  assemble.py     ★ assemble_residual：面通量 → index_add_ 散射（内部重构 + 边界 ghost）
   jacobian.py     autograd 单元 Jacobian（未实现）
   time/           ★ rk4.py · ssp_rk3.py · cfl.py · integrate.py；euler.py / dual_time.py 未实现
   linalg/         sparse.py · gmres.py · lusgs.py · precond.py
@@ -200,7 +201,7 @@ case/
 | `solver/` 通量 | 部分实现（M1） | HLLC 已实现；Roe / Hanel 未实现 |
 | `solver/` 重构与限制器 | **已实现（M1）** | MUSCL + minmod / van Leer / van Albada（限结构化网格；须配 SSP） |
 | `solver/` 时间推进（显式） | 部分实现（M1） | RK4 / SSP-RK3 + CFL（上限按格式区分）；Euler 未实现 |
-| `solver/` 边界条件 | 部分实现（M1） | 仅零梯度；wall / inlet / farfield / periodic 未实现 |
+| `solver/` 边界条件 | 部分实现（M1） | wall / symmetry / inlet / outlet / farfield；periodic 未实现 |
 | `solver/` 时间推进（隐式） | 待实现（M3） | dual-time、LU-SGS |
 | `solver/` 线性求解 | 待实现（M3） | GMRES + 预条件 |
 | `solver/` Jacobian | 待实现（M3） | autograd |
