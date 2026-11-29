@@ -14,15 +14,18 @@ from pycfd.core.errors import (
     SolverError,
 )
 from pycfd.core.runtime import DEFAULT_RUNTIME, Runtime
+from pycfd.core.scaling import REFERENCE_LENGTH, ReferenceScales
 from pycfd.core.timing import Timer
 
 __all__ = [
     "DEFAULT_RUNTIME",
+    "REFERENCE_LENGTH",
     "CaseError",
     "IoError",
     "MeshError",
     "MissingOptionalDependency",
     "PyCfdError",
+    "ReferenceScales",
     "Runtime",
     "SolverError",
     "Timer",
