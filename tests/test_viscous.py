@@ -13,16 +13,25 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from pycfd.core.runtime import DEFAULT_RUNTIME
+from pycfd.mesh.cells import Cells
 from pycfd.mesh.loaders import build_structured
 from pycfd.mesh.structured import StructuredMesh
+from pycfd.mesh.topology import Faces
 from pycfd.solver.bc import BoundaryRegion, make_ghost_states_fn
 from pycfd.solver.eos import IdealGas
+from pycfd.solver.gradient import cell_gradient
 from pycfd.solver.state import Conserved, Primitive
 from pycfd.solver.viscosity import SUTHERLAND_AIR, Sutherland
-from pycfd.solver.viscous import ViscousModel, viscous_flux
+from pycfd.solver.viscous import (
+    ViscousModel,
+    _face_normal_gradient,
+    _to_faces,
+    viscous_flux,
+)
 
 _GAMMA = 1.4
 _RE = 100.0
@@ -255,3 +264,86 @@ def test_without_ghost_wall_friction_is_missing() -> None:
     without = viscous_flux(prim, mesh.faces, mesh.cells, _model())
 
     assert torch.allclose(without, torch.zeros_like(without), atol=1e-14)
+
+
+def _skewed_pair() -> tuple[Faces, Cells]:
+    """一对**歪斜**相邻单元：中心连线与面法向不平行。
+
+    ``d = (1, 0.5, 0)``、``n = (0, 1, 0)``，故 ``cosθ = d̂·n ≈ 0.447``。这正是非正交
+    修正要处理的几何 —— 结构化正交网格上 ``cosθ = 1``，修正项恒为零，什么都测不出来。
+    """
+    dtype = DEFAULT_RUNTIME.tensor([0.0]).dtype
+    faces = Faces(
+        owner=torch.tensor([0]),
+        neighbor=torch.tensor([1]),
+        area=torch.tensor([1.0], dtype=dtype),
+        normal=torch.tensor([[0.0, 1.0, 0.0]], dtype=dtype),
+        center=torch.tensor([[0.5, 0.25, 0.0]], dtype=dtype),
+        is_boundary=torch.tensor([False]),
+    )
+    cells = Cells(
+        volume=torch.tensor([1.0, 1.0], dtype=dtype),
+        center=torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.5, 0.0]], dtype=dtype),
+    )
+    return faces, cells
+
+
+def test_skewed_face_gradient_is_exact_for_linear_field() -> None:
+    """歪斜网格上，线性场的法向梯度必须**精确**（这是修正的全部意义）。
+
+    取 ``phi = 2x + 3y``，则 ``∇φ = (2,3,0)``、``∇φ·n = 3``（``n = (0,1,0)``）。
+
+    旧的「差商除以投影距离」给出 ``(φ_R-φ_L)/(d·n) = 3.5/0.5 = 7``——高估 2.33 倍，
+    正是 ``1/cos²θ``（``cosθ = 0.447``）。新的分解给出正交项 1.399 + 修正项 1.601 = 3。
+    """
+    faces, cells = _skewed_pair()
+    field = torch.tensor([[0.0], [3.5]], dtype=torch.float64)  # φ = 2x + 3y
+    grad_face = torch.tensor([[2.0, 3.0, 0.0]], dtype=torch.float64)
+
+    got = _face_normal_gradient(field, faces, cells, grad_face=grad_face)
+
+    assert float(got[0, 0]) == pytest.approx(3.0, rel=1e-12)
+
+
+def test_skewed_correction_matters_for_vector_fields() -> None:
+    """向量场同样精确 —— 逐分量走的是同一条逻辑，但广播维容易写错（曾经写错过一次）。
+
+    速度取线性场 ``u = (2x+3y, x-4y, 0)``，则 ``∂u_b/∂n`` 对 b=0 是 3、对 b=1 是 -4。
+    """
+    faces, cells = _skewed_pair()
+    # 单元 0 在原点，单元 1 在 (1,0.5)；u_b 在两个中心上的值
+    u0 = torch.tensor([[0.0, 0.0, 0.0]], dtype=torch.float64)
+    u1 = torch.tensor([[3.5, -1.0, 0.0]], dtype=torch.float64)  # 2+1.5=3.5, 1-2=-1
+    field = torch.cat([u0, u1], dim=0)
+    # 线性场的精确梯度张量：G[a,b] = ∂u_b/∂x_a
+    grad_face = torch.tensor(
+        [[[2.0, 1.0, 0.0], [3.0, -4.0, 0.0], [0.0, 0.0, 0.0]]], dtype=torch.float64
+    )
+
+    got = _face_normal_gradient(field, faces, cells, grad_face=grad_face)
+
+    assert float(got[0, 0]) == pytest.approx(3.0, rel=1e-12)
+    assert float(got[0, 1]) == pytest.approx(-4.0, rel=1e-12)
+    assert float(got[0, 2]) == pytest.approx(0.0, abs=1e-15)
+
+
+def test_orthogonal_face_has_no_nonorthogonal_correction() -> None:
+    """正交几何（``d̂ ∥ n``）上修正项必须**严格为零** —— 这保证既有正交算例不受影响。
+
+    用真实的 ``build_structured`` 网格比手搓更能说明问题：那是所有现有算例用的几何。
+    """
+    mesh = _mesh()
+    y = mesh.cells.center[:, 1]
+    zero = torch.zeros_like(y)
+    vel = torch.stack([1.76 * y, zero, zero], dim=1)
+    grad_face = _to_faces(cell_gradient(vel, mesh.faces, mesh.cells), mesh.faces, mesh.cells)
+
+    got = _face_normal_gradient(vel, mesh.faces, mesh.cells, grad_face=grad_face)
+    n_interior = mesh.faces.n_interior
+
+    # 内部面上 d̂ = n，法向梯度就是纯差商：Δu_x/Δy = 1.76
+    assert torch.allclose(
+        got[:n_interior, 0], torch.full((n_interior,), 1.76, dtype=got.dtype), atol=1e-12
+    )
+    # 无 ghost 时边界面必须是 0（无粘性边界通量）
+    assert torch.allclose(got[n_interior:], torch.zeros_like(got[n_interior:]), atol=0.0)

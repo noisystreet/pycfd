@@ -31,7 +31,7 @@ NS 相对 Euler 多出的**通量**（`DATA_MODEL` §6 的口径：沿 ``+n`` �
 
 注意这里的 ``gamma-1`` **不是**可选的：漏了它，导热项会偏大 ``(gamma-1)`` 倍（空气约 2.5 倍）。
 
-## 数值做法：面梯度插值 + 法向差商替换
+## 数值做法：面梯度插值 + 法向梯度（含非正交修正）
 
 单元梯度由 :func:`pycfd.solver.gradient.cell_gradient` 给出，再用与梯度模块**同一份**
 投影比权重搬到面中心；随后把面梯度里**沿法向的那一列/分量**替换成面法向差商
@@ -44,8 +44,11 @@ owner 值，闭合面积分只积到一半，线性场的梯度被压成 1/2（�
 
 已知局限（**明确记录，不静默**）：
 
-1. **非正交网格缺少非正交修正**。插值梯度在正交/笛卡尔网格上足够；歪斜网格上的标准做法
-   是「面法向差商 + 非正交修正项」，本实现只有前者等价物（插值），误差随歪斜角增大。
+1. **歪斜网格的修正依赖插值梯度的质量**。面法向梯度已按 Ferziger–Perić 分解成
+   「正交差商 + 非正交修正」，线性场在任意歪斜网格上精确（有测试）。但修正项里的
+   ``∇̄φ`` 来自 Green–Gauss，而 GG 本身在歪斜网格上不是严格二阶（见
+   `gradient.py` 的说明）—— 所以曲率大的解在强歪斜网格上仍会掉阶。要真正二阶需给
+   GG 本身加梯度修正或换 WLSQ。
 2. **边界面用 owner 单元梯度外推，且法向导数置零**。后果分两半：法向应力与法向热流为
    零，但**切向应力仍在**（均匀剪切场在竖直面上确实有 ``tau_yx``，那是对的）。真正缺的是
    壁面：no-slip 需要 ``bc/`` 提供速度为零的 ghost，使法向差商非零。现在把壁面当普通边界，
@@ -209,12 +212,20 @@ def viscous_flux(
     ghost_temperature = None if ghost is None else ghost.T.unsqueeze(1)
     grad_vel_face = _set_normal_derivative(
         grad_vel_face,
-        _normal_difference(prim.vel, faces, cells, ghost=ghost_velocity),
+        _face_normal_gradient(
+            prim.vel, faces, cells, grad_face=grad_vel_face, ghost=ghost_velocity
+        ),
         faces.normal,
     )
     grad_temperature_face = _set_normal_derivative(
         grad_temperature_face,
-        _normal_difference(prim.T.unsqueeze(1), faces, cells, ghost=ghost_temperature).squeeze(-1),
+        _face_normal_gradient(
+            prim.T.unsqueeze(1),
+            faces,
+            cells,
+            grad_face=grad_temperature_face,
+            ghost=ghost_temperature,
+        ).squeeze(-1),
         faces.normal,
     )
 
@@ -235,42 +246,99 @@ def viscous_flux(
     return flux
 
 
-def _normal_difference(
+def _face_normal_gradient(
     field: torch.Tensor,
     faces: Faces,
     cells: Cells,
     *,
+    grad_face: torch.Tensor,
     ghost: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """面法向差商 ``(phi_R - phi_L)/(Δ·n)``，与面数同序。
+    """面法向梯度 ``(grad phi · n)_f``，含**非正交修正**。
 
-    对线性场 ``phi`` 精确。边界面分两种：给了 ``ghost`` 时用 ghost 与 owner 的差商
-    （ghost 单元中心按面镜像，故法向距离是「面心到 owner 中心」的两倍）；不给时取 **0**，
-    即零梯度 ghost 语义（分子为零）。
+    分解（Ferziger–Perić）：把法向梯度拆成「两点正交贡献」+「切向（非正交）修正」。
+
+        grad(phi)·n = (phi_R - phi_L)/|d| · (n·d̂)  +  [∇̄phi - (∇̄phi·d̂)d̂]·n
+
+    ``d = x_R - x_L`` 是两侧中心连线，``d̂`` 是其单位向量，``∇̄phi`` 是面心插值梯度。
+
+    **为什么不能用「差商除以投影距离」**：``(phi_R-phi_L)/(d·n)`` 等价于假设 ``∇phi``
+    平行于 ``n``，于是把**切向**变化也记进了法向 —— 歪斜网格上高估 ``1/cos²θ`` 倍
+    （``cosθ = d̂·n``）。正交网格上 ``cosθ = 1``，两种写法完全相同。
+
+    两条性质（都有测试）：
+
+    1. ``d̂ ∥ n``（正交网格）时修正项恒为零，退化为纯差商 —— 与修正前的行为**一致**，
+       所以既有的正交算例不受影响。
+    2. 线性场在**任意歪斜**网格上都精确：代入 ``phi_R-phi_L = ∇phi·d`` 与
+       ``∇̄phi = ∇phi``，两项相消后恰为 ``∇phi·n``。
+
+    ``ghost`` 为 ``None`` 时只算内部面，边界面留 **0**（等价于零梯度 ghost，即无粘性
+    边界通量）—— 与 :func:`viscous_flux` 在无 ghost 时的语义一致。
+
+    ``field`` 是向量场（``(n_cells, 3)`` 的速度）时 ``grad_face`` 为 ``(n_faces, 3, 3)``，
+    逐分量处理；是标量场（``(n_cells, 1)`` 的温度）时为 ``(n_faces, 3)``。
     """
     n_interior = faces.n_interior
     flat = field.reshape(field.shape[0], -1)
-    out = torch.zeros((len(faces), flat.shape[1]), dtype=field.dtype, device=field.device)
-    if ghost is not None:
-        owner_boundary = faces.owner[n_interior:]
-        face_center = faces.center[n_interior:]
-        boundary_normal = faces.normal[n_interior:]
-        distance = 2.0 * ((face_center - cells.center[owner_boundary]) * boundary_normal).sum(
-            dim=-1
-        )
-        safe_distance = torch.where(distance.abs() > 0.0, distance, torch.ones_like(distance))
-        ghost_flat = ghost.reshape(ghost.shape[0], -1)
-        out[n_interior:] = (ghost_flat - flat[owner_boundary]) / safe_distance.unsqueeze(1)
+    out = torch.zeros((len(faces), *field.shape[1:]), dtype=field.dtype, device=field.device)
+
     if n_interior:
         owner = faces.owner[:n_interior]
         neighbor = faces.neighbor[:n_interior]
-        displacement = cells.center[neighbor] - cells.center[owner]
-        projection = (displacement * faces.normal[:n_interior]).sum(dim=-1)
-        # 投影为零意味着面法向与中心连线垂直（退化网格）：此时没有可用的法向距离，
-        # 退回「差商为零」而不是产生 inf。
-        safe = torch.where(projection.abs() > 0.0, projection, torch.ones_like(projection))
-        out[:n_interior] = (flat[neighbor] - flat[owner]) / safe.unsqueeze(1)
-    return out.reshape((-1, *field.shape[1:]))
+        out[:n_interior] = _normal_gradient_block(
+            flat[neighbor] - flat[owner],
+            cells.center[neighbor] - cells.center[owner],
+            grad_face[:n_interior],
+            faces.normal[:n_interior],
+        )
+
+    if ghost is not None:
+        owner_boundary = faces.owner[n_interior:]
+        # ghost 单元中心按面镜像：到 owner 中心的距离是「面心到 owner 中心」的两倍。
+        to_ghost = 2.0 * (faces.center[n_interior:] - cells.center[owner_boundary])
+        ghost_flat = ghost.reshape(ghost.shape[0], -1)
+        out[n_interior:] = _normal_gradient_block(
+            ghost_flat - flat[owner_boundary],
+            to_ghost,
+            grad_face[n_interior:],
+            faces.normal[n_interior:],
+        )
+
+    return out
+
+
+def _normal_gradient_block(
+    delta: torch.Tensor,
+    displacement: torch.Tensor,
+    grad_face: torch.Tensor,
+    normal: torch.Tensor,
+) -> torch.Tensor:
+    """一组面的 ``∇phi·n``：正交差商 + 非正交修正（见 :func:`_face_normal_gradient`）。"""
+    # 用 sqrt(sum(d^2)) 而不是 Tensor.norm：后者的类型存根在 basedpyright 下返回
+    # partially-unknown，会连带把下游全染成 Unknown。
+    length = torch.sqrt((displacement * displacement).sum(dim=-1))
+    # 零长度（退化几何）时没有可用方向：差商与修正都归零，而不是产生 inf/nan。
+    safe_length = torch.where(length > 0.0, length, torch.ones_like(length))
+    direction = displacement / safe_length.unsqueeze(-1)
+    projection = (normal * direction).sum(dim=-1)
+
+    # 正交贡献：(phi_R - phi_L)/|d| * (n·d̂)，沿分量维广播
+    orthogonal = delta / safe_length.unsqueeze(-1) * projection.unsqueeze(-1)
+
+    if grad_face.ndim == 2:
+        # 标量场：(n_faces, 3) → 单分量（保持 (n_faces, 1) 的尾形状，与 field 一致）
+        along = (grad_face * direction).sum(dim=-1)
+        corrected = grad_face - along.unsqueeze(-1) * direction
+        return orthogonal + (corrected * normal).sum(dim=-1).unsqueeze(-1)
+
+    # 向量场：(n_faces, 3, 3)，[a, b] = ∂phi_b/∂x_a，逐分量做同一件事。
+    # direction 必须沿**方向维**（dim=1）广播：用 unsqueeze(-1) 得到 (nf,3,1)，
+    # 这样 [a, b] 处取的是 d̂_a；写成 unsqueeze(1) 会取成 d̂_b，把"沿 d̂ 的导数"
+    # 错算成"对第 b 个分量的方向"，正交网格上都会冒出非零修正项。
+    along = (grad_face * direction.unsqueeze(-1)).sum(dim=1)
+    corrected = grad_face - along.unsqueeze(1) * direction.unsqueeze(-1)
+    return orthogonal + (corrected * normal.unsqueeze(-1)).sum(dim=1)
 
 
 def _set_normal_derivative(
