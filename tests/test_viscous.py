@@ -347,3 +347,24 @@ def test_orthogonal_face_has_no_nonorthogonal_correction() -> None:
     )
     # 无 ghost 时边界面必须是 0（无粘性边界通量）
     assert torch.allclose(got[n_interior:], torch.zeros_like(got[n_interior:]), atol=0.0)
+
+
+def test_viscous_flux_supports_lsq_gradient() -> None:
+    """``gradient_method="lsq"`` 路径必须能跑通。
+
+    在此之前只测试过默认的 ``green_gauss``。WLSQ 早已实现（``gradient.lsq_gradient``，
+    对线性场精确、秩亏时回退 GG），但没有任何测试保证**粘性通量**这条路径接上了它 ——
+    配置 ``[numerics].gradient = "lsq"`` 会通过 ``ViscousOperator.gradient_method``
+    一路传到这里。
+
+    线性场上 GG 与 LSQ 都对法向梯度精确，所以两者结果应当一致；这条断言同时说明
+    「换算子不该改变已经精确的量」。
+    """
+    mesh = _mesh()
+    prim = _field(mesh, slope=1.3, temperature_slope=1.0)
+    model = _model()
+
+    by_green_gauss = viscous_flux(prim, mesh.faces, mesh.cells, model)
+    by_lsq = viscous_flux(prim, mesh.faces, mesh.cells, model, gradient_method="lsq")
+
+    assert torch.allclose(by_lsq, by_green_gauss, rtol=1e-9, atol=1e-12)

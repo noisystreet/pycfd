@@ -30,8 +30,14 @@
 广播（取 `d̂_b`）而不是方向维（取 `d̂_a`）。后果是正交网格上修正项不为零、Couette 应力
 直接变成 2 倍。测试第一次跑就抓到了；已改成 `unsqueeze(-1)` 并把这条写进注释。
 
-**仍存的限制**（已记入模块文档）：修正项里的 `∇̄φ` 来自 Green–Gauss，而 GG 在歪斜网格上
-本身不是严格二阶 —— 强歪斜 + 大曲率仍会掉阶。要真正二阶需改 GG（梯度修正或 WLSQ）。
+**仍存的限制**（已记入模块文档）：修正项里的 `∇̄φ` 来自 `cell_gradient`，默认 Green–Gauss，
+而 GG 在歪斜网格上不是严格二阶。
+
+> **订正**：这段初稿写的是「要真正二阶需换 WLSQ」—— 不准确。WLSQ 早已实现
+> （`gradient.lsq_gradient`，非结构算例配 `[numerics].gradient = "lsq"` 即可，经
+> `ViscousOperator.gradient_method` 传到粘性通量）。缺的不是算法，而是**没有测试保证
+> 这条路径接上了它**（+1 条 `test_viscous_flux_supports_lsq_gradient`），以及
+> CASE_FORMAT §9.1 只说了 `gradient` 影响重构、没说它也影响粘性通量（已补）。
 
 just ci 全绿 356 passed（+3）。
 
