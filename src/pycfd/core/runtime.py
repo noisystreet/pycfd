@@ -98,7 +98,13 @@ class Runtime:
             位于 ``self.device``、dtype 按上述规则确定、C 连续的新张量。
         """
         source = torch.as_tensor(data)
-        return source.to(dtype=self._resolve_dtype(source, dtype), device=self.device).contiguous()
+        target = self._resolve_dtype(source, dtype)
+        if not isinstance(data, torch.Tensor):
+            # as_tensor 对 list / Python float 按 torch 默认 dtype（float32）推断，
+            # 再 .to(float64) 精度已经永久丢失：0.7071067811865475 → 0.7071067690849304。
+            # 因此对非张量输入直接用目标 dtype 构造，不让它先过一趟 f32。
+            source = torch.as_tensor(data, dtype=target)
+        return source.to(dtype=target, device=self.device).contiguous()
 
     def _resolve_dtype(self, source: torch.Tensor, dtype: torch.dtype | None) -> torch.dtype:
         """按契约推导目标 dtype（见 ``tensor`` 的说明）。"""
