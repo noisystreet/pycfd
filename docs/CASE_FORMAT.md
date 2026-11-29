@@ -94,13 +94,27 @@ hexahedron / tetra / wedge / pyramid 混合单元）；`case/` 侧的接线与�
 
 | 键 | 类型 | 默认 | 约束 |
 |----|------|------|------|
-| `model` | str | 必填 | `"euler"`（M1） / `"navier_stokes"`（M3+） |
+| `model` | str | 必填 | `"euler"`；`"navier_stokes"` 已可解析但**尚未实现**（面粘性通量待落地） |
 | `gamma` | float | `1.4` | `> 1.0` |
 | `gas_constant` | float | `287.0` | `> 0`，单位 J/(kg·K) |
-| `mu` | float | — | 动力粘度 Pa·s；`navier_stokes` 必填 |
+| `reynolds` | float | — | `> 0`；**只对 `navier_stokes`**。Euler 下给出即报错 |
+| `sutherland` | float | `110.4` | `> 0`，单位 K；**只对 `navier_stokes`**。空气默认值 |
 | `prandtl` | float | `0.72` | `> 0`；粘性流动使用 |
 
 **不提供**「空气/水」之类预设名。物性一律显式写数值——预设会隐藏单位与量级假设。
+
+**没有 `mu`（动力粘度，Pa·s）**，这是刻意的：`reynolds` 已经唯一确定它。
+`Re = rho_∞ a_∞ L_ref / mu_ref` 且 `L_ref ≡ 1`，所以 `mu_ref = rho_∞ a_∞ / Re`；而
+Sutherland 又要求 `mu_ref = mu(T_∞)`。两者必须相等，因此**给 `Re` 等价于反推 `mu_suth`**。
+同时给 `Re` 与 Pa·s 的 `mu` 是超定，会静默二选一 —— 那正是本仓反对的「配了不生效」，
+所以只留 `Re`。
+
+`reynolds` / `sutherland` 只对 `navier_stokes` 生效；`model = "euler"` 时显式给出会直接
+报错（`sutherland` 的空气默认值已内置，无需也不会被写进 Euler 算例）。
+
+粘性模型本身见 [solver/viscosity.py](../src/pycfd/solver/viscosity.py) 的模块文档：
+归一化后 `mû(T̂) = T̂^{3/2}(1 + S*)/(T̂ + S*)`，其中 `S* = S / T_ref`，`mu_suth` 与
+`T_suth` 都被消掉 —— 所以算例不需要填 Pa·s，也不需要指定「在哪个温度定义 mu_suth」。
 
 ### 5.2 `[freestream]` —— 来流状态（决定是否归一化）
 
@@ -112,11 +126,20 @@ hexahedron / tetra / wedge / pyramid 混合单元）；`case/` 侧的接线与�
 
 **这一段是「算例数值是否有量纲」的开关**（见 [adr/0003](adr/0003-nondimensional-formulation.md) §2.4）：
 
-- **给了 `[freestream]`**：其余所有物理量（初场、边界条件的 `rho`/`u`/`p`、`t_end`）
-  按 **SI 有量纲**读入，`case/` 用本段推出的参考量归一化后再交给 `solver/`
-  （`L_ref = 1`、`U_ref = a_∞`、`p_ref = γ·p_∞`）。日志必须打印完整参考量。
-- **没给 `[freestream]`**：算例数值**已经是无量纲值**，`case/` 不做任何缩放。
-  以无量纲形式定义的经典算例（Sod 激波管等）走这条分支。
+- **给了 `[freestream]`**：`case/` 推出参考量（`L_ref = 1`、`U_ref = a_∞`、
+  `p_ref = γ·p_∞`、`T_ref = T_∞`）存入 `case.scales`，日志打印完整参考量，并由
+  `T_ref` 供 Sutherland 计算 `S*`。
+- **没给 `[freestream]`**：`case.scales = None`，`case/` 不做任何缩放。以无量纲形式
+  定义的经典算例（Sod 激波管等）走这条分支。
+
+> **⚠️ 输入换算尚未实现。** 上面「按 SI 有量纲读入并归一化」是**目标形态**，当前
+> `build_initial` / `build_boundary_regions` 仍**直接使用算例里写的数值**，不会除以参考量。
+> 也就是说，给了 `[freestream]` 的算例，`[initial]` / `[boundary.*]` 里的 `rho`/`u`/`p`
+> 仍必须写成**无量纲值**；参考量目前只用于日志摘要与 `T_ref`（Sutherland 用）。
+> 这一步的落地随粘性通量一起做，届时本节会去掉本告警。
+>
+> `load_case` 已对参考量做**自洽性断言**（`T*_∞ = rho*_∞ = u*_∞ = 1`、
+> `p*_∞ = R* = 1/γ`），防的是参考量推导本身被改错，**不是**输入换算。
 
 因此 `sod.toml` **不需要** `[freestream]`：它的 `rho=1.0 / p=1.0 / t_end=0.2` 本身就是
 标准无量纲初值；而 `channel2d.toml` 这类物理尺度明确的算例必须给。

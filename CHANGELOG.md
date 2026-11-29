@@ -7,6 +7,38 @@
 
 ## [Unreleased]
 
+### Changed（`[physics]`：`mu` → `reynolds` + `sutherland`）
+
+物性字段按「只留一个自由度」重排，并给 `[freestream]` 的参考量补上自洽性断言。
+
+**`mu`（Pa·s）被移除。** 它和 `reynolds` 会互相超定：`Re = rho_∞ a_∞ L_ref/mu_ref`
+（`L_ref ≡ 1`）已经定死 `mu_ref`，Sutherland 又要求 `mu_ref = mu(T_∞)`，同时给两者只能
+静默二选一。现在只留：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `reynolds` | — | `> 0`；**只对 `navier_stokes`** |
+| `sutherland` | `110.4` | K；空气默认值，**只对 `navier_stokes`** |
+
+`reynolds` / `sutherland` 在 `model = "euler"` 时**显式给出即报错**（`sutherland` 的默认值
+已内置，写进 Euler 算例只会误导）。这两个字段目前**不可用**：`navier_stokes` 仍被
+`_require_implemented` 拒绝，直到面粘性通量落地。错误信息的顺序也调过 —— 先报
+「`reynolds` 必须 > 0」这类输入错误，再报「尚未实现」，避免用户以为是自己填错了数。
+
+**参考量自洽性断言**（`case/parse.py` 的 `_check_reference_scales`）：给了 `[freestream]`
+时校验 `T*_∞ = rho*_∞ = u*_∞ = 1`、`p*_∞ = R* = 1/γ`。这几条由 `from_freestream` 的定义
+推出、数学上恒成立，写成断言纯粹是为了挡住未来改动（把 `T_ref` 改成 `T_suth`、或把
+`p_ref` 改成 `rho U²/2` 会立刻失败，而不是等物理量静默错位几个量级）。
+
+**文档修正**：CASE_FORMAT §5.2 原先声称「给了 `[freestream]` 就按 SI 读入并归一化」，但
+`build_initial` 实际并不换算 —— 这是文档超前于实现。现在该节明确标注「输入换算尚未实现，
+算例数值仍必须是无量纲值」，并说明参考量目前的两个用途（日志摘要、Sutherland 的 `T_ref`）。
+
+**测试**（`tests/test_case_physics.py`，8 条）：无 `[freestream]` 时 `scales is None`；
+参考量五条自洽断言；`mach` 只映射到来流速度（`u* = mach`）而不进参考量；Euler 下
+`reynolds` / `sutherland` 报错；`sutherland` 默认值等于 `SUTHERLAND_AIR`；
+`navier_stokes` 仍被拒；`reynolds` 正性校验先于「尚未实现」。
+
 ### Added（无量纲 Sutherland 粘性模型）
 
 粘性通量的第一块：`solver/viscosity.py` 的 `Sutherland`。**不接线**（`model` 仍只允许

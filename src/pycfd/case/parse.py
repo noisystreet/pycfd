@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import math
 import tomllib
 from pathlib import Path
 from typing import Any, NoReturn
@@ -31,7 +32,9 @@ from pycfd.case.schema import (
     TimeConfig,
 )
 from pycfd.core.errors import CaseError
+from pycfd.core.scaling import ReferenceScales
 from pycfd.mesh.boundary import BoundaryKind
+from pycfd.solver.viscosity import SUTHERLAND_AIR
 
 _SCHEMA_VERSION = 1
 
@@ -56,7 +59,7 @@ _MESH_STRUCTURED_KEYS = frozenset(
     {"kind", "dim", "nx", "ny", "nz", "x_min", "x_max", "y_min", "y_max", "z_min", "z_max"}
 )
 _MESH_FILE_KEYS = frozenset({"kind", "path", "format", "scale"})
-_PHYSICS_KEYS = frozenset({"model", "gamma", "gas_constant", "mu", "prandtl"})
+_PHYSICS_KEYS = frozenset({"model", "gamma", "gas_constant", "reynolds", "sutherland", "prandtl"})
 _FREESTREAM_KEYS = frozenset({"mach", "pressure", "temperature"})
 _INITIAL_KEYS = frozenset({"kind", "state", "split", "left", "right", "path"})
 _STATE_KEYS = frozenset({"rho", "u", "v", "w", "p"})
@@ -275,18 +278,29 @@ def _parse_physics(raw: dict[str, Any], source: Path) -> PhysicsConfig:
     model = _choice(
         _get_str(raw, "model", where, source), ("euler", "navier_stokes"), "model", where, source
     )
-    _require_implemented(model, "model", where, source)
     gamma = _get_float(raw, "gamma", where, source, 1.4)
     if not gamma > 1.0:
         _fail(source, where, f"gamma 必须 > 1.0，收到 {gamma!r}")
     gas_constant = _positive(
         _get_float(raw, "gas_constant", where, source, 287.0), "gas_constant", where, source
     )
+    reynolds = _get_optional_float(raw, "reynolds", where, source)
+    if reynolds is not None and not reynolds > 0.0:
+        _fail(source, where, f"reynolds 必须 > 0，收到 {reynolds!r}")
+    # 放在字段解析**之后**：先把「reynolds 写成 -1」这类输入错误报清楚，再报
+    # 「navier_stokes 尚未实现」。反过来会让用户以为填错了数，其实是功能没落地。
+    _require_implemented(model, "model", where, source)
     return PhysicsConfig(
         model=model,
         gamma=gamma,
         gas_constant=gas_constant,
-        mu=_get_optional_float(raw, "mu", where, source),
+        reynolds=reynolds,
+        sutherland=_positive(
+            _get_float(raw, "sutherland", where, source, SUTHERLAND_AIR),
+            "sutherland",
+            where,
+            source,
+        ),
         prandtl=_positive(
             _get_float(raw, "prandtl", where, source, 0.72), "prandtl", where, source
         ),
@@ -303,6 +317,83 @@ def _parse_freestream(raw: dict[str, Any], source: Path) -> FreestreamConfig:
             _get_float(raw, "temperature", where, source), "temperature", where, source
         ),
     )
+
+
+def _check_viscous_fields(
+    physics: PhysicsConfig, raw_physics: dict[str, Any], source: Path
+) -> None:
+    """``reynolds`` / ``sutherland`` 只对粘性（``navier_stokes``）生效。
+
+    Euler 下显式给出等于「配了不生效」—— 按本仓一贯做法拒绝，而不是让用户以为自己
+    开了粘性。``navier_stokes`` 本身仍被 :func:`_require_implemented` 拦住，所以这里
+    只看 Euler 分支。
+    """
+    if physics.model != "euler":
+        return
+    if physics.reynolds is not None:
+        _fail(
+            source,
+            "physics",
+            'reynolds 只对 model = "navier_stokes" 生效（当前 "euler"）；删掉这一行即可',
+        )
+    if "sutherland" in raw_physics:
+        _fail(
+            source,
+            "physics",
+            'sutherland 只对 model = "navier_stokes" 生效（当前 "euler"）；'
+            "空气默认值 110.4 K 已内置，无需显式写",
+        )
+
+
+def _build_scales(
+    freestream: FreestreamConfig | None, physics: PhysicsConfig, source: Path
+) -> ReferenceScales | None:
+    """由 ``[freestream]`` 推导参考量（派生量）并做自洽性断言。
+
+    ``T_ref`` 只能是 ``T_∞``，否则 ``R* = R T_ref/U_ref²`` 不再是 ``1/gamma``。
+    没有 ``[freestream]`` 的算例（Sod 等）数值本身已是无量纲值，返回 ``None``。
+    """
+    if freestream is None:
+        return None
+    scales = ReferenceScales.from_freestream(
+        pressure=freestream.pressure,
+        temperature=freestream.temperature,
+        gamma=physics.gamma,
+        gas_constant=physics.gas_constant,
+    )
+    _check_reference_scales(scales, physics, freestream, source)
+    return scales
+
+
+def _check_reference_scales(
+    scales: ReferenceScales, physics: PhysicsConfig, freestream: FreestreamConfig, source: Path
+) -> None:
+    """参考量自洽性：来流归一化后必须是 T* = rho* = u* = 1、p* = 1/gamma、R* = 1/gamma。
+
+    这五条在数学上由 :meth:`ReferenceScales.from_freestream` 的定义推出，写成断言是为了
+    **挡住未来的改动**：谁把 ``T_ref`` 改成 ``T_suth``、或把 ``p_ref`` 改成
+    ``rho U^2 / 2``，这里立刻炸，而不是等物理量静默错位几个量级才发现。
+
+    注意它校验的是「参考量内部自洽」，**不是**「算例输入已被换算」—— 后者（把算例里写的
+    有量纲 ``rho``/``p`` 除以参考量）尚未实现，见 CASE_FORMAT §5.2 的说明。
+    """
+    rho_inf = freestream.pressure / (physics.gas_constant * freestream.temperature)
+    expected_pressure = 1.0 / physics.gamma
+    checks = (
+        ("T*_inf", scales.to_nondimensional_temperature(freestream.temperature), 1.0),
+        ("rho*_inf", scales.to_nondimensional_density(rho_inf), 1.0),
+        ("u*_inf", scales.to_nondimensional_velocity(scales.velocity), 1.0),
+        ("p*_inf", scales.to_nondimensional_pressure(freestream.pressure), expected_pressure),
+        ("R*", scales.nondimensional_gas_constant, expected_pressure),
+    )
+    for name, got, expected in checks:
+        if not math.isclose(got, expected, rel_tol=1e-12):
+            _fail(
+                source,
+                "freestream",
+                f"参考量自洽性被破坏：{name} = {got!r}，应为 {expected!r}"
+                "（ADR 0003 要求 T_ref = T_inf、p_ref = gamma*p_inf、R* = 1/gamma）",
+            )
 
 
 def _parse_initial(raw: dict[str, Any], source: Path) -> InitialConfig:
@@ -539,6 +630,8 @@ def load_case(path: str | Path) -> Case:
     numerics_raw = section("numerics")
     numerics = _parse_numerics(numerics_raw, source)
     mesh_config = _parse_mesh(section("mesh"), source)
+    physics_config = _parse_physics(section("physics"), source)
+    freestream = _parse_freestream(section("freestream"), source) if "freestream" in raw else None
     # MUSCL 的单调性保证只在 SSP 时间推进下成立：经典 RK4 非 SSP，会在下一步
     # 引入新极值，把限制器压住的振荡放回来。在配置层拦住，而不是等结果看着不对。
     if numerics.reconstruction == "muscl" and time_config.scheme != "ssp_rk3":
@@ -559,18 +652,19 @@ def load_case(path: str | Path) -> Case:
             "要么删掉这一行，要么改用文件网格",
         )
 
+    _check_viscous_fields(physics_config, section("physics"), source)
+
     return Case(
         name=name,
         source=source,
         compute=_parse_compute(section("compute"), source),
         mesh=mesh_config,
-        physics=_parse_physics(section("physics"), source),
+        physics=physics_config,
         initial=_parse_initial(section("initial"), source),
         boundaries=_parse_boundaries(section("boundary"), source),
         time=time_config,
         numerics=numerics,
         output=_parse_output(section("output"), name, source),
-        freestream=(
-            _parse_freestream(section("freestream"), source) if "freestream" in raw else None
-        ),
+        freestream=freestream,
+        scales=_build_scales(freestream, physics_config, source),
     )

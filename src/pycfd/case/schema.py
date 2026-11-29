@@ -12,7 +12,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from pycfd.core.scaling import ReferenceScales
 from pycfd.mesh.boundary import BoundaryKind
+from pycfd.solver.viscosity import SUTHERLAND_AIR
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,12 +46,29 @@ class MeshConfig:
 
 @dataclass(frozen=True, slots=True)
 class PhysicsConfig:
-    """``[physics]`` —— 物性与 EOS。"""
+    """``[physics]`` —— 物性与 EOS。
+
+    Attributes:
+        model: ``"euler"`` / ``"navier_stokes"``。
+        gamma: 比热比。
+        gas_constant: 有量纲气体常数 ``R``，J/(kg·K)。
+        reynolds: 雷诺数 ``Re = rho_∞ a_∞ L_ref / mu_ref``（``L_ref ≡ 1``）。**只对
+            ``navier_stokes`` 有意义**；它已唯一确定 ``mu_ref``，所以算例**不再**填
+            Pa·s 的 ``mu``（超定会静默二选一）。
+        sutherland: 有量纲 Sutherland 常数 ``S``，K。归一化后 ``S* = S / T_ref``，
+            ``T_ref = T_∞`` 由 ``[freestream]`` 给出。
+        prandtl: 普朗特数，粘性流动使用。
+
+    Note:
+        ``mu`` 字段已在 M2 移除：``reynolds`` 与 ``mu`` 只能二选一（见
+        :mod:`pycfd.solver.viscosity` 模块文档末节）。
+    """
 
     model: str = "euler"
     gamma: float = 1.4
     gas_constant: float = 287.0
-    mu: float | None = None
+    reynolds: float | None = None
+    sutherland: float = SUTHERLAND_AIR
     prandtl: float = 0.72
 
 
@@ -157,6 +176,14 @@ class Case:
         name: 算例名，仅用于日志与输出目录命名。
         source: 算例文件路径，用于报错定位与相对路径解析。
         freestream: ``None`` 表示算例数值**已经是无量纲值**（Sod 等经典算例）。
+        scales: 由 ``[freestream]`` 推出的无量纲参考量；``freestream`` 为空时同为
+            ``None``。它是**派生量**：``T_ref`` 只能是 ``T_∞``（ADR 0003 要求
+            ``R* = 1/gamma``），所以算例不单独声明参考量。
+
+    Note:
+        ``scales`` 目前只用于（a）打印参考量摘要、（b）给 Sutherland 提供 ``T_ref``
+        （``S* = S/T_ref``）。**``build_initial`` 仍直接使用算例里写的数值** —— 即
+        「给了 ``[freestream]`` 也不做输入换算」，那一步尚未实现。
     """
 
     name: str
@@ -170,3 +197,4 @@ class Case:
     numerics: NumericsConfig
     output: OutputConfig
     freestream: FreestreamConfig | None = None
+    scales: ReferenceScales | None = None

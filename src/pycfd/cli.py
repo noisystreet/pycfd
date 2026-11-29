@@ -314,6 +314,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     field_line = _write_outputs(case, mesh, final, report, frames)
 
     print(f"算例        {case.name}（{case.source}）")
+    # ADR 0003 §3.2：参考量由物性推出，改动 [freestream] 会隐式改变所有无量纲参数的
+    # 解释，不打日志就无法核对。没有 [freestream] 的算例数值本身已是无量纲值，不打印。
+    if case.scales is not None:
+        print(f"            {case.scales.summary()}")
     shape_text = f"shape={mesh.shape} / " if isinstance(mesh, StructuredMesh) else ""
     print(f"网格        {shape_text}{len(mesh.cells)} 单元 / {len(mesh.faces)} 面")
     print(f"推进        {report.steps} 步，t = {report.time:.6g} / {t_end:.6g}")
