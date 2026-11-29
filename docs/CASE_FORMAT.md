@@ -25,6 +25,7 @@ name = "sod"                      # 可选，仅用于日志与输出目录命�
 [compute]                         # 精度与设备
 [mesh]                            # 网格来源与几何
 [physics]                         # 物性与 EOS
+[freestream]                      # 来流状态（可选；给了才做无量纲归一化）
 [initial]                         # 初场
 [boundary.<patch_name>]           # 每个边界面组一段
 [time]                            # 时间推进
@@ -80,7 +81,9 @@ dtype  = "float64"  # f32 为加速档，残差收敛性需自行确认
 `cgns` 的**读取**已在 `mesh/loaders.py` 实现（HDF5 与 ADF 容器、结构化与非结构网格、
 hexahedron / tetra / wedge / pyramid 混合单元）；`case/` 侧的接线与校验尚未实现。
 
-## 5. `[physics]` —— 物性
+## 5. `[physics]` / `[freestream]` —— 物性与来流
+
+### 5.1 `[physics]` —— 物性
 
 | 键 | 类型 | 默认 | 约束 |
 |----|------|------|------|
@@ -91,6 +94,25 @@ hexahedron / tetra / wedge / pyramid 混合单元）；`case/` 侧的接线与�
 | `prandtl` | float | `0.72` | `> 0`；粘性流动使用 |
 
 **不提供**「空气/水」之类预设名。物性一律显式写数值——预设会隐藏单位与量级假设。
+
+### 5.2 `[freestream]` —— 来流状态（决定是否归一化）
+
+| 键 | 类型 | 默认 | 约束 | 说明 |
+|----|------|------|------|------|
+| `mach` | float | 必填 | `> 0` | 来流马赫数 |
+| `pressure` | float | 必填 | `> 0` | 来流静压，Pa |
+| `temperature` | float | 必填 | `> 0` | 来流静温，K |
+
+**这一段是「算例数值是否有量纲」的开关**（见 [adr/0003](adr/0003-nondimensional-formulation.md) §2.4）：
+
+- **给了 `[freestream]`**：其余所有物理量（初场、边界条件的 `rho`/`u`/`p`、`t_end`）
+  按 **SI 有量纲**读入，`case/` 用本段推出的参考量归一化后再交给 `solver/`
+  （`L_ref = 1`、`U_ref = a_∞`、`p_ref = γ·p_∞`）。日志必须打印完整参考量。
+- **没给 `[freestream]`**：算例数值**已经是无量纲值**，`case/` 不做任何缩放。
+  以无量纲形式定义的经典算例（Sod 激波管等）走这条分支。
+
+因此 `sod.toml` **不需要** `[freestream]`：它的 `rho=1.0 / p=1.0 / t_end=0.2` 本身就是
+标准无量纲初值；而 `channel2d.toml` 这类物理尺度明确的算例必须给。
 
 ## 6. `[initial]` —— 初场
 
@@ -343,6 +365,8 @@ format = "vts"
 | 10 | 网格 patch 名与 `[boundary.*]` 双向一致 | `CaseError`（列出缺失与多余） |
 | 11 | `periodic.pair` 互相指向对方 | `CaseError` |
 | 12 | `format` 与网格维度匹配 | 日志警告 |
+| 13 | `[freestream]` 存在时 `mach` / `pressure` / `temperature` 三键齐全且均 `> 0` | `CaseError` |
+| 14 | 给了 `[freestream]` 时，参考量可正常导出（`gamma > 1`、`gas_constant > 0`） | `CaseError` |
 
 **错误信息要求**：必须包含 `文件:行号`（`tomllib` 提供行号）、键路径（如 `time.cfl`）、非法值与合法范围。**禁止**只报「配置无效」。
 
