@@ -1,0 +1,79 @@
+"""残差装配（无量纲，一阶）。
+
+按 `DATA_MODEL` §6 的约定：
+
+.. math::
+
+    \\frac{dU_i}{dt} = -\\frac{1}{V_i}\\sum_{f\\in\\mathrm{faces}(i)} (F\\cdot n)_f A_f
+
+符号：``owner`` 得 ``+F·n·A``、``neighbor`` 得 ``-F·n·A``；最后整体取负、再除体积。
+
+`DATA_MODEL` §6 列的三个易错点分别由本实现的三处结构保证：
+
+1. **边界面掩码** —— 内部面与边界面**分段**处理（靠 §4.1「内部面在前」的排序），
+   不对 ``neighbor`` 做 `index_add_`，因此不存在 ``-1`` 落到末单元的问题。
+2. **符号** —— ``owner`` 加、``neighbor`` 减，``dudt`` 最后统一取负。
+3. **除体积的位置** —— 先散射、后除体积。反过来会为 ``owner`` / ``neighbor`` 各算
+   一次除法，失去单次 `index_add_` 的收益。
+"""
+
+from __future__ import annotations
+
+import torch
+
+from pycfd.mesh.topology import Faces
+from pycfd.solver.flux.hllc import face_states, hllc_flux
+from pycfd.solver.state import Conserved, Residual
+
+
+def assemble(conserved: Conserved, faces: Faces, *, gamma: float) -> Residual:
+    """由守恒量与面拓扑装配残差 ``dU/dt``。
+
+    Args:
+        conserved: 当前守恒量（无量纲）。
+        faces: 面拓扑，须满足「内部面在前」（DATA_MODEL §4.1）。
+        gamma: 比热比。
+
+    Returns:
+        :class:`Residual`，与 ``conserved.q`` 同 device/dtype。
+
+    Note:
+        边界条件目前是**零梯度**（外部状态取 owner 的拷贝），即透射边界。
+        对 Sod 这类波尚未抵达边界的算例足够；反射 / 入流等条件待 `solver/bc.py`
+        落地后替换这里的 ghost 构造，装配逻辑本身不变。
+    """
+    q = conserved.q
+    n_interior = faces.n_interior
+    n_faces = len(faces)
+    acc = torch.zeros_like(q)
+
+    if n_interior:
+        owner = faces.owner[:n_interior]
+        neighbor = faces.neighbor[:n_interior]
+        q_left, q_right = face_states(q, owner, neighbor)
+        flux = hllc_flux(
+            q_left,
+            q_right,
+            faces.normal[:n_interior],
+            faces.area[:n_interior],
+            gamma=gamma,
+        )
+        acc.index_add_(0, owner, flux)
+        acc.index_add_(0, neighbor, -flux)
+
+    if n_faces > n_interior:
+        owner_boundary = faces.owner[n_interior:]
+        # 零梯度：外部状态就是 owner 自己。静止均匀流下两侧 p·n 在闭合面积分里
+        # 恰好抵消，因此不会凭空给流场加力（这一条由单测钉住）。
+        q_ghost = q[owner_boundary]
+        flux_boundary = hllc_flux(
+            q_ghost,
+            q_ghost,
+            faces.normal[n_interior:],
+            faces.area[n_interior:],
+            gamma=gamma,
+        )
+        acc.index_add_(0, owner_boundary, flux_boundary)
+
+    dudt = -acc / conserved.volume.unsqueeze(1)
+    return Residual(dudt=dudt)
