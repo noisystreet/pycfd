@@ -68,7 +68,10 @@ $$
 
 ### 2.4 无量纲化
 
-M1–M4 **不启用无量纲化**。全部按 SI 有量纲计算，理由见 [DATA_MODEL.md](../DATA_MODEL.md) §2。
+求解器内部**一律无量纲**，有量纲只出现在 `case/` 输入与 `postprocess/` 输出两个边界。
+参考量由 `[freestream]` 自动推出（`U_ref = a_inf`、`p_ref = gamma * p_inf`、`R* = 1/gamma`），
+约定与 `asimu` 一致；详见 [DATA_MODEL.md](../DATA_MODEL.md) §2 与
+[ADR 0003](../adr/0003-nondimensional-formulation.md)。
 
 ## 3. 理论条目索引
 

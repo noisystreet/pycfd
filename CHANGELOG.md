@@ -7,6 +7,22 @@
 
 ## [Unreleased]
 
+### Changed（破坏性：求解器内部改用无量纲量）
+
+- **引入无量纲化**（[ADR 0003](docs/adr/0003-nondimensional-formulation.md)）：推翻原先
+  「内部统一有量纲 SI、M1–M4 不启用无量纲化」的规定。`DATA_MODEL.md` §2 与
+  `theory/README.md` §2.4 已同步改写。
+  - **动因**：`CASE_FORMAT.md` 的 `sod.toml` 写的是 `rho=1.0 / p=1.0 / t_end=0.2` ——
+    这些是 Sod 的标准**无量纲**初值，而文档同时声称 SI，示例与契约互相矛盾
+    （按 SI 解释就成了「1 Pa 的激波管」，不对应任何标准算例）。
+  - **参考量约定对齐 `asimu`**：由 `[freestream]` 自动推出，`L_ref = 1`、`U_ref = a_inf`、
+    `T_ref = T_inf`、`p_ref = gamma * p_inf`、`t_ref = L_ref / U_ref`。
+  - 无量纲气体常数取 `R* = R * T_ref / U_ref^2 = 1/gamma`（与「来流 rho* = T* = 1、
+    p* = 1/gamma」自洽）。注：asimu 源码此处写的是 `U_ref^2 / T_ref`（与本式互为倒数），
+    代入它自己的 EOS 会得 `rho*_inf = 1/(gamma^2 R) != 1`，故本仓库取使 `rho* = 1` 的那个。
+  - **Sod 等以无量纲形式定义的算例不做缩放**（与 asimu 一致）：其经典初值已归一。
+  - 代价：每个容器须明确无量纲口径；算例必须给 `[freestream]` 才能构造参考量。
+
 ### Added（结构化网格生成器）
 
 - **`loaders.build_structured(shape, bounds, runtime)`**：均匀 1D / 2D / 3D 结构化网格。
