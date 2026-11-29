@@ -30,6 +30,7 @@ class BoundaryKind(StrEnum):
 
     WALL = "wall"
     WALL_NO_SLIP = "wall_no_slip"
+    SUPERSONIC_OUTLET = "supersonic_outlet"
     FARFIELD = "farfield"
     INLET = "inlet"
     OUTLET = "outlet"

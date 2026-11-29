@@ -17,6 +17,9 @@
   摩擦恒为零。等温壁（给 ``T_wall``）尚未实现。
 - ``inlet``：ghost 直接取给定状态。
 - ``outlet``：密度与速度零梯度外推，只把静压钉到给定值。
+- ``supersonic_outlet``：**纯零梯度**（ghost = owner 原样），不区分流入/流出。超声速
+  出流时全部特征都向外传，边界不该施加任何外部信息 —— ``farfield`` 在局部变亚声速时
+  会回落到"取远场状态"，那等于往流场里注入来流，超声速出口应当避免这一点。
 - ``farfield``：法向速度朝内（``u·n < 0``）视为入流，取远场状态；否则零梯度。
   这是**简化判断** —— 严格做法要按 1D Riemann 不变量区分声波方向，亚声速出口在
   强逆压梯度下会与严格解有偏差。M1 的算例（Sod、均匀来流）都用不到这个边界。
@@ -39,6 +42,7 @@ GhostStatesFn = Callable[[Conserved], torch.Tensor]
 _IMPLEMENTED_KINDS: tuple[str, ...] = (
     "wall",
     "wall_no_slip",
+    "supersonic_outlet",
     "symmetry",
     "inlet",
     "outlet",
@@ -236,6 +240,9 @@ def _ghost_for(
     normal: torch.Tensor,
 ) -> torch.Tensor:
     """按类型算一个 patch 的 ghost 状态。"""
+    if region.kind == "supersonic_outlet":
+        # 纯零梯度：不给任何入流回退，超声速出流时外部信息本就不该进来。
+        return conserved.q[owner]
     if region.kind == "wall_no_slip":
         return _no_slip(conserved, eos, owner, region.temperature)
     if region.kind in ("wall", "symmetry"):

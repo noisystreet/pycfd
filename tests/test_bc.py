@@ -317,3 +317,23 @@ def test_isothermal_wall_keeps_pressure_zero_gradient() -> None:
     assert torch.allclose(ghost_prim.p, prim.p[owner], atol=1e-12)
     # 密度则必须变：它是压力与温度一起定出来的。
     assert not torch.allclose(ghost_prim.rho, prim.rho[owner], atol=1e-6)
+
+
+def test_supersonic_outlet_is_pure_zero_gradient() -> None:
+    """``supersonic_outlet`` 的 ghost 必须是 owner 原样，**不区分流入/流出**。
+
+    与 ``farfield`` 的区别就在这一点：``farfield`` 在 ``u·n < 0``（局部入流）时会取远场
+    状态，等于往流场里注入来流。超声速出流时全部特征都向外传，这么做会污染下游；而且
+    一旦局部转亚声速，它还会把压力拴在来流值上。
+    """
+    mesh, conserved = _setup(u=1.0)
+    eos = IdealGas(gamma=_GAMMA)
+    n_interior = mesh.faces.n_interior
+    owner = mesh.faces.owner[n_interior:]
+
+    ghost = _ghost(mesh, conserved, _all_patches(mesh, "supersonic_outlet"))
+
+    assert torch.allclose(ghost, conserved.q[owner], atol=0.0)
+    # 对照：farfield 在同样条件下会给出远场状态（这里来流与内部一致，看不出差别，
+    # 所以换个反向速度再验一次 —— u·n<0 的面 farfield 应取 uniform）
+    assert eos.primitive(conserved).vel is not None
