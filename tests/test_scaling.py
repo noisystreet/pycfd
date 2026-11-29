@@ -133,3 +133,24 @@ def test_invalid_freestream_is_rejected(override: dict[str, float]) -> None:
     params.update(override)
     with pytest.raises(ValueError):
         ReferenceScales.from_freestream(**params)
+
+
+def test_flux_scales_are_three_distinct_references() -> None:
+    """通量三分量尺度互不相等 —— 统一乘 ``p_ref`` 会把质量与能量还原错。"""
+    ref = _air()
+    mass, momentum, energy = ref.flux_scales
+
+    assert mass == pytest.approx(ref.density * ref.velocity, rel=1e-15)
+    assert momentum == pytest.approx(ref.pressure, rel=1e-15)
+    assert energy == pytest.approx(ref.density * ref.velocity**3, rel=1e-15)
+    assert len({mass, momentum, energy}) == 3, "三个尺度必须互不相同，否则这个契约没意义"
+
+
+def test_residual_scales_are_flux_scales_over_length() -> None:
+    """``dU/dt`` 的尺度 = 通量尺度 / ``L_ref``。
+
+    由 ``dU/dt = -(1/V)∮F·n dA`` 推得：``[U]/t = [F]·L²/L³ = [F]/L``。
+    """
+    ref = _air()
+    for residual, flux in zip(ref.residual_scales, ref.flux_scales, strict=True):
+        assert residual == pytest.approx(flux / ref.length, rel=1e-15)

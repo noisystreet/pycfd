@@ -183,6 +183,44 @@ class ReferenceScales:
         """``E = E* * p_ref``。"""
         return value * self.energy_density
 
+    @property
+    def mass_flux_scale(self) -> float:
+        """质量通量 ``rho*u_n`` 的还原尺度 ``rho_ref * U_ref``。"""
+        return self.density * self.velocity
+
+    @property
+    def momentum_flux_scale(self) -> float:
+        """动量通量 ``rho*u_n*u + p*n`` 的还原尺度 ``rho_ref * U_ref^2 = p_ref``。"""
+        return self.pressure
+
+    @property
+    def energy_flux_scale(self) -> float:
+        """能量通量 ``(E+p)*u_n`` 的还原尺度 ``rho_ref * U_ref^3``。"""
+        return self.density * self.velocity * self.velocity * self.velocity
+
+    @property
+    def flux_scales(self) -> tuple[float, float, float]:
+        """``(质量, 动量, 能量)`` 三个通量还原尺度。
+
+        **三者互不相等，不能统一乘 ``p_ref``**。原因是 ``q`` 的分量本来就按不同
+        参考量归一（``rho`` 除 ``rho_ref``、动量除 ``rho_ref U_ref``、``E`` 除 ``p_ref``），
+        乘上无量纲速度后各自继承不同的尺度。还原通量/残差时必须逐分量取对应值。
+        """
+        return (self.mass_flux_scale, self.momentum_flux_scale, self.energy_flux_scale)
+
+    @property
+    def residual_scales(self) -> tuple[float, float, float]:
+        """``(质量, 动量, 能量)`` 三个残差 ``dU/dt`` 的还原尺度。
+
+        等于通量尺度除以 ``L_ref``：由 ``dU/dt = -(1/V)∮F·n dA`` 可知
+        ``[U]/t = [F]·L^2/L^3 = [F]/L``。
+        """
+        return (
+            self.mass_flux_scale / self.length,
+            self.momentum_flux_scale / self.length,
+            self.energy_flux_scale / self.length,
+        )
+
     def summary(self) -> str:
         """人类可读的参考量摘要，供 `case/` 在日志中打印。
 

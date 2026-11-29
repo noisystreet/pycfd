@@ -237,6 +237,20 @@ res = -acc / conserved.volume.unsqueeze(1)
 2. **符号**：`owner` 得 `+flux`、`neighbor` 得 `-flux`，最后整体取负、除体积。符号写反会得到「守恒但符号相反」的残差，显式推进表现为反向演化。
 3. **除体积的位置**：先散射后除体积。若先除体积，`owner` 与 `neighbor` 需要各自的体积，散射就退化成两次不同的向量操作，失去单次 `index_add_` 的收益。
 
+**无量纲口径下的通量 / 残差尺度**（ADR 0003）：`q` 的三个分量本来就按不同参考量归一
+（`rho` 除 `rho_ref`、动量除 `rho_ref·U_ref`、`E` 除 `p_ref`），乘上无量纲法向速度后各自
+继承不同尺度，因此**还原时不能统一乘 `p_ref`**：
+
+| 分量 | 有量纲单位 | 通量还原乘数 | 残差 `dU/dt` 还原乘数 |
+|------|------------|--------------|------------------------|
+| 质量 `rho·u_n` | kg/(m²·s) | `rho_ref·U_ref` | `rho_ref·U_ref/L_ref` |
+| 动量 `rho·u_n·u + p·n` | Pa = kg/(m·s²) | `rho_ref·U_ref² = p_ref` | `p_ref/L_ref` |
+| 能量 `(E+p)·u_n` | kg/s³ | `rho_ref·U_ref³` | `rho_ref·U_ref³/L_ref` |
+
+残差尺度是通量尺度除以 `L_ref` —— 由 `dU/dt = -(1/V)∮F·n dA` 可知
+`[U]/t = [F]·L²/L³ = [F]/L`。三者由 `core.ReferenceScales.flux_scales` 与
+`residual_scales` 提供，`tests/test_scaling.py` 钉住「三者互不相等」这一点。
+
 ## 7. dtype / device 策略（附实测）
 
 ### 7.1 实测数据
