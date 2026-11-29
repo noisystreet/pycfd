@@ -51,8 +51,11 @@ t_end        = 0.2
 residual_tol = 1e-10
 
 [numerics]
-flux           = "hllc"
-reconstruction = "first_order"
+flux = "hllc"
+# MUSCL + minmod：二阶空间重构。必须配 ssp_rk3（parse.py 校验），
+# 否则限制器压住的振荡会被非 SSP 的时间推进放回来。
+reconstruction = "muscl"
+limiter = "minmod"
 
 [output]
 dir    = "output/sod"

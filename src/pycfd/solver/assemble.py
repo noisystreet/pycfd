@@ -19,14 +19,28 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 
 from pycfd.mesh.topology import Faces
 from pycfd.solver.flux.hllc import face_states, hllc_flux
 from pycfd.solver.state import Conserved, Residual
 
+#: 高阶重构：给定当前守恒量，返回**内部面**的左右状态 ``(n_interior, 5)``。
+#:
+#: 只覆盖内部面是有意的：边界面固定零梯度，重构不改变这一点。把边界也塞进来会让
+#: 每个重构实现都必须重复一遍边界语义，而边界语义应当只有一处定义。
+FaceStatesFn = Callable[[Conserved], "tuple[torch.Tensor, torch.Tensor]"]
 
-def assemble(conserved: Conserved, faces: Faces, *, gamma: float) -> Residual:
+
+def assemble(
+    conserved: Conserved,
+    faces: Faces,
+    *,
+    gamma: float,
+    face_states_fn: FaceStatesFn | None = None,
+) -> Residual:
     """由守恒量与面拓扑装配残差 ``dU/dt``。
 
     Args:
@@ -50,7 +64,10 @@ def assemble(conserved: Conserved, faces: Faces, *, gamma: float) -> Residual:
     if n_interior:
         owner = faces.owner[:n_interior]
         neighbor = faces.neighbor[:n_interior]
-        q_left, q_right = face_states(q, owner, neighbor)
+        if face_states_fn is None:
+            q_left, q_right = face_states(q, owner, neighbor)
+        else:
+            q_left, q_right = face_states_fn(conserved)
         flux = hllc_flux(
             q_left,
             q_right,

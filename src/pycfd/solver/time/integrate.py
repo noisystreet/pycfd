@@ -15,7 +15,11 @@ from dataclasses import dataclass
 
 import torch
 
+from pycfd.mesh.structured import StructuredMesh
 from pycfd.mesh.topology import Faces
+from pycfd.solver.assemble import FaceStatesFn
+from pycfd.solver.limiters import resolve_limiter
+from pycfd.solver.reconstruct import muscl_face_states
 from pycfd.solver.state import Conserved, Residual
 from pycfd.solver.time.cfl import SCHEME_MAX_CFL, cfl_dt
 from pycfd.solver.time.rk4 import rk4_step
@@ -38,9 +42,12 @@ class IntegrateOptions:
     t_end: float
     max_steps: int | None = None
     residual_tol: float | None = None
-    #: 时间推进格式。默认 rk4；带强间断的算例（Sod 等）应显式给 ssp_rk3 ——
-    #: 它保持单调性，为将来上 MUSCL 限制器做准备。
+    #: 时间推进格式。默认 rk4；带强间断的算例（Sod 等）应显式给 ssp_rk3。
     scheme: str = "rk4"
+    #: 空间重构。``muscl`` 必须在 ``integrate`` 时传 ``mesh``（重构要用 shape）。
+    reconstruction: str = "first_order"
+    #: 限制器，仅 ``reconstruction = "muscl"`` 时生效。
+    limiter: str = "minmod"
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,10 +87,46 @@ def _resolve_stepper(scheme: str) -> _Stepper:
         raise ValueError(f"未知的时间格式 {scheme!r}；已实现：{sorted(steppers)}") from None
 
 
+def _build_face_states(
+    options: IntegrateOptions,
+    mesh: StructuredMesh | None,
+    faces: Faces,
+) -> FaceStatesFn | None:
+    """按 ``reconstruction`` 配置构造内部面重构函数。
+
+    ``first_order`` 返回 ``None``（``assemble`` 走原先的直接取值路径），其余一律要求
+    显式给出 ``mesh`` —— MUSCL 的逐轴差分要用 ``shape``，缺了它无法工作。未知取值直接
+    报错，不回退：静默降阶会让「换了格式但结果没变」看起来像格式无效。
+    """
+    if options.reconstruction == "first_order":
+        return None
+    if options.reconstruction != "muscl":
+        raise ValueError(
+            f"未知的重构格式 {options.reconstruction!r}；已实现：['first_order', 'muscl']"
+        )
+    if mesh is None:
+        raise ValueError(
+            "reconstruction = 'muscl' 需要 mesh（重构要用 shape）："
+            "调用 integrate(..., mesh=mesh)，或把 reconstruction 改回 first_order"
+        )
+
+    limiter = resolve_limiter(options.limiter)
+    grid = mesh
+    n_interior = faces.n_interior
+
+    def face_states_fn(conserved: Conserved) -> tuple[torch.Tensor, torch.Tensor]:
+        left, right = muscl_face_states(conserved, grid, faces, limiter=limiter)
+        return left[:n_interior], right[:n_interior]
+
+    return face_states_fn
+
+
 def integrate(
     conserved: Conserved,
     faces: Faces,
     options: IntegrateOptions,
+    *,
+    mesh: StructuredMesh | None = None,
 ) -> tuple[Conserved, IntegrationReport]:
     """推进到 ``options.t_end``。
 
@@ -102,6 +145,7 @@ def integrate(
     """
     stepper = _resolve_stepper(options.scheme)
     max_cfl = SCHEME_MAX_CFL[options.scheme]
+    face_states_fn = _build_face_states(options, mesh, faces)
 
     state = conserved
     t = 0.0
@@ -125,7 +169,9 @@ def integrate(
         if dt <= 0.0:
             break
 
-        state, residual = stepper(state, faces, gamma=options.gamma, dt=dt)
+        state, residual = stepper(
+            state, faces, gamma=options.gamma, dt=dt, face_states_fn=face_states_fn
+        )
         t += dt
         steps += 1
         current_rms = _rms(residual.dudt)

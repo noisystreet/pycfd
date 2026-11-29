@@ -24,7 +24,7 @@
 from __future__ import annotations
 
 from pycfd.mesh.topology import Faces
-from pycfd.solver.assemble import assemble
+from pycfd.solver.assemble import FaceStatesFn, assemble
 from pycfd.solver.state import Conserved, Residual
 
 
@@ -34,6 +34,7 @@ def ssp_rk3_step(
     *,
     gamma: float,
     dt: float,
+    face_states_fn: FaceStatesFn | None = None,
 ) -> tuple[Conserved, Residual]:
     """推进一个 SSP-RK3 步。
 
@@ -56,16 +57,16 @@ def ssp_rk3_step(
     volume = conserved.volume
     q0 = conserved.q
 
-    k1 = assemble(conserved, faces, gamma=gamma)
+    k1 = assemble(conserved, faces, gamma=gamma, face_states_fn=face_states_fn)
     stage1 = Conserved(q=q0 + dt * k1.dudt, volume=volume)
 
-    k2 = assemble(stage1, faces, gamma=gamma)
+    k2 = assemble(stage1, faces, gamma=gamma, face_states_fn=face_states_fn)
     stage2 = Conserved(
         q=0.75 * q0 + 0.25 * stage1.q + 0.25 * dt * k2.dudt,
         volume=volume,
     )
 
-    k3 = assemble(stage2, faces, gamma=gamma)
+    k3 = assemble(stage2, faces, gamma=gamma, face_states_fn=face_states_fn)
     # (1/3)u^n + (2/3)u^(2) + (2/3)dt·L(u^(2)) —— 同乘 3 再除，少两次乘法
     updated = Conserved(
         q=(q0 + 2.0 * stage2.q + 2.0 * dt * k3.dudt) / 3.0,

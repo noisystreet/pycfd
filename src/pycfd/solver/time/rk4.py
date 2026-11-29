@@ -26,7 +26,7 @@ from __future__ import annotations
 import torch
 
 from pycfd.mesh.topology import Faces
-from pycfd.solver.assemble import assemble
+from pycfd.solver.assemble import FaceStatesFn, assemble
 from pycfd.solver.state import Conserved, Residual
 
 
@@ -41,6 +41,7 @@ def rk4_step(
     *,
     gamma: float,
     dt: float,
+    face_states_fn: FaceStatesFn | None = None,
 ) -> tuple[Conserved, Residual]:
     """推进一个 RK4 步。
 
@@ -61,10 +62,16 @@ def rk4_step(
         raise ValueError(f"dt 不能为负，收到 {dt!r}")
 
     half = 0.5 * dt
-    k1 = assemble(conserved, faces, gamma=gamma)
-    k2 = assemble(_shifted(conserved, k1.dudt, half), faces, gamma=gamma)
-    k3 = assemble(_shifted(conserved, k2.dudt, half), faces, gamma=gamma)
-    k4 = assemble(_shifted(conserved, k3.dudt, dt), faces, gamma=gamma)
+    k1 = assemble(conserved, faces, gamma=gamma, face_states_fn=face_states_fn)
+    k2 = assemble(
+        _shifted(conserved, k1.dudt, half), faces, gamma=gamma, face_states_fn=face_states_fn
+    )
+    k3 = assemble(
+        _shifted(conserved, k2.dudt, half), faces, gamma=gamma, face_states_fn=face_states_fn
+    )
+    k4 = assemble(
+        _shifted(conserved, k3.dudt, dt), faces, gamma=gamma, face_states_fn=face_states_fn
+    )
 
     weighted = (k1.dudt + 2.0 * k2.dudt + 2.0 * k3.dudt + k4.dudt) * (dt / 6.0)
     updated = Conserved(q=conserved.q + weighted, volume=conserved.volume)

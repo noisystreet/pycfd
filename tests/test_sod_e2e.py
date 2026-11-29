@@ -41,8 +41,10 @@ def _run_sod() -> tuple[torch.Tensor, torch.Tensor, int]:
         t_end=t_end,
         residual_tol=None,
         scheme=case.time.scheme,
+        reconstruction=case.numerics.reconstruction,
+        limiter=case.numerics.limiter,
     )
-    final, report = integrate(conserved, mesh.faces, options)
+    final, report = integrate(conserved, mesh.faces, options, mesh=mesh)
 
     assert report.steps > 0, "积分器没有推进任何一步"
     assert report.time == pytest.approx(t_end, rel=1e-12)
@@ -77,8 +79,10 @@ def test_sod_solution_stays_physical() -> None:
         t_end=t_end,
         residual_tol=None,
         scheme=case.time.scheme,
+        reconstruction=case.numerics.reconstruction,
+        limiter=case.numerics.limiter,
     )
-    final, _ = integrate(conserved, mesh.faces, options)
+    final, _ = integrate(conserved, mesh.faces, options, mesh=mesh)
 
     assert bool((final.q[:, 0] > 0.0).all()), "密度出现非正值"
     prim = IdealGas(gamma=case.physics.gamma).primitive(final)

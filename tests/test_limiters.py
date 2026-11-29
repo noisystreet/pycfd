@@ -1,0 +1,150 @@
+"""斜率限制器与 MUSCL 重构的测试。
+
+核心断言是**线性场必须精确**：MUSCL 对线性分布在界面处应给出两单元值的精确中点。
+这一条同时验证三件事 —— reshape 的单元顺序、面方向的轴判定、法向符号。任何一处错，
+左右值都会偏离中点，而不是「差一点点」。
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from pycfd.core.runtime import DEFAULT_RUNTIME
+from pycfd.mesh.loaders import build_structured
+from pycfd.solver.eos import IdealGas
+from pycfd.solver.limiters import LIMITERS, minmod, resolve_limiter, van_albada, van_leer
+from pycfd.solver.reconstruct import muscl_face_states
+from pycfd.solver.state import Conserved, Primitive
+
+_GAMMA = 1.4
+
+
+def _t(values: list[float] | list[list[float]]) -> torch.Tensor:
+    return DEFAULT_RUNTIME.tensor(values)
+
+
+def _uniform_state(n_cells: int, volume: torch.Tensor) -> Conserved:
+    prim = Primitive(
+        rho=_t([1.0] * n_cells),
+        vel=_t([[0.0, 0.0, 0.0] for _ in range(n_cells)]),
+        p=_t([1.0] * n_cells),
+        T=_t([1.0] * n_cells),
+    )
+    return IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, volume)
+
+
+def _linear_state(n_cells: int, volume: torch.Tensor, *, step: float = 1.0) -> Conserved:
+    """rho 沿 x 线性递增，其余量取常数。"""
+    prim = Primitive(
+        rho=_t([1.0 + step * i for i in range(n_cells)]),
+        vel=_t([[0.0, 0.0, 0.0] for _ in range(n_cells)]),
+        p=_t([1.0] * n_cells),
+        T=_t([1.0] * n_cells),
+    )
+    return IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, volume)
+
+
+# ---------------------------------------------------------------------------
+# 限制器
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", sorted(LIMITERS))
+def test_limiter_reduces_to_central_difference_on_linear_field(name: str) -> None:
+    """局部线性（back == fwd）时必须返回该斜率。
+
+    这条保证「一阶 → MUSCL」在光滑区是同一个格式，否则差异无法归因到限制器。
+    """
+    limiter = resolve_limiter(name)
+    a = _t([1.0, -2.0, 0.5])
+    assert torch.allclose(limiter(a, a.clone()), a, atol=1e-12)
+
+
+@pytest.mark.parametrize("name", sorted(LIMITERS))
+def test_limiter_zeroes_at_local_extremum(name: str) -> None:
+    """异号（局部极值）必须返回 0 —— 该处退化为一阶，这正是防过冲的机制。"""
+    limiter = resolve_limiter(name)
+    a = _t([1.0, -1.0, 2.0])
+    b = _t([-1.0, 1.0, -2.0])
+    assert torch.equal(limiter(a, b), torch.zeros_like(a))
+
+
+def test_minmod_picks_smaller_magnitude() -> None:
+    assert torch.allclose(minmod(_t([2.0, 3.0]), _t([1.0, 5.0])), _t([1.0, 3.0]))
+
+
+def test_van_leer_and_van_albada_are_symmetric() -> None:
+    """``phi(a,b) == phi(b,a)``：与扫描方向无关。"""
+    a = _t([1.0, 2.0, 0.4])
+    b = _t([3.0, 1.5, 2.2])
+    for func in (van_leer, van_albada):
+        assert torch.allclose(func(a, b), func(b, a), atol=1e-12)
+
+
+def test_resolve_limiter_rejects_unknown() -> None:
+    """未知限制器必须报错，不能静默回退 —— 否则「换了没变化」会被误读成「没用」。"""
+    with pytest.raises(ValueError, match="未知的限制器"):
+        resolve_limiter("superbee")
+
+
+# ---------------------------------------------------------------------------
+# MUSCL 重构
+# ---------------------------------------------------------------------------
+
+
+def test_muscl_is_exact_on_linear_field() -> None:
+    """线性场：两侧斜率都完整的界面，左右值应等于相邻单元值的精确中点。
+
+    同时验证 reshape 的单元顺序、面方向的轴判定、法向符号 —— 任一处出错，
+    左右值都不会落在中点上。
+
+    只验证**中间**的界面：单元 0 与末单元缺一侧差分，斜率刻意退化为 0（一阶）。
+    这个降阶是有意为之 —— 单侧差分会把边界噪声放大，而 MUSCL 的收益主要在内部。
+    界面两侧允许取值不同（否则就不需要 Riemann 求解器了），所以这里不能要求
+    边界单元也给出中点。
+    """
+    mesh = build_structured((5,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _linear_state(len(mesh.cells), mesh.cells.volume)
+
+    q_left, q_right = muscl_face_states(conserved, mesh, mesh.faces, limiter=minmod)
+
+    n_int = mesh.faces.n_interior
+    rho = conserved.q[:, 0]
+    inner = slice(1, n_int - 1)
+    expected = (0.5 * (rho[:n_int] + rho[1 : n_int + 1]))[inner]
+    assert torch.allclose(q_left[:n_int, 0][inner], expected, atol=1e-10)
+    assert torch.allclose(q_right[:n_int, 0][inner], expected, atol=1e-10)
+
+
+def test_muscl_keeps_uniform_field_unchanged() -> None:
+    """均匀场：斜率为 0，重构值必须等于原值（含边界面）。"""
+    mesh = build_structured((4, 3, 2), ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0)), DEFAULT_RUNTIME)
+    conserved = _uniform_state(len(mesh.cells), mesh.cells.volume)
+
+    q_left, q_right = muscl_face_states(conserved, mesh, mesh.faces, limiter=minmod)
+
+    assert torch.allclose(q_left, conserved.q[mesh.faces.owner], atol=1e-12)
+    assert torch.allclose(q_right, q_left, atol=1e-12)
+
+
+def test_muscl_does_not_create_new_extrema_at_discontinuity() -> None:
+    """间断处重构值必须落在相邻两单元值之间 —— 限制器的核心保证。"""
+    mesh = build_structured((6,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    prim = Primitive(
+        rho=_t([1.0, 1.0, 1.0, 0.125, 0.125, 0.125]),
+        vel=_t([[0.0, 0.0, 0.0] for _ in range(6)]),
+        p=_t([1.0, 1.0, 1.0, 0.1, 0.1, 0.1]),
+        T=_t([1.0] * 6),
+    )
+    conserved = IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, mesh.cells.volume)
+
+    q_left, _ = muscl_face_states(conserved, mesh, mesh.faces, limiter=minmod)
+
+    n_int = mesh.faces.n_interior
+    rho = conserved.q[:, 0]
+    lower = torch.minimum(rho[:n_int], rho[1 : n_int + 1])
+    upper = torch.maximum(rho[:n_int], rho[1 : n_int + 1])
+    left = q_left[:n_int, 0]
+    assert bool((left >= lower - 1e-12).all()), "重构值低于相邻最小值（产生新极小）"
+    assert bool((left <= upper + 1e-12).all()), "重构值高于相邻最大值（产生新极大）"

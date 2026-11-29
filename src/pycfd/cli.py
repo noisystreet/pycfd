@@ -146,8 +146,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         max_steps=args.max_steps if args.max_steps is not None else case.time.max_steps,
         residual_tol=case.time.residual_tol,
         scheme=case.time.scheme,
+        reconstruction=case.numerics.reconstruction,
+        limiter=case.numerics.limiter,
     )
-    final, report = integrate(conserved, mesh.faces, options)
+    final, report = integrate(conserved, mesh.faces, options, mesh=mesh)
 
     primitive = IdealGas(gamma=case.physics.gamma).primitive(final)
     vts_path = write_vts(

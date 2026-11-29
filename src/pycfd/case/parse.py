@@ -73,7 +73,7 @@ _IMPLEMENTED = {
     "initial.kind": ("uniform", "piecewise"),
     "time.scheme": ("rk4", "ssp_rk3"),
     "numerics.flux": ("hllc",),
-    "numerics.reconstruction": ("first_order",),
+    "numerics.reconstruction": ("first_order", "muscl"),
 }
 
 
@@ -508,6 +508,18 @@ def load_case(path: str | Path) -> Case:
             _fail(source, key, f"{key} 必须是表（[table]），收到 {type(value).__name__}")
         return value
 
+    time_config = _parse_time(section("time"), source)
+    numerics = _parse_numerics(section("numerics"), source)
+    # MUSCL 的单调性保证只在 SSP 时间推进下成立：经典 RK4 非 SSP，会在下一步
+    # 引入新极值，把限制器压住的振荡放回来。在配置层拦住，而不是等结果看着不对。
+    if numerics.reconstruction == "muscl" and time_config.scheme != "ssp_rk3":
+        _fail(
+            source,
+            "numerics",
+            "reconstruction = 'muscl' 必须配 scheme = 'ssp_rk3'"
+            f"（当前 {time_config.scheme!r}）：经典 RK4 非 SSP，会破坏限制器的单调性",
+        )
+
     return Case(
         name=name,
         source=source,
@@ -516,8 +528,8 @@ def load_case(path: str | Path) -> Case:
         physics=_parse_physics(section("physics"), source),
         initial=_parse_initial(section("initial"), source),
         boundaries=_parse_boundaries(section("boundary"), source),
-        time=_parse_time(section("time"), source),
-        numerics=_parse_numerics(section("numerics"), source),
+        time=time_config,
+        numerics=numerics,
         output=_parse_output(section("output"), name, source),
         freestream=(
             _parse_freestream(section("freestream"), source) if "freestream" in raw else None
