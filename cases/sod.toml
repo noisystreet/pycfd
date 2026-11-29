@@ -43,7 +43,9 @@ kind = "outlet"
 p    = 1.0
 
 [time]
-scheme       = "rk4"
+# ssp_rk3 保持前向 Euler 的强稳定性（不造新极值），是上 MUSCL 限制器后的必备格式；
+# 经典 rk4 非 SSP，间断附近会让限制器压住的振荡反弹。
+scheme       = "ssp_rk3"
 cfl          = 0.5
 t_end        = 0.2
 residual_tol = 1e-10

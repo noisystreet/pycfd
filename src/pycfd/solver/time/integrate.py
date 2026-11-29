@@ -10,14 +10,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 
 from pycfd.mesh.topology import Faces
-from pycfd.solver.state import Conserved
-from pycfd.solver.time.cfl import cfl_dt
+from pycfd.solver.state import Conserved, Residual
+from pycfd.solver.time.cfl import SCHEME_MAX_CFL, cfl_dt
 from pycfd.solver.time.rk4 import rk4_step
+from pycfd.solver.time.ssp_rk3 import ssp_rk3_step
+
+#: 单步推进函数的统一签名：``(状态, 面拓扑, *, gamma, dt) -> (新状态, 起始残差)``。
+_Stepper = Callable[..., "tuple[Conserved, Residual]"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +38,9 @@ class IntegrateOptions:
     t_end: float
     max_steps: int | None = None
     residual_tol: float | None = None
+    #: 时间推进格式。默认 rk4；带强间断的算例（Sod 等）应显式给 ssp_rk3 ——
+    #: 它保持单调性，为将来上 MUSCL 限制器做准备。
+    scheme: str = "rk4"
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +67,19 @@ def _rms(tensor: torch.Tensor) -> float:
     return float(torch.sqrt(torch.mean(tensor * tensor)))
 
 
+def _resolve_stepper(scheme: str) -> _Stepper:
+    """按名字取单步推进函数。
+
+    **未知名字直接报错，绝不回退到默认格式。** 配置里写了某种格式却静默走另一种，
+    是最难查的一类问题：结果看着完全正常，只是不是你以为的那个格式算出来的。
+    """
+    steppers: dict[str, _Stepper] = {"rk4": rk4_step, "ssp_rk3": ssp_rk3_step}
+    try:
+        return steppers[scheme]
+    except KeyError:
+        raise ValueError(f"未知的时间格式 {scheme!r}；已实现：{sorted(steppers)}") from None
+
+
 def integrate(
     conserved: Conserved,
     faces: Faces,
@@ -79,6 +100,9 @@ def integrate(
         ``t`` 略小于 ``t_end`` 而永不退出。末步的 ``dt`` 被夹到 ``remaining``，
         因此不会越过终点。
     """
+    stepper = _resolve_stepper(options.scheme)
+    max_cfl = SCHEME_MAX_CFL[options.scheme]
+
     state = conserved
     t = 0.0
     steps = 0
@@ -94,11 +118,14 @@ def integrate(
         if options.max_steps is not None and steps >= options.max_steps:
             break
 
-        dt = min(cfl_dt(state, faces, gamma=options.gamma, cfl=options.cfl), remaining)
+        dt = min(
+            cfl_dt(state, faces, gamma=options.gamma, cfl=options.cfl, max_cfl=max_cfl),
+            remaining,
+        )
         if dt <= 0.0:
             break
 
-        state, residual = rk4_step(state, faces, gamma=options.gamma, dt=dt)
+        state, residual = stepper(state, faces, gamma=options.gamma, dt=dt)
         t += dt
         steps += 1
         current_rms = _rms(residual.dudt)

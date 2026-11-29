@@ -145,6 +145,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         t_end=t_end,
         max_steps=args.max_steps if args.max_steps is not None else case.time.max_steps,
         residual_tol=case.time.residual_tol,
+        scheme=case.time.scheme,
     )
     final, report = integrate(conserved, mesh.faces, options)
 

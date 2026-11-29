@@ -40,6 +40,7 @@ def _run_sod() -> tuple[torch.Tensor, torch.Tensor, int]:
         cfl=case.time.cfl,
         t_end=t_end,
         residual_tol=None,
+        scheme=case.time.scheme,
     )
     final, report = integrate(conserved, mesh.faces, options)
 
@@ -71,7 +72,11 @@ def test_sod_solution_stays_physical() -> None:
     t_end = case.time.t_end
     assert t_end is not None, "cases/sod.toml 必须提供 t_end"
     options = IntegrateOptions(
-        gamma=case.physics.gamma, cfl=case.time.cfl, t_end=t_end, residual_tol=None
+        gamma=case.physics.gamma,
+        cfl=case.time.cfl,
+        t_end=t_end,
+        residual_tol=None,
+        scheme=case.time.scheme,
     )
     final, _ = integrate(conserved, mesh.faces, options)
 

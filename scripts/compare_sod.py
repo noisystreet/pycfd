@@ -51,6 +51,8 @@ def main() -> int:
         cfl=case.time.cfl,
         t_end=t_end,
         residual_tol=case.time.residual_tol,
+        # 必须显式传：漏掉它就会静默用默认的 rk4，画出来的不是算例配置的格式
+        scheme=case.time.scheme,
     )
     final, report = integrate(conserved, mesh.faces, options)
 

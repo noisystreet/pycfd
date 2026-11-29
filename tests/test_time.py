@@ -16,7 +16,8 @@ from pycfd.core.runtime import DEFAULT_RUNTIME
 from pycfd.mesh.loaders import build_structured
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.state import Conserved, Primitive
-from pycfd.solver.time import MAX_CFL, cfl_dt, rk4_step
+from pycfd.solver.time import MAX_CFL, cfl_dt, rk4_step, ssp_rk3_step
+from pycfd.solver.time.integrate import IntegrateOptions, integrate
 
 _GAMMA = 1.4
 
@@ -156,3 +157,91 @@ def test_invalid_cfl_is_rejected(cfl: float) -> None:
 
     with pytest.raises(ValueError, match="cfl"):
         cfl_dt(conserved, mesh.faces, gamma=_GAMMA, cfl=cfl)
+
+
+# ---------------------------------------------------------------------------
+# SSP-RK3
+# ---------------------------------------------------------------------------
+
+
+def _sod_initial(n_cells: int, volume: torch.Tensor) -> Conserved:
+    """沿 x 分两段（Sod 型）。均匀场下两种格式都给零增量，无法区分，故用间断场。"""
+    half = n_cells // 2
+    prim = Primitive(
+        rho=_t([1.0 if i < half else 0.125 for i in range(n_cells)]),
+        vel=_t([[0.0, 0.0, 0.0] for _ in range(n_cells)]),
+        p=_t([1.0 if i < half else 0.1 for i in range(n_cells)]),
+        T=_t([1.0] * n_cells),
+    )
+    return IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, volume)
+
+
+def test_ssp_rk3_zero_dt_is_identity() -> None:
+    mesh = build_structured((3,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume)
+
+    updated, _ = ssp_rk3_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.0)
+
+    assert torch.allclose(updated.q, conserved.q)
+
+
+def test_ssp_rk3_keeps_uniform_flow_unchanged() -> None:
+    """三个阶段的权重若写错（例如把 3/4 写成 1/4），这里会立刻失败。"""
+    mesh = build_structured((4, 3, 2), ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0)), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume)
+
+    updated, residual = ssp_rk3_step(conserved, mesh.faces, gamma=_GAMMA, dt=0.01)
+
+    assert torch.allclose(updated.q, conserved.q, atol=1e-14)
+    assert torch.allclose(residual.dudt, torch.zeros_like(residual.dudt), atol=1e-12)
+
+
+def test_ssp_rk3_negative_dt_is_rejected() -> None:
+    mesh = build_structured((2,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume)
+
+    with pytest.raises(ValueError, match="dt 不能为负"):
+        ssp_rk3_step(conserved, mesh.faces, gamma=_GAMMA, dt=-1e-3)
+
+
+# ---------------------------------------------------------------------------
+# scheme 分派
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_scheme_is_rejected() -> None:
+    """未知格式必须报错，不能静默回退到 rk4。"""
+    mesh = build_structured((3,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume)
+    options = IntegrateOptions(gamma=_GAMMA, cfl=0.5, t_end=0.01, scheme="no_such")
+
+    with pytest.raises(ValueError, match="未知的时间格式"):
+        integrate(conserved, mesh.faces, options)
+
+
+def test_scheme_actually_selects_the_stepper() -> None:
+    """rk4 与 ssp_rk3 的单步结果必须不同。
+
+    这条测试的由来：``cases/sod.toml`` 曾把 scheme 改成 ssp_rk3，而 ``integrate``
+    仍硬编码调用 ``rk4_step`` —— 配置改了、测试全绿、实际什么都没换。凡是「配置 → 执行」
+    的连接处，都该有一条测试盯着，否则解析成功只证明了「能读」。
+    """
+    mesh = build_structured((20,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _sod_initial(len(mesh.cells), mesh.cells.volume)
+
+    rk4_state, _ = integrate(
+        conserved,
+        mesh.faces,
+        IntegrateOptions(
+            gamma=_GAMMA, cfl=0.5, t_end=0.05, max_steps=1, residual_tol=None, scheme="rk4"
+        ),
+    )
+    ssp_state, _ = integrate(
+        conserved,
+        mesh.faces,
+        IntegrateOptions(
+            gamma=_GAMMA, cfl=0.5, t_end=0.05, max_steps=1, residual_tol=None, scheme="ssp_rk3"
+        ),
+    )
+
+    assert not torch.allclose(rk4_state.q, ssp_state.q), "两种格式结果相同，scheme 未生效"

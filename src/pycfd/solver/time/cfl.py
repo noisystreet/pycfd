@@ -19,9 +19,19 @@ from pycfd.mesh.topology import Faces
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.state import Conserved, Primitive
 
-#: CFL 上限。经典 RK4 对线性对流的稳定界约 2.8（|λdt| ≤ 2.785），叠加一阶空间
-#: 离散的耗散后取 2.0 作为保守上限。超过它更可能是配置错误而非可用的加速。
-MAX_CFL: float = 2.0
+#: 各时间格式的 CFL 上限（保守值）。
+#:
+#: SSP-RK3 的强稳定界与一次 Euler 相同（≈1）；经典 RK4 对线性对流的稳定界约 2.8，
+#: 叠加一阶空间离散的耗散后取 2.0。**上限必须按格式区分** —— 用 RK4 的 2.0 去校验
+#: SSP-RK3，会放过 ``cfl = 1.5`` 这种必然发散的配置。
+SCHEME_MAX_CFL: dict[str, float] = {
+    "euler": 1.0,
+    "ssp_rk3": 1.0,
+    "rk4": 2.0,
+}
+
+#: 未指定格式时的默认上限（按 RK4，保持既有调用点行为）。
+MAX_CFL: float = SCHEME_MAX_CFL["rk4"]
 
 
 def _spectral_area(
@@ -38,7 +48,14 @@ def _spectral_area(
     return (convective + sound) * area
 
 
-def cfl_dt(conserved: Conserved, faces: Faces, *, gamma: float, cfl: float) -> float:
+def cfl_dt(
+    conserved: Conserved,
+    faces: Faces,
+    *,
+    gamma: float,
+    cfl: float,
+    max_cfl: float = MAX_CFL,
+) -> float:
     """按 CFL 数估计显式步长。
 
     Args:
@@ -53,8 +70,8 @@ def cfl_dt(conserved: Conserved, faces: Faces, *, gamma: float, cfl: float) -> f
     Raises:
         ValueError: ``cfl`` 越界。
     """
-    if not 0.0 < cfl <= MAX_CFL:
-        raise ValueError(f"cfl 必须落在 (0, {MAX_CFL}]，收到 {cfl!r}")
+    if not 0.0 < cfl <= max_cfl:
+        raise ValueError(f"cfl 必须落在 (0, {max_cfl}]，收到 {cfl!r}")
 
     prim = IdealGas(gamma=gamma).primitive(conserved)
     n_interior = faces.n_interior

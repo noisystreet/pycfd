@@ -71,7 +71,7 @@ _IMPLEMENTED = {
     "mesh.format": ("auto",),
     "physics.model": ("euler",),
     "initial.kind": ("uniform", "piecewise"),
-    "time.scheme": ("rk4",),
+    "time.scheme": ("rk4", "ssp_rk3"),
     "numerics.flux": ("hllc",),
     "numerics.reconstruction": ("first_order",),
 }
@@ -379,7 +379,7 @@ def _parse_time(raw: dict[str, Any], source: Path) -> TimeConfig:
     _reject_unknown(raw, _TIME_KEYS, where, source)
     scheme = _choice(
         _get_str(raw, "scheme", where, source),
-        ("euler", "rk4", "dual_time"),
+        ("euler", "rk4", "ssp_rk3", "dual_time"),
         "scheme",
         where,
         source,
