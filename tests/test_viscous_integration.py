@@ -157,3 +157,64 @@ def test_euler_path_keeps_tangential_velocity_along_slip_wall() -> None:
 
     velocity = IdealGas(gamma=_GAMMA).primitive(final).vel[:, 0]
     assert torch.allclose(velocity, torch.ones_like(velocity), atol=1e-10)
+
+
+def _quiescent_1d(n: int) -> tuple[StructuredMesh, Conserved]:
+    """1D 静止均匀流（``u = 0``、``T = 1``、``p = 1/gamma``）—— 纯导热的初始条件。"""
+    mesh = build_structured((n,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    length = len(mesh.cells)
+    zero = torch.zeros(length, dtype=mesh.cells.volume.dtype)
+    prim = Primitive(
+        rho=torch.ones_like(zero),
+        vel=torch.stack([zero, zero, zero], dim=1),
+        p=torch.full_like(zero, 1.0 / _GAMMA),
+        T=torch.ones_like(zero),
+    )
+    return mesh, IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, mesh.cells.volume)
+
+
+def _total_energy(conserved: Conserved) -> float:
+    return float((conserved.q[:, 4] * conserved.volume).sum())
+
+
+def test_isothermal_wall_removes_heat() -> None:
+    """等温壁（比流体冷）必须把热量**吸走**：总能量下降，近壁温度降低。
+
+    这是等温壁与绝热壁唯一的行为差别，也是 ``temperature`` 字段真的生效的证据。
+    """
+    mesh, conserved = _quiescent_1d(16)
+    regions = tuple(
+        BoundaryRegion(kind="wall_no_slip", face_index=patch.face_index, temperature=0.8)
+        for patch in mesh.patches
+    )
+    options = IntegrateOptions(
+        gamma=_GAMMA, cfl=0.4, t_end=0.5, scheme="rk4", viscous=_model(reynolds=10.0)
+    )
+    initial_energy = _total_energy(conserved)
+
+    final, _ = integrate(conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions)
+
+    assert _total_energy(final) < initial_energy
+    temperature = IdealGas(gamma=_GAMMA).primitive(final).T
+    # 近壁被冷壁拉到 1 以下，中心基本未受影响（扩散还没到中心）
+    assert float(temperature[0]) < 0.99
+    assert float(temperature[8]) > float(temperature[0])
+    assert torch.isfinite(final.q).all()
+
+
+def test_adiabatic_wall_conserves_energy() -> None:
+    """绝热壁（不给 ``temperature``）：静止流体里没有热流，总能量必须守恒。
+
+    与上一条成对：同一初始场、同一网格，只差一个 ``temperature`` 字段。粘性耗散在
+    完全静止的场里为零，所以能量变化只可能来自壁面热流。
+    """
+    mesh, conserved = _quiescent_1d(16)
+    regions = _regions(mesh, "wall_no_slip")
+    options = IntegrateOptions(
+        gamma=_GAMMA, cfl=0.4, t_end=0.5, scheme="rk4", viscous=_model(reynolds=10.0)
+    )
+    initial_energy = _total_energy(conserved)
+
+    final, _ = integrate(conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions)
+
+    assert abs(_total_energy(final) - initial_energy) / initial_energy < 1e-10

@@ -220,3 +220,76 @@ def test_no_slip_mass_flux_is_zero() -> None:
     )
 
     assert torch.allclose(flux[:, 0], torch.zeros_like(flux[:, 0]), atol=1e-12)
+
+
+def test_isothermal_wall_sets_face_temperature() -> None:
+    """等温壁：面心温度必须恰为 ``T_wall``。
+
+    面心温度是两侧插值的平均，所以 ghost 温度取 ``2 T_wall - T_owner``。这条断言的就是
+    「壁面温度被钉住了」，而不是"差不多接近"。
+    """
+    mesh, conserved = _setup()
+    wall_temperature = 1.5
+    regions = _all_patches(mesh, "wall_no_slip", temperature=wall_temperature)
+    ghost = _ghost(mesh, conserved, regions)
+
+    eos = IdealGas(gamma=_GAMMA)
+    prim = eos.primitive(conserved)
+    n_interior = mesh.faces.n_interior
+    owner = mesh.faces.owner[n_interior:]
+
+    ghost_temperature = eos.primitive(
+        Conserved(q=ghost, volume=torch.ones(ghost.shape[0], dtype=ghost.dtype))
+    ).T
+    face_temperature = 0.5 * (prim.T[owner] + ghost_temperature)
+
+    assert torch.allclose(
+        face_temperature, torch.full_like(face_temperature, wall_temperature), atol=1e-12
+    )
+
+
+def test_isothermal_wall_creates_temperature_gradient() -> None:
+    """等温壁的 ghost 温度与 owner 不同 ⇒ 面法向温度梯度非零 ⇒ 壁面有热流。
+
+    绝热壁相反（零梯度）；两者只差 ``temperature`` 这一个字段。
+    """
+    mesh, conserved = _setup()
+    eos = IdealGas(gamma=_GAMMA)
+    prim = eos.primitive(conserved)
+    n_interior = mesh.faces.n_interior
+    owner = mesh.faces.owner[n_interior:]
+
+    adiabatic = _ghost(mesh, conserved, _all_patches(mesh, "wall_no_slip"))
+    # T_wall = 0.8 配上 T_owner = 1 得 T_ghost = 0.6 > 0；取 0.5 会得到 0（非正，被拦）。
+    isothermal = _ghost(mesh, conserved, _all_patches(mesh, "wall_no_slip", temperature=0.8))
+    adiabatic_temperature = eos.primitive(
+        Conserved(q=adiabatic, volume=torch.ones(adiabatic.shape[0], dtype=adiabatic.dtype))
+    ).T
+    isothermal_temperature = eos.primitive(
+        Conserved(q=isothermal, volume=torch.ones(isothermal.shape[0], dtype=isothermal.dtype))
+    ).T
+
+    assert torch.allclose(adiabatic_temperature, prim.T[owner], atol=1e-12)
+    assert not torch.allclose(isothermal_temperature, prim.T[owner], atol=1e-6)
+
+
+def test_temperature_rejected_for_non_no_slip_kinds() -> None:
+    """``temperature`` 只对 ``wall_no_slip`` 生效；别处给出即报错（配了不生效）。"""
+    mesh, _ = _setup()
+    face_index = mesh.patches[0].face_index
+
+    with pytest.raises(ValueError, match="只对 wall_no_slip 生效"):
+        BoundaryRegion(kind="wall", face_index=face_index, temperature=1.2)
+
+
+def test_too_low_wall_temperature_is_rejected() -> None:
+    """``T_wall`` 低到让 ``T_ghost = 2 T_wall - T_owner`` 非正时必须报错。
+
+    不拦的话 ghost 温度会跑到 0 附近甚至负数，``mu_hat(T_hat)`` 与 ``sqrt(T)`` 都会给出
+    nan —— 而现象是"跑了几步全是 nan"，与真实原因隔了好几层。
+    """
+    mesh, conserved = _setup()
+    regions = _all_patches(mesh, "wall_no_slip", temperature=0.5)
+
+    with pytest.raises(ValueError, match="ghost 温度非正"):
+        _ghost(mesh, conserved, regions)

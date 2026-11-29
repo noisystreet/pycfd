@@ -7,6 +7,37 @@
 
 ## [Unreleased]
 
+### Added（等温壁：`wall_no_slip` 的 `temperature`）
+
+粘性算例此前只有**绝热**无滑移壁（温度零梯度、壁面无热流）。现在给 `temperature` 就是
+等温壁：
+
+```toml
+[boundary.y_min]
+kind        = "wall_no_slip"
+temperature = 280.0    # K（有 [freestream] 时）；不给则绝热
+```
+
+ghost 温度取 `T_ghost = 2 T_wall - T_owner`，使**面心温度**恰为 `T_wall`；压力由
+`p = rho R* T` 反推。这样壁面热流非零且方向正确 —— 绝热壁则把梯度压成 0。
+
+**归一化口径**与其它输入一致：有 `[freestream]` 时填 K，`case/` 除掉 `T_ref = T_∞`；
+没有时按无量纲 `T_hat` 读。换算只发生在 `build_boundary_regions` 一处。
+
+**两个防御**：
+
+- `T_ghost <= 0`（壁温过低）在构造时报错。不拦的话 `sqrt(T)` 与 `mu_hat(T)` 会静默给
+  nan，现象是"跑几步全 nan"，与真实原因隔了好几层。
+- 在 `wall` / `outlet` 等其它 kind 上给 `temperature` 直接报错 —— 无粘壁不传热，写了
+  也没有意义（「配了不生效」）。
+
+**测试**（+6 条）：面心温度恰为 `T_wall`；等温壁与绝热壁的 ghost 温度差别；非
+`wall_no_slip` 拒绝 `temperature`；壁温过低报错；端到端的**冷壁吸热**（总能量下降、
+近壁变冷）与**绝热壁能量守恒**（1e-10）—— 后者是关键对照：同一初始场、同一网格，
+只差一个字段，能量变化只可能来自壁面热流。
+
+just ci 全绿 347 passed（+6），basedpyright 0 errors。
+
 ### Added（NS 可用：`model = "navier_stokes"` 打通端到端，TODO T3+T4）
 
 三块零件（Sutherland、粘性通量、no-slip 壁面）接起来了，`navier_stokes` 从"能解析但被拒"

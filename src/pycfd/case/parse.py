@@ -63,7 +63,7 @@ _PHYSICS_KEYS = frozenset({"model", "gamma", "gas_constant", "reynolds", "suther
 _FREESTREAM_KEYS = frozenset({"mach", "pressure", "temperature"})
 _INITIAL_KEYS = frozenset({"kind", "state", "split", "left", "right", "path"})
 _STATE_KEYS = frozenset({"rho", "u", "v", "w", "p"})
-_BOUNDARY_COMMON_KEYS = frozenset({"kind", "state", "p", "pair"})
+_BOUNDARY_COMMON_KEYS = frozenset({"kind", "state", "p", "pair", "temperature"})
 _TIME_KEYS = frozenset({"scheme", "cfl", "t_end", "max_steps", "residual_tol", "output_interval"})
 _NUMERICS_KEYS = frozenset({"flux", "reconstruction", "limiter", "gradient"})
 _OUTPUT_KEYS = frozenset({"dir", "format", "fields", "residual_csv", "pvd", "every"})
@@ -468,7 +468,19 @@ def _parse_boundary_spec(raw: dict[str, Any], name: str, source: Path) -> Bounda
         return BoundarySpec(name=name, kind=kind, pressure=pressure)
     if kind is BoundaryKind.PERIODIC:
         return BoundarySpec(name=name, kind=kind, pair=_get_str(raw, "pair", where, source))
-    return BoundarySpec(name=name, kind=kind)
+    # temperature 只对 wall_no_slip 有意义。给了却用不到 = 「配了不生效」，直接拒绝。
+    temperature = _get_optional_float(raw, "temperature", where, source)
+    if temperature is not None:
+        if kind is not BoundaryKind.WALL_NO_SLIP:
+            _fail(
+                source,
+                where,
+                f'temperature 只对 kind = "wall_no_slip" 生效（当前 "{kind_text}"）；'
+                "绝热壁请不要写这一行",
+            )
+        if not temperature > 0.0:
+            _fail(source, where, f"temperature 必须 > 0，收到 {temperature!r}")
+    return BoundarySpec(name=name, kind=kind, temperature=temperature)
 
 
 def _parse_boundaries(raw: dict[str, Any], source: Path) -> tuple[BoundarySpec, ...]:

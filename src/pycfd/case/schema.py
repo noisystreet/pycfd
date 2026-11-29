@@ -101,13 +101,21 @@ class InitialConfig:
 
 @dataclass(frozen=True, slots=True)
 class BoundarySpec:
-    """一个 ``[boundary.<name>]`` 段。"""
+    """一个 ``[boundary.<name>]`` 段。
+
+    Attributes:
+        temperature: 壁面温度。``wall_no_slip`` 用：给出即**等温壁**，不给则绝热。
+            口径与其它输入一致 —— 有 ``[freestream]`` 时是 K（由 ``case/`` 归一到
+            ``T_ref = T_∞``），没有时按无量纲 ``T_hat`` 读。归一化在
+            :func:`pycfd.case.build.build_boundary_regions` 里做，求解器只看见 ``T_hat``。
+    """
 
     name: str
     kind: BoundaryKind
     state: StateSpec | None = None
     pressure: float | None = None
     pair: str | None = None
+    temperature: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

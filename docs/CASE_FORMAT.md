@@ -196,7 +196,7 @@ p   = 0.1
 | `kind` | 追加键 |
 |--------|--------|
 | `wall` | 无（**滑移**壁：只约束法向） |
-| `wall_no_slip` | 无（**无滑移**绝热壁：约束全部速度分量） |
+| `wall_no_slip` | 可选 `temperature`（等温壁；不给则绝热） |
 | `farfield` | `[boundary.<name>.state]`：`rho, u, v, w, p` |
 | `inlet` | `[boundary.<name>.state]`：同上 |
 | `outlet` | `p`（静压） |
@@ -220,7 +220,7 @@ p    = 1.0
 | `kind` | ghost 构造 | M1 |
 |--------|-----------|-----|
 | `wall` | 法向速度取反、切向保留（**滑移**壁），ρ / p 不变 | 已实现 |
-| `wall_no_slip` | **全部**速度分量取反（面速度恰为 0），ρ / p 零梯度（绝热） | 已实现 |
+| `wall_no_slip` | **全部**速度分量取反（面速度恰为 0）；ρ 零梯度，p 按绝热（零梯度）或等温定 | 已实现 |
 | `symmetry` | 同上 | 已实现 |
 | `inlet` | 直接取 `[boundary.<name>.state]` | 已实现 |
 | `outlet` | ρ 与速度零梯度外推，**静压钉到 `p`** | 已实现 |
@@ -240,8 +240,21 @@ p    = 1.0
 - NS（粘性）必须用 `wall_no_slip`：否则壁面摩擦整块丢失，而计算结果看起来"跑完了"。
   `solver/viscous.py` 只有在拿到 ghost 时才会在边界面用真实法向差商。
 
-温度目前按**绝热**（零梯度）处理，等温壁（给 `T_wall`）尚未实现，见
-[TODO.md](TODO.md) 的"已知不做"。
+**壁面热边界**：`wall_no_slip` 默认**绝热**（温度零梯度，壁面无热流）；给出
+`temperature` 即变成**等温壁**。口径与其它输入一致 —— 有 `[freestream]` 时填 K（`case/`
+除掉 `T_ref = T_∞`），没有时按无量纲 `T_hat` 读。换算只在 `build_boundary_regions`
+一处发生，求解器只看见 `T_hat`。
+
+```toml
+[boundary.y_min]
+kind        = "wall_no_slip"
+temperature = 280.0    # K（有 [freestream] 时）；不给则绝热
+```
+
+`temperature` 在其它 `kind` 上给出会直接报错 —— 无粘的 `wall` 不传热，写了也没有意义。
+
+等温壁的 ghost 温度取 `T_ghost = 2 T_wall - T_owner`，使**面心温度**恰为 `T_wall`。
+若这使 `T_ghost <= 0`（壁温过低）会在构造时报错，而不是让 `sqrt(T)` 静默产生 nan。
 
 两点必须注意：
 

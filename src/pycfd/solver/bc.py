@@ -58,12 +58,15 @@ class BoundaryRegion:
         face_index: ``(n_patch_faces,)``，指向 ``Faces`` 的全局面号。
         state: ``(rho, u, v, w, p)``；``inlet`` / ``farfield`` 必填。
         pressure: 静压；``outlet`` 必填。
+        temperature: 壁面**无量纲**温度 ``T_hat``；``wall_no_slip`` 用。给出即等温壁，
+            不给则绝热（零梯度）。有量纲 → 无量纲的换算在 ``case/`` 完成。
     """
 
     kind: str
     face_index: torch.Tensor
     state: tuple[float, float, float, float, float] | None = None
     pressure: float | None = None
+    temperature: float | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in _IMPLEMENTED_KINDS:
@@ -72,6 +75,14 @@ class BoundaryRegion:
             raise ValueError(f"{self.kind} 边界必须给出 state")
         if self.kind == "outlet" and self.pressure is None:
             raise ValueError("outlet 边界必须给出 pressure")
+        if self.temperature is not None:
+            if self.kind != "wall_no_slip":
+                raise ValueError(
+                    f"temperature 只对 wall_no_slip 生效，收到 kind={self.kind!r}。"
+                    "Euler 的 wall 不传热，给温度没有意义"
+                )
+            if not self.temperature > 0.0:
+                raise ValueError(f"壁面温度必须 > 0，收到 {self.temperature!r}")
 
 
 def _pack(rho: torch.Tensor, vel: torch.Tensor, p: torch.Tensor, gamma: float) -> torch.Tensor:
@@ -96,8 +107,13 @@ def _reflective(
     return _pack(prim.rho[owner], mirrored, prim.p[owner], eos.gamma)
 
 
-def _no_slip(conserved: Conserved, eos: IdealGas, owner: torch.Tensor) -> torch.Tensor:
-    """无滑移壁（绝热）：**全部**速度分量取反，密度与压力零梯度。
+def _no_slip(
+    conserved: Conserved,
+    eos: IdealGas,
+    owner: torch.Tensor,
+    wall_temperature: float | None = None,
+) -> torch.Tensor:
+    """无滑移壁：**全部**速度分量取反；温度绝热（零梯度）或等温。
 
     ``u_ghost = -u_owner`` 让面心插值速度恰为 0：``(u_c + u_ghost)/2 = 0``。于是面法向
     差商 ``(u_ghost - u_c)/d = -2u_c/d`` **不为零** —— 壁面剪应力因此存在。
@@ -105,11 +121,24 @@ def _no_slip(conserved: Conserved, eos: IdealGas, owner: torch.Tensor) -> torch.
     与 :func:`_reflective` 的差别只有一处，但后果完全不同：滑移壁只反法向分量，切向
     分量照抄，所以切向速度的法向差商为零，无摩擦。
 
-    温度按绝热处理（零梯度）→ 面热流为零。等温壁需要给定 ``T_wall`` 并按其定压力，
-    属独立议题（见 docs/TODO.md）。
+    ``wall_temperature`` 给出时按**等温壁**构造：``p_ghost`` 取成让面心温度恰好等于
+    ``T_wall`` 的值（``T_ghost = 2 T_wall - T_owner``，再由 ``p = rho R* T`` 定 ghost
+    压力），于是壁面热流非零且方向正确。不给则是**绝热**壁：密度与压力零梯度，壁面
+    热流为零。
     """
     prim = eos.primitive(conserved)
-    return _pack(prim.rho[owner], -prim.vel[owner], prim.p[owner], eos.gamma)
+    if wall_temperature is None:
+        return _pack(prim.rho[owner], -prim.vel[owner], prim.p[owner], eos.gamma)
+    # 等温壁：面心温度 = (T_owner + T_ghost)/2 = T_wall  ⇒  T_ghost = 2 T_wall - T_owner
+    ghost_temperature = 2.0 * wall_temperature - prim.T[owner]
+    if bool((ghost_temperature <= 0.0).any()):
+        raise ValueError(
+            "等温壁的 ghost 温度非正：T_wall 太低或来流温度太高。"
+            "T_ghost = 2*T_wall - T_owner 必须为正"
+        )
+    # p = rho R* T，R* = 1/gamma
+    ghost_pressure = prim.rho[owner] * ghost_temperature / eos.gamma
+    return _pack(prim.rho[owner], -prim.vel[owner], ghost_pressure, eos.gamma)
 
 
 def _extruded(
@@ -203,7 +232,7 @@ def _ghost_for(
 ) -> torch.Tensor:
     """按类型算一个 patch 的 ghost 状态。"""
     if region.kind == "wall_no_slip":
-        return _no_slip(conserved, eos, owner)
+        return _no_slip(conserved, eos, owner, region.temperature)
     if region.kind in ("wall", "symmetry"):
         return _reflective(conserved, eos, owner, normal)
     if region.kind == "outlet":

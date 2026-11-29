@@ -183,9 +183,23 @@ def build_boundary_regions(
                 face_index=patches[spec.name].face_index,
                 state=state,
                 pressure=spec.pressure,
+                temperature=_nondimensional_wall_temperature(case, spec),
             )
         )
     return tuple(regions)
+
+
+def _nondimensional_wall_temperature(case: Case, spec: BoundarySpec) -> float | None:
+    """壁温归一化：有 ``[freestream]`` 时把 K 除掉 ``T_ref = T_∞``，否则原样当作 ``T̂``。
+
+    与 CASE_FORMAT §5.2 的口径一致：给了 ``[freestream]`` 就是有量纲输入。这里是**唯一**
+    一处壁温换算，求解器只看见 ``T_hat``（AGENTS §2.2 的有量纲边界）。
+    """
+    if spec.temperature is None:
+        return None
+    if case.scales is None:
+        return spec.temperature
+    return case.scales.to_nondimensional_temperature(spec.temperature)
 
 
 def check_boundaries(
