@@ -7,6 +7,23 @@
 
 ## [Unreleased]
 
+### Added（CI 门禁）
+
+- **`just ci`**：CI 专用**只读**门禁，与 `just check` 同源但去掉 `fmt`
+  （`lint complexity type secrets lint-docs test`）。理由：`check` 的第一步 `fmt` 会就地
+  重写文件，「改写后再判定通过」等于格式门禁从未生效。
+- **`.github/workflows/ci.yml`**：五个 job —— `check`（`just ci`，阻塞）、`matrix`
+  （py3.12 / 3.13，阻塞）、`slow` / `gpu`（非阻塞）、`audit`（`pip-audit --skip-editable`，
+  阻塞）。所有 job 只调用 `just` 配方，不内联命令。先装 CPU 版 torch 以避开 GB 级 CUDA wheel。
+  **未在 runner 上实跑过**；`slow` job 对 pytest「无匹配用例」的退出码 5 做了显式放行，
+  `gpu` job 先探测 CUDA，无设备则跳过并告警。
+- **`just test-slow` / `just test-gpu`**：按标记单独跑，供上述两个 job 调用。
+
+### Fixed（工程配置）
+
+- **`just complexity` 改用 `{{PYTHON}} -m lizard`**：原先调用裸 `lizard`，而它装在
+  `~/.local/bin` 而非解释器环境里，CI runner 上会直接 `command not found`。
+
 ### Added
 
 - **文档骨架**：确立 `pycfd` 为基于 PyTorch 的有限体积 CFD 求解器，采用 `mesh` / `solver` / `postprocess` 三主干 + `core` / `case` 两薄支撑的分层。
@@ -46,7 +63,7 @@
   `.markdown-width-baseline.json`（历史文档 118 行超长豁免）。
 - **`justfile` 新增配方**：`complexity`（lizard，CCN>15 / 函数长度>100 / 参数>6）、
   `secrets` / `secrets-baseline`、`lint-docs` / `docs-baseline`；
-  `check` 由 4 步扩为 6 步：`fmt lint complexity type secrets lint-docs test`。
+  `check` 由 4 步扩为 7 步：`fmt lint complexity type secrets lint-docs test`。
 
 ### Added（core 层）
 
@@ -157,10 +174,14 @@
 
 ### 说明
 
-- 上述文档定义的是**契约**，数值内核尚未实现。任何能力在实现并被 `just check` 或实际运行证实前，均视为「待实现」。
-- 工程配置 `pyproject.toml` / `justfile` / `.gitignore` / `.pre-commit-config.yaml` 与 `src/pycfd/` 骨架
-  **已创建**，`just check` 已跑通。CI workflow **仍未创建**。
-- `mesh` 数值实现**尚未开始**：当前 `src/pycfd/mesh/` 只有包骨架，无任何几何或拓扑代码。
+- 契约类文档描述的是**目标态**。任何能力在实现并被 `just check` 或实际运行证实前，
+  均视为「待实现」。
+- **逐模块实现状态以 `docs/ARCHITECTURE.md` §7 的状态表为唯一准绳**，本文不重复维护该表
+  （重复维护过一次，就出现了下面这段自相矛盾的记录）。
+- 工程配置与 `src/pycfd/` 骨架已创建，`just check` 已跑通。CI workflow 已创建
+  （`.github/workflows/ci.yml`），但**未在 runner 上实跑过**（仓库当前无 remote）。
+- `mesh/` 已实现容器、几何度量、几何自检与 CGNS 读取；`solver/` / `case/` / `postprocess/`
+  仍只有包级 docstring。**`mesh/` 的结构化 1D 与非结构 2D 生成尚未开始。**
 
 ### 待定
 

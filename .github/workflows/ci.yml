@@ -1,0 +1,189 @@
+# pycfd CI 门禁。
+#
+# 定位：**只读校验**。CI 刻意不调用 `just check` —— 它的第一步是 `just fmt`，会改写
+# 工作区文件；在 CI 里自动改写后仍然变绿，等于格式门禁从未生效。CI 调用 `just ci`，
+# 它与 `just check` 同源、只少了写盘那一步（见 justfile 与 docs/TESTING.md §9）。
+#
+# 本地等价命令：just ci
+#
+# 已知限制：本文件尚未在 CI runner 上实跑过（仓库当前无 remote）。首次接入时按
+# 「audit / slow / gpu」三个 job 逐个确认，不要一次性全开。
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # 主门禁：格式/ lint / 复杂度 / 类型 / 密钥 / 文档行宽 / 测试，全部阻塞合并。
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - uses: extractions/setup-just@v2
+
+      # justfile 的解释器优先级里没有 CI 的路径，显式告知，避免它回落到 python3。
+      - name: 告知 justfile 使用 setup-python 的解释器
+        run: echo "PYCFD_PYTHON=${pythonLocation}/bin/python" >> "$GITHUB_ENV"
+
+      # 先装 CPU 版 torch：pypi 默认 wheel 带 CUDA，体积以 GB 计且此作业用不到。
+      - name: 安装 CPU 版 torch
+        run: pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
+
+      # post 额外依赖含 vtk：mesh/loaders.py 的 CGNS 读取路径是函数内 import，
+      # 不装则相关测试无法覆盖。体积约 100 MB，换取真实读取路径可测。
+      - name: 安装项目与开发依赖
+        run: pip install -e ".[dev,post]"
+
+      - name: just ci
+        run: just ci
+
+  # 支持矩阵：只跑测试，格式/类型已由 check 覆盖，避免重复消耗 runner 时间。
+  matrix:
+    name: test (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - uses: extractions/setup-just@v2
+
+      - name: 告知 justfile 使用 setup-python 的解释器
+        run: echo "PYCFD_PYTHON=${pythonLocation}/bin/python" >> "$GITHUB_ENV"
+
+      - name: 安装 CPU 版 torch
+        run: pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
+
+      - name: 安装项目与开发依赖
+        run: pip install -e ".[dev,post]"
+
+      - name: just test
+        run: just test
+
+  # 慢用例：PR 不阻塞（docs/TESTING.md §9）。当前尚无 slow 标记用例，
+  # pytest 无匹配用例时退出码为 5，此处显式视为通过，避免长期挂一个假红灯。
+  slow:
+    name: slow（非阻塞）
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - uses: extractions/setup-just@v2
+
+      - name: 告知 justfile 使用 setup-python 的解释器
+        run: echo "PYCFD_PYTHON=${pythonLocation}/bin/python" >> "$GITHUB_ENV"
+
+      - name: 安装项目与开发依赖
+        run: pip install -e ".[dev,post]"
+
+      - name: just test-slow
+        run: |
+          set +e
+          just test-slow
+          code=$?
+          if [ "$code" -eq 5 ]; then
+            echo "未收集到 slow 用例（退出码 5），视为通过"
+            exit 0
+          fi
+          exit "$code"
+
+  # GPU 用例：非阻塞（docs/TESTING.md §9「初期可 continue-on-error」）。
+  # 托管 runner 无 CUDA，此时明确跳过而不是伪装成通过。
+  gpu:
+    name: gpu（非阻塞）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - uses: extractions/setup-just@v2
+
+      - name: 告知 justfile 使用 setup-python 的解释器
+        run: echo "PYCFD_PYTHON=${pythonLocation}/bin/python" >> "$GITHUB_ENV"
+
+      - name: 安装项目与开发依赖
+        run: pip install -e ".[dev,post]"
+
+      - name: 检测 CUDA
+        id: cuda
+        run: |
+          if "${PYCFD_PYTHON}" -c 'import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)'; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::runner 无可用 CUDA 设备，跳过 gpu 用例"
+          fi
+
+      - name: just test-gpu
+        if: steps.cuda.outputs.available == 'true'
+        run: just test-gpu
+
+  # 依赖审计：阻塞合并（docs/TESTING.md §9 明确不设 continue-on-error）。
+  # 首次接入很可能因 torch / vtk 的传递依赖报出既有 CVE；处理方式是升级依赖，
+  # 或在确认无影响后加 --ignore-vuln 并在下方注释写明理由与复查日期。
+  audit:
+    name: audit（依赖漏洞）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: 安装审计工具
+        run: pip install pip-audit
+
+      # 审计依据的是解析出的依赖版本，用 CPU 版 torch 即可，不必拉 CUDA wheel。
+      - name: 安装项目依赖
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
+          pip install -e ".[dev,post]"
+
+      - name: pip-audit
+        run: pip-audit --skip-editable

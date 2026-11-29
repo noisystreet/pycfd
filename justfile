@@ -31,10 +31,19 @@ test:
 test-all:
     {{PYTHON}} -m pytest -m ""
 
-# 圈复杂度 / 函数长度 / 参数个数（阈值与 AGENTS.md §2.3 的「禁止逐单元循环」互补：
-# lizard 管函数粒度，架构测试管依赖方向）
+# 只跑 slow 标记（CI 的 slow job 调用它；无匹配用例时 pytest 退出码为 5）
+test-slow:
+    {{PYTHON}} -m pytest -q -m "slow"
+
+# 只跑 gpu 标记（需 CUDA；CI 的 gpu job 会先探测设备再决定是否调用）
+test-gpu:
+    {{PYTHON}} -m pytest -q -m "gpu"
+
+# 圈复杂度 / 函数长度 / 参数个数（lizard）
 complexity:
-    lizard -C 15 -L 100 -a 6 src tests
+    # 阈值与 AGENTS.md §2.3 的「禁止逐单元循环」互补：lizard 管函数粒度，架构测试管方向。
+    # 走 `{{PYTHON}} -m` 而非裸 `lizard`：CI 里裸命令不一定在 PATH。
+    {{PYTHON}} -m lizard -C 15 -L 100 -a 6 src tests
 
 # 密钥扫描。基线文件不存在时先执行：just secrets-baseline
 secrets:
@@ -54,5 +63,9 @@ lint-docs:
 docs-baseline:
     {{PYTHON}} tools/check_markdown_width.py --write-baseline .
 
-# 提交前必跑
+# 提交前必跑（含 fmt，会就地改写工作区文件）
 check: fmt lint complexity type secrets lint-docs test
+
+# CI 专用：与 check 同源，但只做只读校验（不跑 fmt）
+ci: lint complexity type secrets lint-docs test
+
