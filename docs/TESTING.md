@@ -127,6 +127,9 @@ def test_closed_domain_conserves_mass():
 - **必须同时测三个守恒量**。动量/能量对边界更敏感，常先暴露问题。
 - 该测试对 `index_add_` 的 `neighbor == -1` 掩码错误极度敏感，是装配逻辑的守门员。
 
+**实现**：`tests/test_conservation.py`。四壁 `wall` 版测质量与能量；
+全 `periodic` 版测三量（动量在壁面版不守恒，见该文件模块文档）。
+
 ## 5. Jacobian 自校验（M3）
 
 ```python

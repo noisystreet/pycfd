@@ -7,6 +7,31 @@
 
 ## [Unreleased]
 
+### Added（封闭域守恒性测试：落实 `TESTING §4`）
+
+`docs/TESTING.md §4` 写明了要求（封闭域、三守恒量、1e-12 相对漂移，且「对 `index_add_`
+的 `neighbor == -1` 掩码错误极度敏感」），但仓库里此前**一条都没有**。
+
+新增 `tests/test_conservation.py`：2D 16×16、`piecewise` 初场（ρ: 1 → 0.5，p: 1 → 0.8）、
+跑到 t = 2.0。实测漂移：
+
+| 边界 | 质量 | 能量 | 动量 |
+|---|---|---|---|
+| 四壁 `wall` | `1.48e-16` | `1.97e-16` | `2.80e-02`（**不测**） |
+| 全 `periodic` | `1.48e-16` | `3.95e-16` | `3.67e-18` |
+
+全部落在机器精度，比 §4 要求的 1e-12 紧四个量级。
+
+**动量为什么单列**：滑移壁只约束法向速度，壁面压力仍给流体净冲量 —— 四壁版的动量不守恒
+是正确物理。只有周期域（无实体壁面）三量才都守恒。两条测试各自声明承诺，避免用「动量没
+守住」误报一个正确的实现。
+
+**副产物**：`test_periodic_box_conserves_all_three` 是 **2D 周期配对的首次验证** —— periodic
+实现时只在 1D 两端各一张面上验过 `match_periodic_faces`。
+
+另加 `test_initial_field_is_nonuniform` 守卫：若初场退化成均匀静止场，两条守恒测试会平凡
+通过 —— 那种假绿灯最难发现。
+
 ### Added（`periodic` 边界：几何配对 + 对侧单元 ghost）
 
 `CASE_FORMAT §7` 里 `periodic` 长期标「未实现」，缺的只是一处数据：`BoundaryPatch` 只存
