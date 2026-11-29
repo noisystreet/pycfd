@@ -6,6 +6,7 @@ from pycfd.case.build import (
     build_boundary_regions,
     build_initial,
     build_mesh,
+    build_viscous_model,
     check_boundaries,
 )
 from pycfd.case.parse import load_case
@@ -16,6 +17,7 @@ __all__ = [
     "build_boundary_regions",
     "build_initial",
     "build_mesh",
+    "build_viscous_model",
     "check_boundaries",
     "load_case",
 ]

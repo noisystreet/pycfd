@@ -198,14 +198,15 @@ case/
 | `mesh/` CGNS 读取 | **已实现（M0，单 zone）** | HDF5/ADF、结构化/非结构；BC 未读、多 zone 未支持 |
 | `mesh/` 结构化网格生成 | **已实现（M1）** | `build_structured`：1D/2D/3D 均匀网格，内部展开成六面体 |
 | `mesh/` 非结构 2D | 待实现（M2） | |
-| `solver/` 残差装配 | **已实现（M1）** | HLLC 面通量 → `index_add_` 散射 |
+| `solver/` 残差装配 | **已实现（M1/M2）** | HLLC 面通量 → `index_add_` 散射；可选并入预计算的粘性面通量 |
 | `solver/` 通量 | 部分实现（M1） | HLLC 已实现；Roe / Hanel 未实现 |
 | `solver/` 重构与限制器 | **已实现（M1/M2）** | 结构化逐轴差分；非结构 GG 梯度 + 限幅（须配 SSP） |
-| `solver/` 时间推进（显式） | 部分实现（M1） | RK4 / SSP-RK3 + CFL（上限按格式区分）；Euler 未实现 |
-| `solver/` 边界条件 | 部分实现（M1） | wall / symmetry / inlet / outlet / farfield；periodic 未实现 |
+| `solver/` 时间推进（显式） | 部分实现（M1/M2） | RK4 / SSP-RK3 + CFL（上限按格式区分，含显式扩散限制）；Euler 未实现 |
+| `solver/` 边界条件 | 部分实现（M1/M2） | 六种 kind 见 CASE_FORMAT §7；periodic 与等温壁未实现 |
 | `solver/` 时间推进（隐式） | 待实现（M3） | dual-time、LU-SGS |
 | `solver/` 线性求解 | 待实现（M3） | GMRES + 预条件 |
 | `solver/` Jacobian | 待实现（M3） | autograd |
+| `solver/` 粘性（NS） | **已实现（M2）** | Sutherland、面粘性通量（应力 + 导热）、`wall_no_slip`、显式扩散步长 |
 | `postprocess/` | 部分实现（M1） | `.vts` / `.vtu` / `series.pvd` 写出、残差 CSV；探针 / 守恒统计未实现 |
 | `case/` | **已实现（M1）** | TOML 解析 + §13 校验 + 网格/初场构建 + patch 双向核对 |
 | `cli.py` | 部分实现（M1） | `run` / `mesh check` / `mesh info` / `--version` |

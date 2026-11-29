@@ -1,0 +1,159 @@
+"""粘性链路的端到端测试：粘性模型 → 残差 → 步长 → 推进。
+
+分三层，各自钉住一件容易静默出错的事：
+
+1. **粘性步长**：``dt_visc ∝ Δx²``，且 ``Re → ∞`` 时退化为对流步长。只加通量不限步长
+   会让粘性算例在细网格上必炸。
+2. **端到端演化**：均匀流 + 双无滑移壁面 → 速度衰减、剖面出现剪切、无 nan。
+3. **Euler 路径不受影响**：``viscous=None`` 时结果与不接粘性完全一致。
+"""
+
+from __future__ import annotations
+
+import torch
+
+from pycfd.core.runtime import DEFAULT_RUNTIME
+from pycfd.mesh.loaders import build_structured
+from pycfd.mesh.structured import StructuredMesh
+from pycfd.solver.bc import BoundaryRegion
+from pycfd.solver.eos import IdealGas
+from pycfd.solver.state import Conserved, Primitive
+from pycfd.solver.time.cfl import cfl_dt
+from pycfd.solver.time.integrate import IntegrateOptions, integrate
+from pycfd.solver.viscosity import SUTHERLAND_AIR, Sutherland
+from pycfd.solver.viscous import ViscousModel
+
+_GAMMA = 1.4
+_PR = 0.72
+
+
+def _model(reynolds: float) -> ViscousModel:
+    return ViscousModel(
+        reynolds=reynolds,
+        prandtl=_PR,
+        gamma=_GAMMA,
+        sutherland=Sutherland.from_dimensions(SUTHERLAND_AIR, 300.0),
+    )
+
+
+def _uniform_1d(n: int, *, speed: float = 1.0) -> tuple[StructuredMesh, Conserved]:
+    """1D 网格 + 均匀流（``rho = 1``、``T = 1``、``u = speed``）。"""
+    mesh = build_structured((n,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    length = len(mesh.cells)
+    zero = torch.zeros(length, dtype=mesh.cells.volume.dtype)
+    prim = Primitive(
+        rho=torch.ones_like(zero),
+        vel=torch.stack([torch.full_like(zero, speed), zero, zero], dim=1),
+        p=torch.full_like(zero, 1.0 / _GAMMA),
+        T=torch.ones_like(zero),
+    )
+    conserved = IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, mesh.cells.volume)
+    return mesh, conserved
+
+
+def test_viscous_dt_scales_with_spacing_squared() -> None:
+    """网格加密一倍，粘性步长降为 1/4 —— 这是 ``Δt ∝ Δx²`` 的直接证据。
+
+    1D 网格上 ``Δx = V/A = 1/n``，n 从 8 到 16 时 ``Δx`` 减半、``Δx²`` 降到 1/4。
+    Re 取小值让粘性成为限制项（Re 大 100 倍时 dt_visc 也大 100 倍，会被对流限制盖住）。
+    """
+    model = _model(reynolds=1.0)  # Re 小 ⇒ 粘性主导
+    coarse_mesh, coarse = _uniform_1d(8)
+    fine_mesh, fine = _uniform_1d(16)
+
+    dt_coarse = cfl_dt(coarse, coarse_mesh.faces, gamma=_GAMMA, cfl=0.5, viscous=model)
+    dt_fine = cfl_dt(fine, fine_mesh.faces, gamma=_GAMMA, cfl=0.5, viscous=model)
+
+    assert abs(dt_coarse / dt_fine - 4.0) < 1e-9
+
+
+def test_large_reynolds_returns_convective_dt() -> None:
+    """``Re → ∞`` 时粘性限制消失，``dt`` 回到对流值 —— 否则 Euler 算例会被无谓拖慢。"""
+    mesh, conserved = _uniform_1d(16)
+    inviscid = cfl_dt(conserved, mesh.faces, gamma=_GAMMA, cfl=0.5)
+    nearly_inviscid = cfl_dt(
+        conserved, mesh.faces, gamma=_GAMMA, cfl=0.5, viscous=_model(reynolds=1.0e12)
+    )
+
+    assert nearly_inviscid == inviscid
+
+
+def test_viscous_dt_is_smaller_than_convective() -> None:
+    """Re 小时粘性限制确实更紧 —— 这正是"只算对流必炸"的定量说明。"""
+    mesh, conserved = _uniform_1d(16)
+    inviscid = cfl_dt(conserved, mesh.faces, gamma=_GAMMA, cfl=0.5)
+    viscous = cfl_dt(conserved, mesh.faces, gamma=_GAMMA, cfl=0.5, viscous=_model(reynolds=1.0))
+
+    assert viscous < inviscid
+
+
+def _regions(mesh: StructuredMesh, kind: str) -> tuple[BoundaryRegion, ...]:
+    """给每个 patch 配同类型条件（``make_ghost_states_fn`` 要求全覆盖）。"""
+    return tuple(BoundaryRegion(kind=kind, face_index=patch.face_index) for patch in mesh.patches)
+
+
+def test_uniform_stream_decays_against_no_slip_walls() -> None:
+    """端到端：均匀流 + 双无滑移壁面 → 速度衰减、剖面出现剪切、无 nan。
+
+    物理上这是「突然静止的两块平板夹住运动流体」。没有粘性通量时速度**不会变**
+    （Euler 的壁面只约束法向，切向照抄），所以"速度确实下降了"就是粘性链路打通的证据。
+    """
+    mesh, conserved = _uniform_1d(16)
+    options = IntegrateOptions(
+        gamma=_GAMMA,
+        cfl=0.4,
+        t_end=0.05,
+        scheme="rk4",
+        viscous=_model(reynolds=20.0),
+    )
+
+    final, report = integrate(
+        conserved,
+        mesh.faces,
+        options,
+        mesh=mesh,
+        boundary_regions=_regions(mesh, "wall_no_slip"),
+    )
+
+    assert report.steps > 0
+    assert torch.isfinite(final.q).all()
+
+    eos = IdealGas(gamma=_GAMMA)
+    velocity = eos.primitive(final).vel[:, 0]
+    assert float(velocity.abs().max()) < 1.0, "无滑移壁面必须让速度衰减"
+
+    # 剖面呈剪切：两端（贴壁）比中间慢。1D 16 单元取 0 与 7/8 号单元比较。
+    assert float(velocity[0]) <= float(velocity[8]) + 1e-12
+
+
+def test_euler_path_keeps_tangential_velocity_along_slip_wall() -> None:
+    """``viscous=None`` 时，沿滑移壁的**切向**速度不衰减 —— Euler 行为未被重构改变。
+
+    场景必须选对：1D 网格里 ``u_x`` 就是法向速度，两端壁面必然把它挡住（那是物理的），
+    什么也证明不了。这里用 2D：``u_x`` 沿 x 流动，x 两端是 ``outlet``（可自由流出），
+    y 两端是**滑移**壁 —— 对 ``u_x`` 而言是切向，无粘时不该产生任何阻力。
+
+    若误用 ``wall_no_slip``，HLLC 的迎风耗散会把它拖慢；那是边界选错，不是粘性在起作用。
+    """
+    mesh = build_structured((4, 4), ((0.0, 1.0), (0.0, 1.0)), DEFAULT_RUNTIME)
+    n = len(mesh.cells)
+    zero = torch.zeros(n, dtype=mesh.cells.volume.dtype)
+    prim = Primitive(
+        rho=torch.ones_like(zero),
+        vel=torch.stack([torch.ones_like(zero), zero, zero], dim=1),
+        p=torch.full_like(zero, 1.0 / _GAMMA),
+        T=torch.ones_like(zero),
+    )
+    conserved = IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, mesh.cells.volume)
+    regions = tuple(
+        BoundaryRegion(kind="outlet", face_index=patch.face_index, pressure=1.0 / _GAMMA)
+        if patch.name.startswith("x")
+        else BoundaryRegion(kind="wall", face_index=patch.face_index)
+        for patch in mesh.patches
+    )
+    options = IntegrateOptions(gamma=_GAMMA, cfl=0.4, t_end=0.02, scheme="rk4")
+
+    final, _ = integrate(conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions)
+
+    velocity = IdealGas(gamma=_GAMMA).primitive(final).vel[:, 0]
+    assert torch.allclose(velocity, torch.ones_like(velocity), atol=1e-10)

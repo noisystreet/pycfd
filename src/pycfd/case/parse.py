@@ -72,7 +72,7 @@ _OUTPUT_KEYS = frozenset({"dir", "format", "fields", "residual_csv", "pvd", "eve
 _IMPLEMENTED = {
     "mesh.kind": ("structured", "file"),
     "mesh.format": ("auto", "cgns"),
-    "physics.model": ("euler",),
+    "physics.model": ("euler", "navier_stokes"),
     "initial.kind": ("uniform", "piecewise"),
     "time.scheme": ("rk4", "ssp_rk3"),
     "numerics.flux": ("hllc",),
@@ -320,15 +320,34 @@ def _parse_freestream(raw: dict[str, Any], source: Path) -> FreestreamConfig:
 
 
 def _check_viscous_fields(
-    physics: PhysicsConfig, raw_physics: dict[str, Any], source: Path
+    physics: PhysicsConfig,
+    raw_physics: dict[str, Any],
+    freestream: FreestreamConfig | None,
+    source: Path,
 ) -> None:
-    """``reynolds`` / ``sutherland`` 只对粘性（``navier_stokes``）生效。
+    """粘性相关字段的两个方向都要管。
 
-    Euler 下显式给出等于「配了不生效」—— 按本仓一贯做法拒绝，而不是让用户以为自己
-    开了粘性。``navier_stokes`` 本身仍被 :func:`_require_implemented` 拦住，所以这里
-    只看 Euler 分支。
+    **``navier_stokes``**：必须给 ``[freestream]`` 与 ``reynolds``。前者是因为
+    ``S* = S/T_ref`` 只能由 ``T_ref = T_∞`` 定（ADR 0003），没有任何替代来源；后者是因为
+    ``Re`` 是唯一的粘性强度输入。
+
+    **``euler``**：显式给出 ``reynolds`` / ``sutherland`` 等于「配了不生效」—— 按本仓
+    一贯做法拒绝，而不是让用户以为自己开了粘性。
     """
-    if physics.model != "euler":
+    if physics.model == "navier_stokes":
+        if freestream is None:
+            _fail(
+                source,
+                "physics",
+                'model = "navier_stokes" 需要 [freestream]：Sutherland 的 S* = S/T_ref，'
+                "而 T_ref 只能是来流温度 T_inf（ADR 0003）",
+            )
+        if physics.reynolds is None:
+            _fail(
+                source,
+                "physics",
+                'model = "navier_stokes" 需要 reynolds：Re 唯一确定 mu_ref，算例不再填 Pa.s 的 mu',
+            )
         return
     if physics.reynolds is not None:
         _fail(
@@ -652,7 +671,7 @@ def load_case(path: str | Path) -> Case:
             "要么删掉这一行，要么改用文件网格",
         )
 
-    _check_viscous_fields(physics_config, section("physics"), source)
+    _check_viscous_fields(physics_config, section("physics"), freestream, source)
 
     return Case(
         name=name,

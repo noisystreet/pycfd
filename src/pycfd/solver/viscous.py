@@ -62,8 +62,11 @@ import torch
 
 from pycfd.mesh.cells import Cells
 from pycfd.mesh.topology import Faces
+from pycfd.solver.assemble import ViscousFluxes
+from pycfd.solver.bc import GhostStatesFn
+from pycfd.solver.eos import IdealGas
 from pycfd.solver.gradient import cell_gradient, interpolation_weight
-from pycfd.solver.state import N_DIM, N_VARS, Primitive
+from pycfd.solver.state import N_DIM, N_VARS, Conserved, Primitive
 from pycfd.solver.viscosity import Sutherland
 
 
@@ -94,6 +97,54 @@ class ViscousModel:
             raise ValueError(f"Pr 必须 > 0，收到 {self.prandtl!r}")
         if not self.gamma > 1.0:
             raise ValueError(f"gamma 必须 > 1，收到 {self.gamma!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class ViscousOperator:
+    """把「算一次粘性通量」所需的全部依赖打包，对外表现为 ``状态 → ViscousFluxes``。
+
+    Attributes:
+        faces: 面拓扑（内部面在前）。
+        cells: 单元几何（体积与中心）。
+        model: 粘性参数。
+        gamma: 比热比（用于从守恒量还原温度）。
+        ghost: 边界 ghost 状态函数；给出时壁面才有摩擦。
+        gradient_method: 传给 :func:`cell_gradient` 的算子名。
+
+    Note:
+        做成**可调用对象**而不是一次性张量，是因为粘性通量依赖当前状态（梯度随状态变），
+        RK 每个阶段都必须重算 —— 跨阶段缓存会静默引入一层时间误差，而且看不出来。
+        参数打包也是必需的：``viscous_flux`` 已有 6 个参数，再往 stepper 里平铺会撞
+        复杂度门禁。
+    """
+
+    faces: Faces
+    cells: Cells
+    model: ViscousModel
+    gamma: float
+    ghost: GhostStatesFn | None = None
+    gradient_method: str = "green_gauss"
+
+    def fluxes(self, conserved: Conserved) -> ViscousFluxes:
+        """当前状态下的粘性面通量。"""
+        eos = IdealGas(gamma=self.gamma)
+        prim = eos.primitive(conserved)
+        ghost_prim = None
+        if self.ghost is not None:
+            ghost_q = self.ghost(conserved)
+            # volume 只是 Conserved 的必填字段，这里只借它转成 Primitive。
+            placeholder = torch.ones(ghost_q.shape[0], dtype=ghost_q.dtype, device=ghost_q.device)
+            ghost_prim = eos.primitive(Conserved(q=ghost_q, volume=placeholder))
+        return ViscousFluxes(
+            viscous_flux(
+                prim,
+                self.faces,
+                self.cells,
+                self.model,
+                ghost=ghost_prim,
+                gradient_method=self.gradient_method,
+            )
+        )
 
 
 def viscous_flux(

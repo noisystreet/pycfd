@@ -253,7 +253,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     ``--cfl`` / ``--t-end`` / ``--max-steps`` 三个覆盖项是给调试用的 —— 想先用
     小步长快跑一遍看是否稳定，不必改算例文件。
     """
-    from pycfd.case import build_boundary_regions, build_initial, build_mesh, load_case
+    from pycfd.case import (
+        build_boundary_regions,
+        build_initial,
+        build_mesh,
+        build_viscous_model,
+        load_case,
+    )
     from pycfd.core.runtime import Runtime
     from pycfd.mesh.structured import StructuredMesh
     from pycfd.mesh.unstructured import UnstructuredMesh
@@ -283,6 +289,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
         gradient=case.numerics.gradient,
+        # 粘性模型同时决定残差里的粘性通量与显式扩散的步长上限；两者由 integrate 一并接管。
+        viscous=build_viscous_model(case),
     )
     # 格式与网格类型不匹配时**在推进前**报错：跑完几千步才发现写不出场太浪费。
     _resolve_output_format(case, mesh)

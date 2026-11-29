@@ -1,0 +1,80 @@
+schema_version = 1
+name = "couette_decay"
+
+# 粘性链路的最小可用算例：两块静止的无滑移平板夹住初始均匀流动（u = 1、M ≈ 0.85）。
+# 物理上没有解析解（这是 Stokes 第一类问题的双向版），但**定性判据明确**：
+#   - 速度必须衰减（无粘时不会）
+#   - 剖面必须出现剪切（贴着壁面慢、中间快）
+#   - 不能出 nan
+# 这三条已被 tests/test_viscous_integration.py 钉住；本算例用来验证 CLI 端到端能跑通。
+#
+# 注意 [initial] 里写的是**无量纲值**：case/ 的 [freestream] 归一化尚未实现
+# （见 docs/CASE_FORMAT.md §5.2 的告警），所以这里的 rho/p 必须已经是归一化后的数。
+# 取来流 p_inf = 101325 Pa、T_inf = 300 K 时：rho* = 1、p* = 1/gamma ≈ 0.7143。
+
+[compute]
+device = "cpu"
+dtype  = "float64"
+
+[mesh]
+kind  = "structured"
+dim   = 2
+nx    = 4
+ny    = 32
+x_min = 0.0
+x_max = 1.0
+y_min = 0.0
+y_max = 1.0
+
+[physics]
+model        = "navier_stokes"
+gamma        = 1.4
+gas_constant = 287.0
+reynolds     = 200.0
+prandtl      = 0.72
+# sutherland 用空气默认 110.4 K，无需显式写
+
+[freestream]
+mach        = 0.85
+pressure    = 101325.0
+temperature = 300.0
+
+[initial]
+kind = "uniform"
+
+[initial.state]
+rho = 1.0
+u   = 1.0
+v   = 0.0
+w   = 0.0
+p   = 0.7142857142857143
+
+# y 两端是无滑移壁（粘性算例**必须**用它，否则壁面摩擦整块丢失）；
+# x 两端是出口，让 u 能自由流出，避免把算例变成封闭腔。
+[boundary.y_min]
+kind = "wall_no_slip"
+
+[boundary.y_max]
+kind = "wall_no_slip"
+
+[boundary.x_min]
+kind = "outlet"
+p    = 0.7142857142857143
+
+[boundary.x_max]
+kind = "outlet"
+p    = 0.7142857142857143
+
+[time]
+scheme   = "rk4"
+cfl      = 0.4
+t_end    = 0.05
+max_steps = 400
+
+[numerics]
+flux           = "hllc"
+reconstruction = "first_order"
+
+[output]
+dir     = "output/couette_decay"
+format  = "vts"

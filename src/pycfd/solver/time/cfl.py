@@ -13,11 +13,14 @@
 
 from __future__ import annotations
 
+import warnings
+
 import torch
 
 from pycfd.mesh.topology import Faces
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.state import Conserved, Primitive
+from pycfd.solver.viscous import ViscousModel
 
 #: 各时间格式的 CFL 上限（保守值）。
 #:
@@ -32,6 +35,13 @@ SCHEME_MAX_CFL: dict[str, float] = {
 
 #: 未指定格式时的默认上限（按 RK4，保持既有调用点行为）。
 MAX_CFL: float = SCHEME_MAX_CFL["rk4"]
+
+#: 显式扩散的安全系数：``dt_visc = C * Δx^2 / (2 ν)``。
+#:
+#: 一维显式扩散的稳定界是 ``ν dt / Δx^2 <= 1/2``，即 ``dt <= Δx^2/(2ν)``。取 ``C = 0.5``
+#: 留一半余量：多维时各方向的限制会叠加（三维可达 1/6），而这里只按体积立方根估一个
+#: ``Δx``，本来就偏乐观。宁可让粘性算例多走几步，也不要它"跑三步就 nan"。
+VISCOUS_SAFETY: float = 0.5
 
 
 def _spectral_area(
@@ -55,6 +65,7 @@ def cfl_dt(
     gamma: float,
     cfl: float,
     max_cfl: float = MAX_CFL,
+    viscous: ViscousModel | None = None,
 ) -> float:
     """按 CFL 数估计显式步长。
 
@@ -63,6 +74,12 @@ def cfl_dt(
         faces: 面拓扑，须满足「内部面在前」。
         gamma: 比热比。
         cfl: CFL 数，须落在 ``(0, MAX_CFL]``。
+        viscous: 粘性模型；给出时取「对流 + 粘性」两个限制的**较小值**。
+
+    Note:
+        粘性限制是 ``dt <= C·Δx²/(2ν)``，其中 ``ν = μ/ρ`` 取当前温度下的无量纲运动粘度，
+        ``Δx`` 取 ``V/max(A_f)``（见 :func:`_cell_spacing`）。**只算对流限制会让粘性算例
+        必炸**：细网格上 ``dt_visc ∝ Δx²`` 会比对流的 ``dt ∝ Δx`` 小一到几个量级。
 
     Returns:
         标量步长 ``dt``（无量纲，单位 ``t_ref``）。
@@ -110,4 +127,40 @@ def cfl_dt(
     total.index_add_(0, owner, spectral)
     # 孤立单元（总和为 0）没有步长限制，用 1 避免除零；它本身会被几何自检拦住。
     safe_total = torch.where(total > 0.0, total, torch.ones_like(total))
-    return float(cfl * (conserved.volume / safe_total).min())
+    convective = float(cfl * (conserved.volume / safe_total).min())
+    if viscous is None:
+        return convective
+    return min(convective, _viscous_dt(conserved, faces, prim, viscous))
+
+
+def _cell_spacing(conserved: Conserved, faces: Faces) -> torch.Tensor:
+    """单元特征长度 ``Δx_i = V_i / max_f A_f``。
+
+    **不能用 ``V^(1/3)``**：那等于假设单元是立方体。1D 网格上 ``V = A·Δx``，真实
+    ``Δx = V/A``，而 ``V^(1/3)`` 会把它放大（实测 16 单元的 1D 网格上放大约 2.5 倍）；
+    2D 同理。后果是粘性步长被高估，等到真正发散才发现，而不是在这里保守。
+
+    ``V/max_A`` 在立方体上等于边长、在 1D 上精确、在薄片上等于厚度 —— 三种常见形状都对。
+    """
+    owner = faces.owner
+    max_area = torch.zeros_like(conserved.volume)
+    # ``index_reduce_`` 带一条 "in beta" 的 UserWarning。功能正确（amax 已稳定多年），但
+    # 本函数**每步都调**，不静默的话 CLI 会把警告刷满屏，反而掩盖真正的告警。
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="index_reduce.*in beta", category=UserWarning)
+        max_area.index_reduce_(0, owner, faces.area, "amax")
+    safe_area = torch.where(max_area > 0.0, max_area, torch.ones_like(max_area))
+    return conserved.volume / safe_area
+
+
+def _viscous_dt(
+    conserved: Conserved, faces: Faces, prim: Primitive, viscous: ViscousModel
+) -> float:
+    """显式扩散步长上限 ``C·Δx²/(2ν)``，取全场最小值。
+
+    ``ν = mu_hat(T_hat) / (Re * rho_hat)`` —— ``Re`` 在分母：它**越大**（粘性越小），
+    允许的步长越大，Euler 极限下这条限制自动消失。
+    """
+    kinematic = viscous.sutherland(prim.T) / (viscous.reynolds * prim.rho)
+    spacing = _cell_spacing(conserved, faces)
+    return float((VISCOUS_SAFETY * spacing * spacing / (2.0 * kinematic)).min())

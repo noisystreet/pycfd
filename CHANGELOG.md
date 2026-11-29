@@ -7,6 +7,46 @@
 
 ## [Unreleased]
 
+### Added（NS 可用：`model = "navier_stokes"` 打通端到端，TODO T3+T4）
+
+三块零件（Sutherland、粘性通量、no-slip 壁面）接起来了，`navier_stokes` 从"能解析但被拒"
+变成能跑。
+
+**接线路径**：`case/build.build_viscous_model` 把 `[physics]` + `[freestream]` 转成
+`ViscousModel`（`S* = S/T_∞` 只在这里无量纲化一次）→ `IntegrateOptions.viscous` →
+`solver/viscous.ViscousOperator`（可调用对象，每阶段按当前状态重算通量）→ `assemble`。
+
+**parse 层补三条校验**：NS 缺 `[freestream]` 报错（`S*` 没有替代来源）、NS 缺 `reynolds`
+报错、Euler 下给粘性字段报错。
+
+**粘性时间步限制**（T4，与上面必须同批落地）：`cfl_dt(..., viscous=model)` 取对流与显式
+扩散的较小值。
+
+踩到一个真问题：第一版用 `Δx = V^(1/3)` 估特征长度，结果粘性限制**从不生效** —— 实测
+所有 Re 的 `dt` 都恰好等于对流值。原因是 `V^(1/3)` 假设单元是立方体，而 1D 网格上真实
+`Δx = V/A`，被高估约 2.5 倍。改用 `Δx = V / max_f A_f`（立方体上=边长、1D 精确、薄片上
+=厚度）后恢复正常：n=8→16 时 `dt` 精确降为 1/4，Re=1e12 时与对流值完全相等。
+
+**端到端算例 `cases/couette_decay.toml`**：两块静止无滑移平板夹住初始均匀流（M≈0.85、
+Re=200）。t=0.05 的 `u_x` 剖面：
+
+```
+0.639  0.956  0.996  1.000  ...(中心 1.000)...  0.996  0.956  0.639
+```
+
+壁面减速、中心不动、剖面**对称**，影响深度约 3 层（`sqrt(νt) ≈ 0.016`）—— 与
+Rayleigh/Stokes 第一类问题的边界层增长量级一致。无粘时这个剖面不会出现。
+
+**测试**（+8 条）：粘性步长按 `Δx²` 缩放、`Re→∞` 回到对流值、Re 小时限制更紧；
+端到端速度衰减 + 剖面剪切；Euler 路径沿滑移壁的切向速度不变（这条一开始我用 1D 网格写，
+那里面 `u_x` 就是法向速度，两端壁面必然挡住它 —— 换成 2D + outlet 才有意义）。
+
+**文档**：ARCHITECTURE §7 加"粘性（NS）"行并更新边界/装配/时间推进状态；CASE_FORMAT §5.1
+把 `model` 从"尚未实现"改为已实现，并补上"NS 必须给 `[freestream]`"；TODO 的 T1–T4 全部
+标记完成，附端到端剖面。
+
+just ci 全绿 341 passed（+8），basedpyright 0 errors。
+
 ### Added（`assemble` 接入粘性通量，TODO T2）
 
 `assemble` 新增可选 `viscous: ViscousFluxes` 参数，把 `(n_faces, 5)` 的粘性面通量并入

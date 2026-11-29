@@ -19,13 +19,14 @@ from pycfd.mesh.structured import StructuredMesh
 from pycfd.mesh.topology import Faces
 from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.assemble import FaceStates, FaceStatesFn
-from pycfd.solver.bc import BoundaryRegion, make_ghost_states_fn
+from pycfd.solver.bc import BoundaryRegion, GhostStatesFn, make_ghost_states_fn
 from pycfd.solver.limiters import LimiterFn, resolve_limiter
 from pycfd.solver.reconstruct import muscl_face_states, muscl_face_states_unstructured
 from pycfd.solver.state import Conserved, Residual
 from pycfd.solver.time.cfl import SCHEME_MAX_CFL, cfl_dt
 from pycfd.solver.time.rk4 import rk4_step
 from pycfd.solver.time.ssp_rk3 import ssp_rk3_step
+from pycfd.solver.viscous import ViscousModel, ViscousOperator
 
 #: 单步推进函数的统一签名：``(状态, 面拓扑, *, gamma, dt) -> (新状态, 起始残差)``。
 _Stepper = Callable[..., "tuple[Conserved, Residual]"]
@@ -54,6 +55,10 @@ class IntegrateOptions:
     #: 结构化网格走逐轴差分，**不看这个字段**（`case/parse.py` 对「结构化 + 显式给
     #: gradient」直接报错，避免「配了但不生效」）。
     gradient: str = "green_gauss"
+    #: 粘性模型。``None`` 表示纯 Euler；给出时它**同时**影响残差（粘性通量）与步长
+    #: （显式扩散限制）。这两个必须一起生效：只加通量不限步长会在细网格上必炸，
+    #: 只限步长不加通量则是在白算慢。
+    viscous: ViscousModel | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +168,34 @@ def _build_face_states(
 StepCallback = Callable[[int, float, Conserved], None]
 
 
+def _build_viscous_operator(
+    options: IntegrateOptions,
+    mesh: StructuredMesh | UnstructuredMesh | None,
+    faces: Faces,
+    ghost: GhostStatesFn | None,
+) -> ViscousOperator | None:
+    """把 ``options.viscous`` 包成算子；``None`` 时返回 ``None``（纯 Euler）。
+
+    Raises:
+        ValueError: 配了粘性却没给 ``mesh`` —— 粘性通量需要单元几何（体积与中心）。
+    """
+    if options.viscous is None:
+        return None
+    if mesh is None:
+        raise ValueError(
+            "配置了粘性模型但没有 mesh：粘性通量需要单元几何（体积与面插值权重）。"
+            "调用 integrate(..., mesh=mesh)"
+        )
+    return ViscousOperator(
+        faces=faces,
+        cells=mesh.cells,
+        model=options.viscous,
+        gamma=options.gamma,
+        ghost=ghost,
+        gradient_method=options.gradient,
+    )
+
+
 def integrate(
     conserved: Conserved,
     faces: Faces,
@@ -190,6 +223,7 @@ def integrate(
     stepper = _resolve_stepper(options.scheme)
     max_cfl = SCHEME_MAX_CFL[options.scheme]
     face_states = _build_face_states(options, mesh, faces, boundary_regions)
+    viscous = _build_viscous_operator(options, mesh, faces, face_states.ghost)
 
     state = conserved
     t = 0.0
@@ -207,13 +241,27 @@ def integrate(
             break
 
         dt = min(
-            cfl_dt(state, faces, gamma=options.gamma, cfl=options.cfl, max_cfl=max_cfl),
+            cfl_dt(
+                state,
+                faces,
+                gamma=options.gamma,
+                cfl=options.cfl,
+                max_cfl=max_cfl,
+                viscous=options.viscous,
+            ),
             remaining,
         )
         if dt <= 0.0:
             break
 
-        state, residual = stepper(state, faces, gamma=options.gamma, dt=dt, face_states=face_states)
+        state, residual = stepper(
+            state,
+            faces,
+            gamma=options.gamma,
+            dt=dt,
+            face_states=face_states,
+            viscous=viscous,
+        )
         t += dt
         steps += 1
         current_rms = _rms(residual.dudt)

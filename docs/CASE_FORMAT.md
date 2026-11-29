@@ -94,10 +94,10 @@ hexahedron / tetra / wedge / pyramid 混合单元）；`case/` 侧的接线与�
 
 | 键 | 类型 | 默认 | 约束 |
 |----|------|------|------|
-| `model` | str | 必填 | `"euler"`；`"navier_stokes"` 已可解析但**尚未实现**（面粘性通量待落地） |
+| `model` | str | 必填 | `"euler"` / `"navier_stokes"`（M2 已实现） |
 | `gamma` | float | `1.4` | `> 1.0` |
 | `gas_constant` | float | `287.0` | `> 0`，单位 J/(kg·K) |
-| `reynolds` | float | — | `> 0`；**只对 `navier_stokes`**。Euler 下给出即报错 |
+| `reynolds` | float | — | `> 0`；**只对 `navier_stokes`**（必填）。Euler 下给出即报错 |
 | `sutherland` | float | `110.4` | `> 0`，单位 K；**只对 `navier_stokes`**。空气默认值 |
 | `prandtl` | float | `0.72` | `> 0`；粘性流动使用 |
 
@@ -111,6 +111,9 @@ Sutherland 又要求 `mu_ref = mu(T_∞)`。两者必须相等，因此**给 `Re
 
 `reynolds` / `sutherland` 只对 `navier_stokes` 生效；`model = "euler"` 时显式给出会直接
 报错（`sutherland` 的空气默认值已内置，无需也不会被写进 Euler 算例）。
+
+`model = "navier_stokes"` 还**必须**给 `[freestream]`：`S* = S/T_∞` 里的 `T_ref` 只能
+取来流温度（ADR 0003），没有替代来源。缺了会在解析阶段报错，而不是让求解器去猜。
 
 粘性模型本身见 [solver/viscosity.py](../src/pycfd/solver/viscosity.py) 的模块文档：
 归一化后 `mû(T̂) = T̂^{3/2}(1 + S*)/(T̂ + S*)`，其中 `S* = S / T_ref`，`mu_suth` 与

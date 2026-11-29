@@ -166,13 +166,54 @@ def test_sutherland_default_is_air(tmp_path: Path) -> None:
     assert math.isclose(case.physics.sutherland, 110.4, rel_tol=0.0, abs_tol=1e-12)
 
 
-def test_navier_stokes_still_rejected(tmp_path: Path) -> None:
-    """``navier_stokes`` 在面粘性通量落地前仍被拒 —— 字段能解析不等于功能可用。"""
-    with pytest.raises(CaseError, match="尚未实现"):
+def test_navier_stokes_requires_freestream(tmp_path: Path) -> None:
+    """``navier_stokes`` 缺 ``[freestream]`` 必须报错。
+
+    Sutherland 的 ``S* = S/T_ref`` 只能由 ``T_ref = T_∞`` 定（ADR 0003），没有替代来源 ——
+    所以这不是"建议给"，而是缺了就算不出粘度。
+    """
+    with pytest.raises(CaseError, match="freestream"):
         _load(
             tmp_path,
             physics='\n[physics]\nmodel = "navier_stokes"\nreynolds = 1.0e5\n',
         )
+
+
+def test_navier_stokes_requires_reynolds(tmp_path: Path) -> None:
+    """``navier_stokes`` 缺 ``reynolds`` 必须报错 —— Re 是唯一的粘性强度输入。"""
+    with pytest.raises(CaseError, match="需要 reynolds"):
+        _load(
+            tmp_path,
+            physics='\n[physics]\nmodel = "navier_stokes"\n',
+            extra=_FREESTREAM,
+        )
+
+
+def test_navier_stokes_is_accepted_with_both_inputs(tmp_path: Path) -> None:
+    """给了 ``[freestream]`` 与 ``reynolds`` 后可以解析，并产出粘性模型。"""
+    from pycfd.case import build_viscous_model
+
+    case = _load(
+        tmp_path,
+        physics='\n[physics]\nmodel = "navier_stokes"\nreynolds = 1.0e5\n',
+        extra=_FREESTREAM,
+    )
+
+    assert case.physics.model == "navier_stokes"
+    model = build_viscous_model(case)
+    assert model is not None
+    assert model.reynolds == pytest.approx(1.0e5)
+    # S* = S / T_inf：无量纲化在 case 层完成，求解器只看见 S*
+    assert model.sutherland.sutherland_ratio == pytest.approx(SUTHERLAND_AIR / 300.0)
+
+
+def test_euler_case_has_no_viscous_model(tmp_path: Path) -> None:
+    """Euler 算例不产出粘性模型 —— 这是 ``viscous=None`` 一路传下去的来源。"""
+    from pycfd.case import build_viscous_model
+
+    case = _load(tmp_path)
+
+    assert build_viscous_model(case) is None
 
 
 def test_reynolds_must_be_positive(tmp_path: Path) -> None:

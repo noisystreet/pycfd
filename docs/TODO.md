@@ -48,33 +48,42 @@
 - `test_uniform_flow_with_constant_viscosity_still_has_zero_residual`：均匀流 + 真实
   `viscous_flux`，残差为零。
 
-## T3. `build/` 把配置转成 `ViscousModel`，放开 `model` 枚举
+## ~~T3. `build/` 产出 `ViscousModel`，放开 `model` 枚举~~ ✅ 已完成
 
-**改哪里。** `case/build.py` 目前不产出 `ViscousModel`。需要：
-`Sutherland.from_dimensions(physics.sutherland, freestream.temperature)` 提供 `S*`，
-`reynolds` / `prandtl` / `gamma` 直接搬。**注意 `T_ref` 只能取 `T_∞`**，所以 NS 算例
-必须给 `[freestream]` —— 缺了要在 `parse` 阶段报错，而不是在 build 里 KeyError。
+`build_viscous_model(case)` 把 `[physics]` + `[freestream]` 转成 `ViscousModel`；
+`S* = S/T_∞` 的无量纲化只发生在这里一次。`model = "navier_stokes"` 已放开。
 
-**验收。**
-- `parse`：`navier_stokes` 缺 `[freestream]` → 明确报错（"NS 需要 T_∞ 来定 S*"）。
-- `parse`：`navier_stokes` 缺 `reynolds` → 明确报错。
-- 放开 `_IMPLEMENTED["physics.model"]` 后，上面两条校验仍各有一条测试。
-- `just ci` 全绿；新增一个 `cases/` 下的 NS 算例（如平板 Couette）能跑完。
+配套校验（都在 `parse` 阶段，各有测试）：
 
-## T4. 粘性时间步限制（**与 T2/T3 必须同一批落地**）
+- `navier_stokes` 缺 `[freestream]` → 报错（`S*` 没有替代来源）。
+- `navier_stokes` 缺 `reynolds` → 报错。
+- Euler 下显式给 `reynolds`/`sutherland` → 报错（配了不生效）。
 
-**为什么。** `cfl_dt` 只按对流波速限制。粘性算例在细网格上 `Δt_visc ∝ Δx²/ν` 会比
-对流 `Δt` 小一到几个量级，只算对流的步长会**直接发散**，而现象是"跑了 3 步就 nan"，
-很难定位。
+## ~~T4. 粘性时间步限制~~ ✅ 已完成
 
-**改哪里。** `solver/time.py` 的 `cfl_dt` 加粘性项：
-`dt = min(dt_conv, C_visc·Δx²·Re/(2·mu_hat))`。`C_visc` 是显式扩散的安全系数，
-取 0.5 并在文档说明来源。
+`cfl_dt(..., viscous=model)` 取「对流 / 显式扩散」两个限制的较小值。
 
-**验收。**
-- 单测：纯导热（`u = 0`、温度梯度）在固定网格上稳定，且 `dt` 随 `Δx²` 缩放（加密一倍，
-  `dt` 降为 1/4）。
-- 单测：`Re → ∞` 时 `dt` 回到对流的 `cfl_dt`（不因加入粘性项而变慢）。
+**踩到一个真问题**：第一版用 `Δx = V^(1/3)` 估特征长度，结果粘性限制**从不生效**
+（实测所有 Re 的 `dt` 都等于对流值）—— 因为 `V^(1/3)` 等于假设单元是立方体，1D 网格上
+真实 `Δx = V/A`，被高估了约 2.5 倍。改用 `Δx = V / max_f A_f`（立方体上等于边长、1D 上
+精确、薄片上等于厚度）后，粘性限制才正常起作用。
+
+验收结果：
+
+- `test_viscous_dt_scales_with_spacing_squared`：n=8→16，`dt` 精确降为 1/4。
+- `test_large_reynolds_returns_convective_dt`：Re=1e12 时与对流值**完全相等**。
+- `test_viscous_dt_is_smaller_than_convective`：Re=1 时确实更紧。
+
+## 端到端验证（`cases/couette_decay.toml`）
+
+两块静止无滑移平板夹住初始均匀流（M≈0.85、Re=200）。t=0.05 后 `u_x` 剖面：
+
+```
+0.639  0.956  0.996  1.000  ...(中心保持 1.000)...  0.996  0.956  0.639
+```
+
+壁面减速、中心不动、剖面**对称**，影响深度约 3 层（`sqrt(νt) ≈ 0.016`）—— 与
+Rayleigh/Stokes 第一类问题的边界层增长量级一致。无粘时这个剖面**完全不会出现**。
 
 ## 已知不做（明确排除，避免被当成遗漏）
 

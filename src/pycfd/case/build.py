@@ -29,6 +29,8 @@ from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.bc import BoundaryRegion
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.state import Conserved, Primitive
+from pycfd.solver.viscosity import Sutherland
+from pycfd.solver.viscous import ViscousModel
 
 #: 各维度下**非退化**的坐标轴。其余轴的 patch 视为退化方向。
 _ACTIVE_AXES: dict[int, tuple[str, ...]] = {
@@ -248,3 +250,36 @@ def check_boundaries(
             "每个非退化方向的 patch 都必须显式给出 kind"
         )
     return tuple(resolved)
+
+
+def build_viscous_model(case: Case) -> ViscousModel | None:
+    """把 ``[physics]`` + ``[freestream]`` 转成求解器侧的粘性模型。
+
+    Args:
+        case: 已校验的算例。
+
+    Returns:
+        ``model = "navier_stokes"`` 时返回 :class:`ViscousModel`；否则 ``None``（纯 Euler）。
+
+    Note:
+        ``S*`` 的无量纲化**只在这里发生一次**：``Sutherland.from_dimensions`` 接收有量纲的
+        ``S`` 与 ``T_ref = T_∞``，之后求解器只看见 ``S*``。这样「有量纲」不会越过 ``case/``
+        边界（AGENTS §2.2）。
+
+    Raises:
+        CaseError: ``navier_stokes`` 却缺 ``[freestream]`` 或 ``reynolds``。正常情况下
+            ``parse`` 已经拦住，这里是给直接构造 ``Case`` 的调用方的兜底。
+    """
+    if case.physics.model != "navier_stokes":
+        return None
+    if case.freestream is None:
+        raise CaseError(f"{case.source}: navier_stokes 需要 [freestream]（提供 T_inf）")
+    if case.physics.reynolds is None:
+        raise CaseError(f"{case.source}: navier_stokes 需要 reynolds")
+
+    return ViscousModel(
+        reynolds=case.physics.reynolds,
+        prandtl=case.physics.prandtl,
+        gamma=case.physics.gamma,
+        sutherland=Sutherland.from_dimensions(case.physics.sutherland, case.freestream.temperature),
+    )
