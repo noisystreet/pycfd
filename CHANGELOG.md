@@ -7,6 +7,22 @@
 
 ## [Unreleased]
 
+### Docs（新增 `docs/TODO.md`：粘性链路的剩余接线）
+
+把「Sutherland / `[physics]` 字段 / `viscous_flux` 三块零件已就位但互不连接」这件事写成
+四项可执行待办，每项附**验收判据**，完成一项删一项：
+
+- **T1 壁面 no-slip ghost** —— 放开 NS 的前置条件。现状是"法向导数置零"，用它算 Couette
+  壁面摩擦恒为零，而结果看起来跑完了。
+- **T2 `assemble` 接入粘性通量** —— 验收要求 Euler 算例**逐位不变**（323 条测试不改断言）。
+- **T3 `build/` 产出 `ViscousModel` 并放开 `model` 枚举** —— 附两条 parse 校验（NS 缺
+  `[freestream]` / 缺 `reynolds` 各报错）。
+- **T4 粘性时间步限制** —— 与 T2/T3 **必须同一批落地**：`cfl_dt` 只算对流，细网格上
+  `Δt_visc ∝ Δx²/ν` 会让人在"跑 3 步就 nan"里浪费半天。
+
+另记"已知不做"（非正交修正、面粘度迭代、湍流模型），避免被当成遗漏。
+`docs/README.md` 索引已登记。
+
 ### Added（面粘性通量 `solver/viscous.py`，仍不接线）
 
 NS 相对 Euler 多出的通量，`ViscousModel(reynolds, prandtl, gamma, sutherland)` +

@@ -24,6 +24,7 @@
 | [DATA_MODEL.md](DATA_MODEL.md) | 三条铁律、单位与量纲、`Runtime`、网格容器（`Faces`/`Cells`/`BoundaryPatch`）、求解器容器（`Conserved`/`Primitive`/`Residual`/`SolverState`）、残差装配符号与散射、dtype/device 策略（含实测）、Jacobian 约定、缓存与失效、变更流程 | 已定稿（M1 修订） |
 | [CASE_FORMAT.md](CASE_FORMAT.md) | 算例 TOML v1：`compute`/`mesh`/`physics`/`initial`/`boundary`/`time`/`numerics`/`output`/`restart`，两份完整示例，12 条校验规则，版本演进 | 已定稿（M1 修订） |
 | [TESTING.md](TESTING.md) | 测试优先级、目录与标记、收敛阶范式、守恒性、Jacobian 自校验、架构约束测试、后端矩阵、golden 约定、CI 矩阵、性能基线 | 已定稿（M1 修订） |
+| [TODO.md](TODO.md) | 粘性链路的剩余接线（T1–T4）与逐项验收判据；完成一项删一项 | 进行中 |
 | [theory/README.md](theory/README.md) | 符号表、方程形式与约定、理论条目索引（正文随各里程碑补写） | 骨架 |
 | [adr/0001-pytorch-backend.md](adr/0001-pytorch-backend.md) | 为何用 PyTorch 作为唯一计算后端 | 已接受 |
 | [adr/0002-three-module-split.md](adr/0002-three-module-split.md) | 为何三主干 + 两薄支撑 | 已接受 |
