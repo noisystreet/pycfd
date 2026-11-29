@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 from pycfd.case.schema import BoundarySpec, Case, StateSpec
@@ -28,7 +29,7 @@ from pycfd.mesh.transform import scale_mesh
 from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.bc import BoundaryRegion
 from pycfd.solver.eos import IdealGas
-from pycfd.solver.state import Conserved, Primitive
+from pycfd.solver.state import N_VARS, Conserved, Primitive
 from pycfd.solver.viscosity import Sutherland
 from pycfd.solver.viscous import ViscousModel
 
@@ -44,6 +45,7 @@ _ACTIVE_AXES: dict[int, tuple[str, ...]] = {
 _M1_SUPPORTED: tuple[BoundaryKind, ...] = (
     BoundaryKind.WALL,
     BoundaryKind.WALL_NO_SLIP,
+    BoundaryKind.SUPERSONIC_OUTLET,
     BoundaryKind.SYMMETRY,
     BoundaryKind.INLET,
     BoundaryKind.OUTLET,
@@ -144,11 +146,62 @@ def build_initial(
         rho, vel, p = _uniform_fields(initial.uniform, n_cells, runtime)
     elif initial.kind == "piecewise":
         rho, vel, p = _piecewise_fields(case, mesh, runtime)
+    elif initial.kind == "file":
+        return _initial_from_file(case, mesh, runtime)
     else:
-        raise CaseError(f"{case.source}: [initial] M1 不支持 kind = {initial.kind!r}")
+        raise CaseError(f"{case.source}: [initial] 不支持 kind = {initial.kind!r}")
 
     prim = Primitive(rho=rho, vel=vel, p=p, T=p / rho)
     return IdealGas(gamma=case.physics.gamma).conserved_from_primitive(prim, mesh.cells.volume)
+
+
+def _initial_from_file(
+    case: Case, mesh: StructuredMesh | UnstructuredMesh, runtime: Runtime
+) -> Conserved:
+    """从 ``[initial] path`` 指向的 ``.npz`` 读守恒量。
+
+    文件必须含键 ``q``，形状 ``(n_cells, 5)``，分量顺序 ``[rho, rho*u, rho*v, rho*w, E]``
+    （DATA_MODEL §5.1）。存的是**无量纲守恒量**，不做任何归一化 —— 与 ``uniform`` /
+    ``piecewise`` 走 ``[freestream]`` 归一化不同，这条路径要求调用方自己给对量纲。
+
+    存在意义：``uniform`` / ``piecewise`` 只能表达常数与阶跃，而**格式阶数验证**
+    需要非均匀的**光滑**初场（阶跃会让 L1 误差退化成一阶，测不出二阶格式的阶）。
+    """
+    path = case.initial.path
+    if path is None:
+        raise CaseError(f"{case.source}: [initial] kind = 'file' 缺少 path")
+
+    try:
+        with np.load(path) as data:
+            if "q" not in data:
+                raise CaseError(
+                    f"{path}: 缺少键 'q'；需要形状 (n_cells, 5) 的守恒量 "
+                    "[rho, rho*u, rho*v, rho*w, E]"
+                )
+            q = np.array(data["q"], dtype=np.float64, copy=True)
+    except OSError as exc:
+        raise OSError(f"{path}: 无法读取初场文件（{exc}）") from exc
+
+    n_cells = len(mesh.cells)
+    if q.shape != (n_cells, N_VARS):
+        raise CaseError(
+            f"{path}: q 形状必须是 ({n_cells}, {N_VARS})（与当前网格一致），收到 {q.shape}"
+        )
+    if not np.isfinite(q).all():
+        raise CaseError(f"{path}: q 含 nan / inf")
+
+    out = Conserved(
+        q=torch.as_tensor(q, dtype=runtime.dtype, device=runtime.device),
+        volume=mesh.cells.volume,
+    )
+    # 负压会让声速变 nan、dt 静默塌缩：在构造阶段就拒绝，别等到第 3 步才发散。
+    prim = IdealGas(gamma=case.physics.gamma).primitive(out)
+    if bool((prim.rho <= 0.0).any()) or bool((prim.p <= 0.0).any()):
+        raise CaseError(
+            f"{path}: 初场含非正密度或非正压力（ρ_min = {float(prim.rho.min()):.6e}，"
+            f"p_min = {float(prim.p.min()):.6e}）"
+        )
+    return out
 
 
 def build_boundary_regions(

@@ -7,6 +7,52 @@
 
 ## [Unreleased]
 
+### Added（`[initial] kind = "file"`：从 `.npz` 读守恒量）
+
+`CASE_FORMAT §5` 早就列了 `kind = "file"` + `path`（从 `.npz` 读 `q`，形状
+`(n_cells, 5)`），但 `_IMPLEMENTED` 只放行 `uniform` / `piecewise`，`build_initial` 也没有
+`file` 分支 —— 文档承诺与实现脱节。
+
+补上的直接动机是**格式阶数验证**：`uniform` 只能给常数、`piecewise` 只能给阶跃，而阶跃
+会让 L1 误差退化成一阶，测不出二阶格式的阶。有了 `file`，才能注入非均匀光滑初场。
+
+校验点（均在 `build_initial` 阶段，`tests/test_initial_file.py` 7 条覆盖）：
+
+| 情况 | 行为 |
+|---|---|
+| 正常读入 | 逐位等于 npz 里的 `q` |
+| `q` 形状与网格不符 | `CaseError` |
+| 缺 `q` 键 | `CaseError`（不是裸 `KeyError`） |
+| 含 `nan` / `inf` | `CaseError` |
+| 非正密度或非正压 | `CaseError`（负压会让声速变 nan、`dt` 静默塌缩） |
+| 文件不存在 | `OSError` |
+
+路径相对算例文件所在目录解析，与 `[mesh].path` 一致。存的是**无量纲守恒量**，不做
+`[freestream]` 归一化 —— 与 `uniform` / `piecewise` 不同，调用方要给对量纲。
+
+**顺带确认**：`[restart]` 仍未实现（`parse.py` 直接 `_fail`），所以阶数验证只有
+`initial.kind = "file"` 这一条路。
+
+### Added（1D 收敛阶回归测试：一阶 → 1、muscl → 2）
+
+`tests/test_convergence_us1d.py` 用等熵右行高斯波包验证格式阶数 —— `test_sod_e2e`
+里的 Sod 含间断，L1 误差只有 `h^0.5~1` 阶，测不出二阶格式的阶。
+
+| 格式 | 观测阶（nx：320→640） |
+|---|---|
+| `first_order` | **0.910** |
+| `muscl` + `minmod` | **1.792** |
+| `muscl` + `van_leer` | **1.735** |
+
+阻塞层（进 `just check`）只断 `nx=160` 的**误差比 > 3×**（实测 7.8）：粗网格段单段阶数
+波动大（`first` 0.63→0.74），断绝对阶数会 flaky。完整 5 档阶数标 `slow`，走 CI 的
+`slow` job。
+
+**一个测量陷阱（改 ε 前必读）**：解析解是**线性化**的，而算的是**非线性** Euler，
+`O(ε²)` 构成误差底。`ε=1e-2` 时底为 `1e-4`，正好盖住 `muscl` 在 `nx=640` 的 `4e-5` ——
+观测阶从 1.79 掉到 **0.14**，看起来像实现退化，实际是测量失效。降到 `ε=1e-4`（底
+`1e-8`）后曲线才干净。因此测试里把 `ε` 写死并附了这张对照表。
+
 ### Fixed（面法向梯度：歪斜网格上高估 1/cos²θ 倍）
 
 `viscous_flux` 原来用 `(φ_R−φ_L)/(d·n)` 当法向梯度。这个写法等价于假设 `∇φ` 平行于 `n`，

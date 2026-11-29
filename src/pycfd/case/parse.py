@@ -75,7 +75,7 @@ _IMPLEMENTED = {
     "mesh.kind": ("structured", "file"),
     "mesh.format": ("auto", "cgns"),
     "physics.model": ("euler", "navier_stokes"),
-    "initial.kind": ("uniform", "piecewise"),
+    "initial.kind": ("uniform", "piecewise", "file"),
     "time.scheme": ("rk4", "ssp_rk3"),
     "numerics.flux": ("hllc",),
     "numerics.reconstruction": ("first_order", "muscl"),
@@ -443,6 +443,12 @@ def _parse_initial(raw: dict[str, Any], source: Path) -> InitialConfig:
         if not isinstance(state_raw, dict):
             _fail(source, where, 'kind = "uniform" 需要 [initial.state] 段')
         return InitialConfig(kind=kind, uniform=_parse_state(state_raw, "initial.state", source))
+
+    if kind == "file":
+        # 从 .npz 读守恒量 ``q``（(n_cells, 5)），用于需要非均匀光滑初场的场景
+        # （格式阶数验证）。路径相对算例文件所在目录解析，与 [mesh].path 一致。
+        path_text = _get_str(raw, "path", where, source)
+        return InitialConfig(kind=kind, path=source.parent / path_text)
 
     split = _get_float(raw, "split", where, source)
     left_raw = raw.get("left")
