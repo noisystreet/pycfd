@@ -272,9 +272,14 @@ p    = 1.0
 | `green_gauss` | 关 / 开 | +0.5572 / +0.5580 |
 | `lsq` | 关 / **开** | **−0.0235** / **+0.2715** |
 
-正性回退（`reconstruct.guard_positive_states`，默认启用）把 LSQ 的负压治住了，但只验到
-20 步；完整一趟（≈1850 步）未跑。所以默认仍保守地留在 `green_gauss`，等全程验证完成
-再决定是否切换。详见 [theory/unstructured_fvm.md](theory/unstructured_fvm.md) §6.2–6.3。
+正性回退（`reconstruct.guard_positive_states`，默认启用）能把面状态救回正压，但**不解决**
+长时间稳定性：在 `forestage` 上，无论 `green_gauss` 还是 `lsq`，二阶 MUSCL 都在
+**t ≈ 0.017**（200 步内第 32/34 步）开始出负压并让步长崩塌；一阶格式同条件完全健康。
+降 CFL、边界单元一阶化都不能消除（详见
+[theory/unstructured_fvm.md](theory/unstructured_fvm.md) §8 的七组对照）。
+
+结论：**非结构二阶目前只适合短时/受控验证**；`gradient` 默认留在 `green_gauss` 不是
+因为 `lsq` 更差（两者同样失败），而是整条二阶路径在该算例上还没到可用状态。
 
 ## 10. `[output]` —— 输出
 
