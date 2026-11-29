@@ -7,6 +7,22 @@
 
 ## [Unreleased]
 
+### Added（结构化网格生成器）
+
+- **`loaders.build_structured(shape, bounds, runtime)`**：均匀 1D / 2D / 3D 结构化网格。
+  此前 `structured.py` 只有容器、没有生成器，1D 扩散与 Sod 算例无网格可用。
+  - 内部一律展开成**六面体**（1D 即 `(nx,1,1)`、2D 即 `(nx,ny,1)`），面拓扑、几何度量、
+    自检全部复用三维那一套，不为低维另写分支。
+  - 代价说清：退化方向也产生边界面，1D 网格因此有 6 组 patch；非主方向在物理上
+    等价于无限大平板，算例配 `symmetry` 即可。
+  - `patches` 按 `x_min` / `x_max` / `y_min` … 命名，与 CASE_FORMAT §4.1 的坐标键一致；
+    `default_kind` 只是占位，权威来源仍是算例 TOML（DATA_MODEL §4.3）。
+  - 放在 `loaders.py` 而非 `structured.py`：面拓扑构建本就集中在 loaders，这样
+    `structured.py` 保持「纯容器 + 索引」的职责，不必反向依赖 IO 层。
+
+验证：1D(10) / 2D(4×3) / 3D(2×2×2) 的总体积分别 1.0 / 2.0 / 1.0，内部面 9 / 17 / 12，
+边界面 42 / 38 / 24，六组 patch 面数合计与边界面总数逐一相等，`check_mesh` 均通过。
+
 ### Added（CGNS 边界条件读取）
 
 - **`mesh/cgns_bc.py`**：读 CGNS 的 ZoneBC 树并填充 `BoundaryPatch`。此前 `patches` 恒为空 ——

@@ -38,6 +38,7 @@ from pycfd.mesh.metrics import (
     cell_centroid_from_faces,
     cell_volume_from_faces,
 )
+from pycfd.mesh.structured import StructuredMesh
 from pycfd.mesh.topology import Faces
 from pycfd.mesh.unstructured import UnstructuredMesh
 
@@ -664,12 +665,150 @@ def face_patch_from_indices(
     )
 
 
+#: 结构化六面体在 6 个方向上的局部面号，与 ``LOCAL_FACES["hexahedron"]`` 一致：
+#: 0/1 = x-min/x-max，2/3 = y-min/y-max，4/5 = z-min/z-max。
+_AXIS_MIN_LOCAL_FACE = (0, 2, 4)
+_AXIS_MAX_LOCAL_FACE = (1, 3, 5)
+_AXIS_NAMES = ("x", "y", "z")
+
+
+def build_structured(
+    shape: tuple[int, ...],
+    bounds: tuple[tuple[float, float], ...],
+    runtime: Runtime,
+    *,
+    default_kind: BoundaryKind = BoundaryKind.WALL,
+) -> StructuredMesh:
+    """均匀结构化网格：1D / 2D / 3D。
+
+    内部一律展开成**六面体**：1D 视为 ``(nx, 1, 1)``、2D 视为 ``(nx, ny, 1)``。
+    这样面拓扑、几何度量、几何自检全部复用三维那一套，不必为低维再写一份
+    （AGENTS「宁可少一个功能，不要多一份重复实现」）。
+
+    代价要说清：退化方向也会产生边界面，因此 1D 网格同样有 6 组 patch。
+    对 1D 问题，非主方向物理上等价于无限大平板，算例里配 ``symmetry`` 即可。
+
+    Args:
+        shape: 每维单元数，``(nx,)`` / ``(nx, ny)`` / ``(nx, ny, nz)``，每维 ``>= 1``。
+        bounds: 每维 ``(min, max)``，长度须与 ``shape`` 一致，且 ``max > min``。
+        runtime: 决定 dtype/device。
+        default_kind: 生成 patch 用的边界类型。**只是占位** —— 边界条件的权威
+            来源是算例 TOML 的 ``[boundary.<name>]``（DATA_MODEL §4.3）。
+
+    Returns:
+        :class:`StructuredMesh`。``patches`` 按 ``x_min`` / ``x_max`` / ``y_min`` …
+        命名，与 CASE_FORMAT §4.1 的坐标键一致。
+
+    Raises:
+        ValueError: ``shape`` / ``bounds`` 的维度或取值不合法。
+    """
+    if not 1 <= len(shape) <= 3:
+        raise ValueError(f"shape 长度必须是 1 / 2 / 3，收到 {len(shape)}")
+    if len(bounds) != len(shape):
+        raise ValueError(f"bounds 长度须与 shape 一致（{len(shape)}），收到 {len(bounds)}")
+    if any(n < 1 for n in shape):
+        raise ValueError(f"shape 每一维必须 >= 1，收到 {shape}")
+    for axis, (low, high) in enumerate(bounds):
+        if not high > low:
+            raise ValueError(f"第 {axis} 维 bounds={bounds[axis]} 非法：max 必须大于 min")
+
+    # 补齐到三维：缺的维取 1 个单元、范围 (0, 1)。显式写出类型，避免被推成变长元组。
+    cell_counts: tuple[int, int, int] = (
+        shape[0],
+        shape[1] if len(shape) > 1 else 1,
+        shape[2] if len(shape) > 2 else 1,
+    )
+    extents: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] = (
+        bounds[0],
+        bounds[1] if len(bounds) > 1 else (0.0, 1.0),
+        bounds[2] if len(bounds) > 2 else (0.0, 1.0),
+    )
+
+    points, cell_nodes = _uniform_hex_grid(cell_counts, extents)
+    kinds = np.full(cell_nodes.shape[0], "hexahedron", dtype="<U16")
+    faces, cells, index = _build_faces_with_map(points, cell_nodes, kinds, runtime)
+    patches = _directional_patches(cell_counts, index.cell_local, default_kind, runtime)
+
+    return StructuredMesh(faces=faces, cells=cells, shape=shape, patches=patches)
+
+
+def _uniform_hex_grid(
+    cells: tuple[int, int, int],
+    extents: tuple[tuple[float, float], tuple[float, float], tuple[float, float]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """规则格点 → ``(顶点坐标, 单元连接)``。
+
+    顶点编号 **i 最快**（``i + ni*(j + nj*k)``），与 ``_structured_cell_nodes``
+    的 ``point_id`` 一致 —— 两者不一致会让单元取到错顶点，几何整体错乱。
+    """
+    nx, ny, nz = cells
+    ni, nj, nk = nx + 1, ny + 1, nz + 1
+    xs = np.linspace(extents[0][0], extents[0][1], ni)
+    ys = np.linspace(extents[1][0], extents[1][1], nj)
+    zs = np.linspace(extents[2][0], extents[2][1], nk)
+
+    index = np.arange(ni * nj * nk)
+    i = index % ni
+    j = (index // ni) % nj
+    k = index // (ni * nj)
+    points = np.stack([xs[i], ys[j], zs[k]], axis=1).astype(np.float64)
+    return points, _structured_cell_nodes(ni, nj, nk)
+
+
+def _directional_patches(
+    cells: tuple[int, int, int],
+    cell_local: np.ndarray,
+    kind: BoundaryKind,
+    runtime: Runtime,
+) -> tuple[BoundaryPatch, ...]:
+    """按 6 个方向切出边界面。"""
+    patches: list[BoundaryPatch] = []
+    for axis in range(3):
+        for suffix, table, plane in (
+            ("min", _AXIS_MIN_LOCAL_FACE, 0),
+            ("max", _AXIS_MAX_LOCAL_FACE, cells[axis] - 1),
+        ):
+            patches.append(
+                BoundaryPatch(
+                    name=f"{_AXIS_NAMES[axis]}_{suffix}",
+                    kind=kind,
+                    face_index=runtime.tensor(
+                        _plane_face_ids(cells, axis, plane, table[axis], cell_local)
+                    ),
+                )
+            )
+    return tuple(patches)
+
+
+def _plane_face_ids(
+    cells: tuple[int, int, int],
+    axis: int,
+    plane: int,
+    local_face: int,
+    cell_local: np.ndarray,
+) -> list[int]:
+    """某一方向上的一层单元 → 该层每单元指定局部面的全局面号。"""
+    nx, ny, nz = cells
+    i, j, k = np.meshgrid(np.arange(nx), np.arange(ny), np.arange(nz), indexing="ij")
+    coords = (i.ravel(), j.ravel(), k.ravel())
+    # 单元行号与 _structured_cell_nodes 同序：k 最快
+    cell_ids = coords[2] + nz * (coords[1] + ny * coords[0])
+    layer = cell_ids[coords[axis] == plane]
+
+    face_ids = cell_local[layer, local_face]
+    missing = int(np.count_nonzero(face_ids < 0))
+    if missing:
+        raise MeshError(f"{_AXIS_NAMES[axis]} 方向 plane={plane} 上有 {missing} 个单元没有边界面")
+    return [int(v) for v in face_ids]
+
+
 __all__ = [
     "LOCAL_FACES",
     "VTK_CELL_NAMES",
     "UnstructuredMesh",
     "build_faces",
     "build_faces_from_cells",
+    "build_structured",
     "face_patch_from_indices",
     "load_cgns",
 ]
