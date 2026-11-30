@@ -7,6 +7,107 @@
 
 ## [Unreleased]
 
+### Added（`[numerics].flux = "roe"`：Roe 通量 + Harten 熵修正）
+
+HLLC 只有两支声波 + 一个接触波，对剪切层的耗散偏大。Roe 的通量差分分裂保留完整
+四族特征波，**在平板边界层算例上把壁温缺口从 12% 收到 4%**：
+
+| 量（x=0.1016 m） | HLLC | **Roe** | 理论（`r=√Pr`） | HLLC 缺口 | Roe 缺口 |
+|---|---|---|---|---|---|
+| `T_wall*` | 2.2155 | **2.4282** | 2.5286 | −12.4% | **−4.0%** |
+| `r_eff` | 0.6797 | **0.8019** | 0.8485 | −19.9% | **−5.5%** |
+| 末态相对残差 | 1.16e-1 | **7.7e-6** | — | 只降 1 个量级 | 降 5 个量级 |
+| `δ99` | 3.051 mm | 3.741 mm | 2.738 mm | +11% | **+37%** |
+
+`r_eff` 沿 x 的走向更能说明问题：HLLC 到 `x=0.1955` 只爬到 0.720（−15%），
+Roe 爬到 **0.832（−1.9%）**。即 HLLC 的偏差主要来自**通量耗散**，不是物性模型、
+不是时间步长、也不需要加密网格。
+
+**未闭合**：Roe 的 `δ99` 反而更厚（3.05 → 3.74 mm，Blasius 2.74）。温度更准而速度
+边界层更厚，两者的偏差方向不一致 —— 可能是 Roe 在边界层外缘留下更长的尾迹
+（`T_far` 也从 1.0090 升到 1.0124）。**未归因**，记在这里而不是写成结论。
+
+实现与接入：
+
+- `solver/flux/roe.py`：Roe 平均 + 通量差分分裂 + Harten 熵修正 + HLLE 正性兜底；
+- `solver/flux/_core.py`：抽出 HLLC/Roe 共用的 `Side` / `side_state` /
+  `physical_flux` / `hlle_flux` / `safe_denominator`（兜底逻辑平时不跑，两份拷贝
+  迟早在系数上漂移）；
+- `solver/flux/__init__.py`：`FLUX_SCHEMES` 注册表 + `resolve_flux`（未知名字报错，
+  不回退）；
+- `assemble(..., flux=...)` 可注入，**默认 `hllc_flux`，既有算例逐位不变** ——
+  这条**有实测**：ADR 0004 的三个基线算例（`euler_rk4` / `euler_muscl` / `ns_muscl`，
+  各 88 步）与 `agent_space/adr0004/base_*.npz` 比对，`atol=0` 全部 `True`；
+  `ExplicitOperator` / `IntegrateOptions` 各加 `flux` 字段；
+- `cli.py` 接线 `flux=case.numerics.flux`（与 `local_stepping` 同一类坑：解析器、
+  容器、文档都有，唯独构造 options 时漏传 —— 这次一并加了透传断言）；
+- `case/parse.py` 放开 `"roe"`。
+
+熵修正**对所有特征值统一施加**（含接触波 `λ₂`）：理论上只该修声波，但 Roe 在
+`|λ₂| → 0` 时接触面完全无耗散、会产生非物理振荡，工程实现对它一并补偿。**这个选择
+不能随手改** —— 实测把接触波排除在修正之外，平板 `T_wall` 从 2.428 掉到 2.135（−12%）、
+`δ99` 从 3.74 降到 2.96 mm，壁温对剪切层数值耗散极敏感。
+正性兜底逐面查三条判据（`ã²` 相对过小 / 非有限 / 耗散项远超物理通量量级）——
+第三条专治近真空下 `α ∝ 1/ã²` 膨胀到 `1e20` 但通量仍"有限"的情形，`isfinite` 抓不到。
+
+**Sod 激波管对精确解**（400 单元、`t=0.2`、一阶）：`L1(ρ)=2.49e-3`、`L1(u)=4.03e-3`、
+`L1(p)=1.70e-3`，比一阶阈值 `3e-2` 低一个量级；`L∞(u)=0.55` 是激波被抹 2–3 个单元
+的必然结果，不是精度问题。
+
+15 条新测试：`tests/test_roe.py` 12 条（均匀场精确退化、面积线性、左右反对称、
+熵修正在 `|λ|≥δ` 时**逐位**不变、在声波贴近零时**确实**生效、**接触波不被修正**、
+强膨胀有限性、`entropy_fix` 负值拒绝、与 HLLC 量级一致、注册表与解析器一致性、
+未知名字报错、`assemble` 对内部面与边界面各调用一次）、
+`tests/test_sod_e2e.py` 2 条（Roe 的 L1 < 0.03；不比 HLLC 差 1.5 倍）、
+`tests/test_cli.py` 1 条（flux 透传）。
+
+顺带记录性能：平板 109,668 单元 f32 GPU，**Roe 31 步/s，HLLC 30 步/s** ——
+多出来的特征分解几乎被 HLLC 分支判断的低效抵消，两者同量级。
+
+### Fixed（`[time] local_stepping` 与 `output_interval` 从未生效）
+
+两个**配了却不生效**的字段。它们能存在，是因为所有测试都在 `integrate` 层直接构造
+`IntegrateOptions`，没有一条覆盖「TOML → CLI → options」这条链路：
+
+- `[time] local_stepping`：算例写 `true`，实际跑的是全局步长。`cli.py` 构造
+  `IntegrateOptions` 时漏传该参数 —— `parse` 解析、`schema` 声明、文档写了一整节，
+  唯独没接上。
+- `[time] output_interval`：文档说「每 N 步输出一次」，实际只写末态。同一原因：
+  `cli` 只读 `[output] every`，这个键没有任何消费者。
+
+`local_stepping` 的实测证据（2D 4×4、f64、5 步，三方对照）：
+
+```
+A 直接调用 local_stepping=False: rms=1.787205e+00
+B 直接调用 local_stepping=True : rms=1.629051e+00   ← 能力本身是好的
+C cli.run（TOML 里写 true）   : rms=1.787205e+00   ← 修复前与 A 逐位相同
+```
+
+修复后 C 与 B 一致。**这条修正了 `agent_space/HANDOFF.md` 的一处历史结论**：平板算例
+（`plate_lts.toml` 写了 `local_stepping = true`）那 20,000 步跑的是全局步长，所以
+「局部步长无加速比」并不成立 —— 它从来没用上过，真正该做的是修完接线再跑 A/B。
+
+改动：
+
+- `cli.py` 传 `local_stepping=case.time.local_stepping`；
+- 新增 `_resolve_every(case)`：`[time] output_interval` 与 `[output] every` 都生效，
+  **两处给不同值时直接报错**（不静默择一）；
+- `TimeConfig.output_interval` 默认从 `100` 改为 `None`（「不设」）。若保留 100，
+  接线后所有既有算例会突然开始逐帧写文件，且结构化网格会直接报错；
+- `CASE_FORMAT §8` 同步两个字段的语义与冲突规则。
+
+**迁移风险（会影响既有算例）**：`[time] output_interval` 以前被静默忽略，现在真正生效。
+若有**结构化网格**算例历史上写过这个键，行为会从「能跑（忽略）」变成**直接报错退 1**
+（逐帧 `.vts` 未实现）—— 去掉该键即可，或改用非结构网格。
+
+新增 6 条测试：`test_cli.py` 5 条（local_stepping 透传 / 默认关闭 / `_resolve_every`
+三种组合 / 结构化 + `output_interval` 报错）、`test_local_stepping.py` 2 条
+（逐单元 `dt` 非均匀的前提检查、`integrate` 的 LTS 分支确实改变末态）。
+
+顺带记一条与 A/B 有关的坑：**`IntegrationReport.time` 在两条路径间不可横向比较** ——
+`dt_i` 依赖状态，两条轨迹不同，各自的「最慢单元」也不同（实测 LTS 侧略大）。
+比较速度只能看「到同一残差的步数 × 每步墙钟」。
+
 ### Added（局部时间步长 `[time] local_stepping`，稳态加速）
 
 全场共用 `min(dt)` 时，边界层里 `1e-4 m` 的密单元会让远场 `~1e-3 m` 的大单元一起慢下来

@@ -24,6 +24,7 @@ from pycfd.solver.operator import ExplicitOperator
 from pycfd.solver.state import Conserved, Primitive
 from pycfd.solver.time import cfl_dt
 from pycfd.solver.time.cfl import cfl_dt_per_cell
+from pycfd.solver.time.integrate import IntegrateOptions, integrate
 from pycfd.solver.time.rk4 import rk4_step
 from pycfd.solver.time.ssp_rk3 import ssp_rk3_step
 
@@ -95,3 +96,67 @@ def test_negative_dt_tensor_is_rejected() -> None:
         except ValueError:
             continue
         raise AssertionError(f"{step.__name__} 接受了含负分量的 dt")
+
+
+def _nonuniform_flow(mesh: StructuredMesh) -> Conserved:
+    """``u = 1 + x`` 的剪切流：残差非零，且逐单元 ``dt`` 互不相同。
+
+    均匀流在均匀网格上残差恒为 0，LTS 与全局步长会给出一模一样的末态，
+    那样的对照测不出任何东西。
+    """
+    n = len(mesh.cells)
+    ones = DEFAULT_RUNTIME.tensor([1.0] * n)
+    x = mesh.cells.center[:, 0]
+    prim = Primitive(
+        rho=ones,
+        vel=torch.stack([1.0 + x, torch.zeros_like(x), torch.zeros_like(x)], dim=-1),
+        p=ones,
+        T=ones,
+    )
+    return IdealGas(gamma=_GAMMA).conserved_from_primitive(prim, mesh.cells.volume)
+
+
+def test_per_cell_dt_is_not_uniform_on_structured_mesh() -> None:
+    """前提检查：这张网格的逐单元 ``dt`` 确实不同（否则下一条测试无意义）。"""
+    mesh, _ = _setup()
+    dt = cfl_dt_per_cell(_nonuniform_flow(mesh), mesh.faces, gamma=_GAMMA, cfl=0.4)
+
+    assert float(dt.max()) > float(dt.min()) * 1.001, "逐单元 dt 几乎相同，无法区分两条路径"
+
+
+def test_integrate_local_stepping_changes_state() -> None:
+    """``integrate`` 的 LTS 分支必须真的改变推进结果。
+
+    接线（``cli`` → ``IntegrateOptions``）由 ``test_cli.py`` 负责；这里守住
+    「``local_stepping=True`` 确实走了逐单元 ``dt``」—— 若 ``_step_sizes`` 里的分支
+    被改成永远返回标量，端到端仍然「能跑」，只是加速消失。
+    """
+    mesh, _ = _setup()
+    conserved = _nonuniform_flow(mesh)
+    base: dict[str, object] = {
+        "gamma": _GAMMA,
+        "cfl": 0.4,
+        "t_end": 10.0,
+        "max_steps": 5,
+        "residual_tol": None,
+        "scheme": "rk4",
+    }
+
+    global_state, global_report = integrate(
+        conserved,
+        mesh.faces,
+        IntegrateOptions(**base, local_stepping=False),  # type: ignore[arg-type]
+        mesh=mesh,
+    )
+    lts_state, lts_report = integrate(
+        conserved,
+        mesh.faces,
+        IntegrateOptions(**base, local_stepping=True),  # type: ignore[arg-type]
+        mesh=mesh,
+    )
+
+    assert global_report.steps == lts_report.steps == 5
+    assert not torch.equal(global_state.q, lts_state.q), "LTS 与全局步长末态相同 —— 分支没生效"
+    # ``report.time`` 两条路径**不可横向比较**：dt_i 依赖状态，两条轨迹不同，
+    # 各自的「最慢单元」也就不同（实测 LTS 侧略大）。要比较速度只能比
+    # 「到同一残差的步数 × 每步墙钟」，不能比 time。

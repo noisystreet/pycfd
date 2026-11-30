@@ -22,6 +22,7 @@ from typing import Protocol
 
 from pycfd.mesh.topology import Faces
 from pycfd.solver.assemble import FaceStates, assemble
+from pycfd.solver.flux import FluxFn, hllc_flux
 from pycfd.solver.state import Conserved, Residual
 from pycfd.solver.viscous import ViscousOperator
 
@@ -47,7 +48,8 @@ class ExplicitOperator:
         gamma: 比热比。
         face_states: 面状态来源；``None`` 走一阶 / 零梯度。
         viscous: 粘性算子；``None`` 表示纯 Euler。
-
+        flux: 无粘数值通量实现。默认 :func:`hllc_flux`；换成 :func:`roe_flux`
+            由 ``IntegrateOptions.flux`` 决定（见 docs/theory/unstructured_fvm.md §10）。
     Note:
         **粘性通量按传入的状态重算**（``viscous.fluxes(state)``），不在构造时缓存。
         梯度随状态变，跨阶段复用会静默引入时间误差 —— 这一点从前写在 ``rk4_step``
@@ -58,6 +60,7 @@ class ExplicitOperator:
     gamma: float
     face_states: FaceStates | None = None
     viscous: ViscousOperator | None = None
+    flux: FluxFn = hllc_flux
 
     def residual(self, state: Conserved) -> Residual:
         """组装一次 ``dU/dt``。
@@ -71,4 +74,5 @@ class ExplicitOperator:
             gamma=self.gamma,
             face_states=self.face_states,
             viscous=None if self.viscous is None else self.viscous.fluxes(state),
+            flux=self.flux,
         )

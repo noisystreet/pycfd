@@ -291,10 +291,14 @@ temperature = 280.0    # K（有 [freestream] 时）；不给则绝热
 | `t_end` | float | 与 `max_steps` 二选一 | `> 0`，单位 s |
 | `max_steps` | int | 与 `t_end` 二选一 | `> 0` |
 | `residual_tol` | float | `1e-8` | `> 0`，L2 相对残差收敛判据 |
-| `output_interval` | int | `100` | `> 0`，每 N 步输出一次 |
+| `output_interval` | int | 不设 | `> 0`，每 N 步输出一次；与 `[output] every` 等价（见 §10） |
 | `local_stepping` | bool | `false` | **仅稳态**：每单元走自己的 `dt`；时间精度丢失 |
 
 `t_end` 与 `max_steps` **至少给一个**；同时给出时以先到者为准。
+
+> **`output_interval` 与 `[output] every` 是同一件事**：两处都写且值不同直接报错，
+> 不静默择一。默认「不设」表示只写末态；逐帧输出只对**非结构**网格生效
+> （结构化网格的逐帧 `.vts` 未实现，给了就报错，见 §10）。
 
 ### 8.1 `local_stepping` —— 稳态加速
 
@@ -314,7 +318,7 @@ local_stepping = true     # 只能用于求稳态
 
 | 键 | 类型 | 默认 | 合法值 |
 |----|------|------|--------|
-| `flux` | str | `"hllc"` | `roe` / `hllc` / `hanel` |
+| `flux` | str | `"hllc"` | `hllc`（默认）/ `roe`（Roe FDS + Harten 熵修正）。`hanel` 尚未实现，配了直接报错 |
 | `reconstruction` | str | `"first_order"` | `first_order` / `muscl` |
 | `limiter` | str | `"minmod"` | `minmod` / `van_leer` / `van_albada`（仅 `muscl` 时生效） |
 | `gradient` | str | `"green_gauss"` | `green_gauss` / `lsq`（**仅非结构网格**） |

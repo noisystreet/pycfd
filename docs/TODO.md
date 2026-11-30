@@ -6,6 +6,11 @@
 
 ## 现在站在哪里
 
+> **注意（历史快照）**：本节写于「三块零件互不连接」的时候。T1–T4 均已完成 ——
+> `case/parse.py` 的 `_IMPLEMENTED["physics.model"]` 已含 `navier_stokes`，
+> 粘性通量也已接入 `assemble`（下面几节各自有验收记录）。保留原文只为留住当时的
+> 推理过程，**不要据此判断现状**；现状看 [ARCHITECTURE.md](ARCHITECTURE.md) §7。
+
 粘性（`navier_stokes`）的三块**零件**已落地并且**互不连接**：
 
 | 零件 | 位置 | 状态 |

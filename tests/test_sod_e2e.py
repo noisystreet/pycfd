@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SOD_TOML = REPO_ROOT / "cases" / "sod.toml"
 
 
-def _run_sod() -> tuple[torch.Tensor, torch.Tensor, int]:
+def _run_sod(flux: str = "hllc") -> tuple[torch.Tensor, torch.Tensor, int]:
     """跑一遍 Sod，返回 ``(rho_numeric, rho_exact, steps)``。"""
     case = load_case(SOD_TOML)
     runtime = Runtime.from_spec(case.compute.dtype, case.compute.device)
@@ -51,6 +51,7 @@ def _run_sod() -> tuple[torch.Tensor, torch.Tensor, int]:
         scheme=case.time.scheme,
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
+        flux=flux,
     )
     final, report = integrate(conserved, mesh.faces, options, mesh=mesh, boundary_regions=regions)
 
@@ -62,6 +63,31 @@ def _run_sod() -> tuple[torch.Tensor, torch.Tensor, int]:
     exact = [sod_exact(float(xi), t_end) for xi in x]
     rho_exact = torch.tensor([e[0] for e in exact], dtype=prim.rho.dtype)
     return prim.rho, rho_exact, report.steps
+
+
+def test_sod_with_roe_matches_exact_solution() -> None:
+    """Roe 在一阶下也要对上精确解 —— 熵修正与正性兜底不能以「耗散变大」为代价。
+
+    阈值与 HLLC 一致（``< 0.03``），不因换格式而放宽。
+    """
+    rho_numeric, rho_exact, _ = _run_sod("roe")
+
+    l1 = float((rho_numeric - rho_exact).abs().mean())
+    assert l1 < 0.03, f"Roe 的密度 L1 误差 {l1:.4f} 超出一阶格式预期"
+
+
+def test_roe_is_not_worse_than_hllc_on_sod() -> None:
+    """Roe 的接触间断分辨率不应显著差于 HLLC。
+
+    只要求「不更差 1.5 倍」，不要求严格更优：一阶格式的差异本身很小，
+    写死「Roe 必须更准」会在无关重构上回归时误报。
+    """
+    rho_hllc, exact, _ = _run_sod("hllc")
+    rho_roe, _, _ = _run_sod("roe")
+
+    l1_hllc = float((rho_hllc - exact).abs().mean())
+    l1_roe = float((rho_roe - exact).abs().mean())
+    assert l1_roe < 1.5 * l1_hllc, f"Roe L1={l1_roe:.4f} 显著差于 HLLC L1={l1_hllc:.4f}"
 
 
 def test_sod_density_matches_exact_solution() -> None:

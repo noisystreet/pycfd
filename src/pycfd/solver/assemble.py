@@ -31,8 +31,8 @@ import torch
 
 from pycfd.mesh.topology import Faces
 from pycfd.solver.bc import GhostStatesFn
+from pycfd.solver.flux import FluxFn, hllc_flux
 from pycfd.solver.flux.hllc import face_states as first_order_states
-from pycfd.solver.flux.hllc import hllc_flux
 from pycfd.solver.state import N_VARS, Conserved, Residual
 
 #: 高阶重构：给定当前守恒量，返回**内部面**的左右状态 ``(n_interior, 5)``。
@@ -85,6 +85,7 @@ def assemble(
     gamma: float,
     face_states: FaceStates | None = None,
     viscous: ViscousFluxes | None = None,
+    flux: FluxFn = hllc_flux,
 ) -> Residual:
     """由守恒量与面拓扑装配残差 ``dU/dt``。
 
@@ -94,6 +95,8 @@ def assemble(
         gamma: 比热比。
         face_states: 面状态来源；``None`` 走一阶 / 零梯度。
         viscous: 预计算的粘性面通量；``None`` 表示纯 Euler（**默认**，原有行为逐位不变）。
+        flux: 无粘数值通量实现，默认 :func:`hllc_flux`。换成 ``roe_flux`` 时粘性项
+            不受影响（粘性通量由 ``viscous`` 单独提供，两者只做相加）。
 
     Returns:
         :class:`Residual`，与 ``conserved.q`` 同 device/dtype。
@@ -121,7 +124,7 @@ def assemble(
             q_left, q_right = first_order_states(q, owner, neighbor)
         else:
             q_left, q_right = interior_fn(conserved)
-        flux = hllc_flux(
+        interior_flux = flux(
             q_left,
             q_right,
             faces.normal[:n_interior],
@@ -129,9 +132,9 @@ def assemble(
             gamma=gamma,
         )
         if viscous is not None:
-            flux = flux + viscous.flux[:n_interior]
-        acc.index_add_(0, owner, flux)
-        acc.index_add_(0, neighbor, -flux)
+            interior_flux = interior_flux + viscous.flux[:n_interior]
+        acc.index_add_(0, owner, interior_flux)
+        acc.index_add_(0, neighbor, -interior_flux)
 
     if n_faces > n_interior:
         owner_boundary = faces.owner[n_interior:]
@@ -139,7 +142,7 @@ def assemble(
         # ghost_fn 为 None 时走零梯度：外部状态取 owner 的拷贝。静止均匀流下两侧
         # p·n 在闭合面积分里恰好抵消，因此不会凭空给流场加力（这一条由单测钉住）。
         q_ghost = q[owner_boundary] if ghost_fn is None else ghost_fn(conserved)
-        flux_boundary = hllc_flux(
+        boundary_flux = flux(
             q[owner_boundary],
             q_ghost,
             faces.normal[n_interior:],
@@ -149,8 +152,8 @@ def assemble(
         # 边界面同样要加：壁面摩擦**只**存在于这里（法向差商由 ghost 给出）。
         # 漏掉这一行，壁面就变成无摩擦滑移 —— 而且残差仍然"守恒"，很难察觉。
         if viscous is not None:
-            flux_boundary = flux_boundary + viscous.flux[n_interior:]
-        acc.index_add_(0, owner_boundary, flux_boundary)
+            boundary_flux = boundary_flux + viscous.flux[n_interior:]
+        acc.index_add_(0, owner_boundary, boundary_flux)
 
     dudt = -acc / conserved.volume.unsqueeze(1)
     return Residual(dudt=dudt)

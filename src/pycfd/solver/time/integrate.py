@@ -20,6 +20,7 @@ from pycfd.mesh.topology import Faces
 from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.assemble import FaceStates, FaceStatesFn
 from pycfd.solver.bc import BoundaryRegion, GhostStatesFn, make_ghost_states_fn
+from pycfd.solver.flux import DEFAULT_FLUX, resolve_flux
 from pycfd.solver.limiters import LimiterFn, resolve_limiter
 from pycfd.solver.operator import ExplicitOperator
 from pycfd.solver.reconstruct import muscl_face_states, muscl_face_states_unstructured
@@ -67,6 +68,9 @@ class IntegrateOptions:
     #: 无关，所以最终的稳态仍可与文献比较；但任何依赖瞬态的过程（激波传播、涡脱落）
     #: **不能**用它 —— 那会得到一条不存在的「时间」轨迹。
     local_stepping: bool = False
+    #: 无粘数值通量：``DEFAULT_FLUX``（hllc）或 ``"roe"``。未知名字在 ``integrate``
+    #: 入口报错而不回退 —— 「配了某种格式却静默走另一种」是最难查的一类问题。
+    flux: str = DEFAULT_FLUX
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +283,7 @@ def integrate(
         gamma=options.gamma,
         face_states=face_states,
         viscous=viscous,
+        flux=resolve_flux(options.flux),
     )
 
     state = conserved

@@ -79,7 +79,7 @@ _IMPLEMENTED = {
     "physics.model": ("euler", "navier_stokes"),
     "initial.kind": ("uniform", "piecewise", "file"),
     "time.scheme": ("rk4", "ssp_rk3"),
-    "numerics.flux": ("hllc",),
+    "numerics.flux": ("hllc", "roe"),
     "numerics.reconstruction": ("first_order", "muscl"),
 }
 
@@ -547,6 +547,12 @@ def _parse_time(raw: dict[str, Any], source: Path) -> TimeConfig:
     if max_steps is not None and max_steps <= 0:
         _fail(source, where, f"max_steps 必须 > 0，收到 {max_steps}")
 
+    # output_interval 与 [output] every 是同一件事（每 N 步写一帧）。这里只解析，
+    # 两者冲突的判定放在 cli 的 _resolve_every —— 它需要同时看到两个段。
+    output_interval = _get_optional_int(raw, "output_interval", where, source)
+    if output_interval is not None and output_interval <= 0:
+        _fail(source, where, f"output_interval 必须 > 0，收到 {output_interval}")
+
     return TimeConfig(
         scheme=scheme,
         cfl=cfl,
@@ -555,7 +561,7 @@ def _parse_time(raw: dict[str, Any], source: Path) -> TimeConfig:
         residual_tol=_positive(
             _get_float(raw, "residual_tol", where, source, 1e-8), "residual_tol", where, source
         ),
-        output_interval=_get_int(raw, "output_interval", where, source, 100),
+        output_interval=output_interval,
         local_stepping=_get_bool(raw, "local_stepping", where, source, False),
     )
 

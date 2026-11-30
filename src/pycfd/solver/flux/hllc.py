@@ -12,72 +12,31 @@ Rankine–Hugoniot 关系给出。相比 HLLE 只在两支波之间取平均，H
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import torch
 
+from pycfd.solver.flux._core import (
+    EPS,
+    Side,
+    hlle_flux,
+    physical_flux,
+    safe_denominator,
+    side_state,
+)
 from pycfd.solver.state import N_VARS
-
-#: 分母保护的下限。正常流场不会触发；只在两侧状态完全相同且速度恰好使某个
-#: 特征速度重合时兜底，避免 0/0 产生 nan 污染整场。
-_EPS = 1e-30
-
-
-@dataclass(frozen=True, slots=True)
-class _Side:
-    """一侧状态的派生量。
-
-    打包成容器是为了避免通量函数参数过多（lizard 上限 6），同时让「这一侧」的
-    概念在代码里显式可见。
-    """
-
-    q: torch.Tensor
-    rho: torch.Tensor
-    vel: torch.Tensor
-    p: torch.Tensor
-    un: torch.Tensor
-    a: torch.Tensor
-
-
-def _side(q: torch.Tensor, normal: torch.Tensor, gamma: float) -> _Side:
-    """守恒量 → 该侧派生量（密度、速度、压力、法向速度、声速）。"""
-    rho = q[:, 0]
-    vel = q[:, 1:4] / rho.unsqueeze(-1)
-    kinetic = 0.5 * rho * (vel * vel).sum(dim=-1)
-    p = (gamma - 1.0) * (q[:, 4] - kinetic)
-    un = (vel * normal).sum(dim=-1)
-    a = torch.sqrt(gamma * p / rho)
-    return _Side(q=q, rho=rho, vel=vel, p=p, un=un, a=a)
-
-
-def _safe(values: torch.Tensor) -> torch.Tensor:
-    """把接近 0 的分母换成一个同号小数，避免 inf/nan。"""
-    sign = torch.where(values < 0.0, -torch.ones_like(values), torch.ones_like(values))
-    return torch.where(values.abs() > _EPS, values, sign * _EPS)
-
-
-def _physical_flux(side: _Side, normal: torch.Tensor) -> torch.Tensor:
-    """物理通量 ``F·n = [rho un, rho un u + p n, (E+p) un]``（未乘面积）。"""
-    mass = side.rho * side.un
-    momentum = (
-        side.rho.unsqueeze(-1) * side.un.unsqueeze(-1) * side.vel + side.p.unsqueeze(-1) * normal
-    )
-    energy = (side.q[:, 4] + side.p) * side.un
-    return torch.cat([mass.unsqueeze(-1), momentum, energy.unsqueeze(-1)], dim=1)
 
 
 def _star_state(
-    side: _Side, s_k: torch.Tensor, s_m: torch.Tensor, normal: torch.Tensor
+    side: Side, s_k: torch.Tensor, s_m: torch.Tensor, normal: torch.Tensor
 ) -> torch.Tensor:
     """HLLC 星区守恒量 ``U*_K``。
 
     法向速度取接触波速 ``S_M``，切向速度保持不变。
     """
-    factor = side.rho * (s_k - side.un) / _safe(s_k - s_m)
+    factor = side.rho * (s_k - side.un) / safe_denominator(s_k - s_m)
     tangential = side.vel - side.un.unsqueeze(-1) * normal
     vel_star = s_m.unsqueeze(-1) * normal + tangential
     specific_energy = side.q[:, 4] / side.rho + (s_m - side.un) * (
-        s_m + side.p / _safe(side.rho * (s_k - side.un))
+        s_m + side.p / safe_denominator(side.rho * (s_k - side.un))
     )
     return torch.cat(
         [
@@ -115,8 +74,8 @@ def hllc_flux(
         比 Roe 平均稳健，不需要额外算一次特征分解，代价是接触面略厚一点。
         一阶格式下这点差异远小于格式本身的耗散。
     """
-    left = _side(q_left, normal, gamma)
-    right = _side(q_right, normal, gamma)
+    left = side_state(q_left, normal, gamma)
+    right = side_state(q_right, normal, gamma)
 
     s_left = torch.minimum(left.un - left.a, right.un - right.a)
     s_right = torch.maximum(left.un + left.a, right.un + right.a)
@@ -128,10 +87,10 @@ def hllc_flux(
         - right.rho * right.un * (s_right - right.un)
     )
     denominator = left.rho * (s_left - left.un) - right.rho * (s_right - right.un)
-    s_middle = numerator / _safe(denominator)
+    s_middle = numerator / safe_denominator(denominator)
 
-    flux_left = _physical_flux(left, normal)
-    flux_right = _physical_flux(right, normal)
+    flux_left = physical_flux(left, normal)
+    flux_right = physical_flux(right, normal)
     star_left = _star_state(left, s_left, s_middle, normal)
     star_right = _star_state(right, s_right, s_middle, normal)
 
@@ -164,17 +123,11 @@ def hllc_flux(
     star_pressure_left = left.p + left.rho * (s_left - left.un) * (s_middle - left.un)
     star_pressure_right = right.p + right.rho * (s_right - right.un) * (s_middle - right.un)
     gap = s_right - s_left
-    fallback = (star_pressure_left <= 0.0) | (star_pressure_right <= 0.0) | (gap <= _EPS)
+    fallback = (star_pressure_left <= 0.0) | (star_pressure_right <= 0.0) | (gap <= EPS)
 
-    # HLLE：F = (S_R·F_L - S_L·F_R + S_L·S_R·(U_R - U_L)) / (S_R - S_L)。
-    # **系数别配错**：是 F_L 乘 S_R、F_R 乘 S_L。第一版写成 F_R·S_R - F_L·S_L，
-    # 数值上仍「看起来像通量」，只有拿独立参照逐分量比对才会暴露 —— 见
-    # tests/test_positivity.py 的 _hlle_reference。
-    hlle = (
-        flux_left * s_right.unsqueeze(-1)
-        - flux_right * s_left.unsqueeze(-1)
-        + (s_left * s_right).unsqueeze(-1) * (q_right - q_left)
-    ) / _safe(gap).unsqueeze(-1)
+    # HLLE 兜底：公式与「系数别配错」的说明见 _core.hlle_flux —— HLLC 与 Roe
+    # 用同一份实现，避免两份拷贝在系数上漂移。
+    hlle = hlle_flux(q_left, q_right, flux_left, flux_right, s_left, s_right)
     flux = torch.where(fallback.unsqueeze(-1), hlle, flux)
 
     result: torch.Tensor = flux * area.unsqueeze(-1)

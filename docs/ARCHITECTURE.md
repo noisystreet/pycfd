@@ -190,7 +190,7 @@ case/
 
 ## 7. 模块状态表（当前状态）
 
-> **最后核对**：commit `0e1ce18`。任何「已实现」的表述必须能被 `just check`
+> **最后核对**：commit `b20e1fe`。任何「已实现」的表述必须能被 `just check`
 > 或实际运行证实；与代码不符时以代码为准，并回来修正本表。
 
 | 模块 | 状态 | 说明 |
@@ -201,10 +201,10 @@ case/
 | `mesh/` CGNS 读取 | **已实现（单 zone）** | HDF5/ADF、结构化/非结构、BC patch 读取；**多 zone 合并未支持** |
 | `mesh/` 结构化网格生成 | **已实现（M1）** | `build_structured`：1D/2D/3D 均匀网格，内部展开成六面体 |
 | `mesh/` 非结构网格 | **已实现（M2）** | `UnstructuredMesh`：混合单元、面几何、度量；69412 单元实跑验证 |
-| `solver/` 残差装配 | **已实现（M1/M2）** | HLLC 面通量 → `index_add_` 散射；可选并入预计算的粘性面通量 |
-| `solver/` 通量 | 部分实现（M1） | 仅 HLLC；Roe / Hanel 未实现 |
+| `solver/` 残差装配 | **已实现（M1/M2）** | HLLC / Roe 面通量 → `index_add_` 散射；可选并入预计算的粘性面通量 |
+| `solver/` 通量 | 部分实现（M1） | HLLC、Roe（FDS + Harten 熵修正）；Hanel 未实现 |
 | `solver/` 重构与限制器 | **已实现（M1/M2）** | 结构化逐轴差分；非结构 GG/LSQ 梯度 + 限幅（`muscl` 须配 SSP） |
-| `solver/` 时间推进（显式） | 部分实现（M1/M2） | 仅 RK4 / SSP-RK3 + CFL（含显式扩散限制）；一次 Euler 未实现 |
+| `solver/` 时间推进（显式） | 部分实现（M1/M2） | RK4 / SSP-RK3 + CFL（含扩散限制）、局部步长；一次 Euler 未实现 |
 | `solver/` 边界条件 | **已实现（M1/M2）** | 八种全实现（含 `periodic`、等温壁、`supersonic_outlet`） |
 | `solver/` 时间推进（隐式） | 待实现（M3） | dual-time、LU-SGS |
 | `solver/` 线性求解 | 待实现（M3） | GMRES + 预条件 |

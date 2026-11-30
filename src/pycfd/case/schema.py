@@ -146,7 +146,12 @@ class TimeConfig:
     t_end: float | None = None
     max_steps: int | None = None
     residual_tol: float = 1e-8
-    output_interval: int = 100
+    #: 每 N 步写一帧的**等价写法**（与 ``[output] every`` 同义）。
+    #:
+    #: 默认 ``None`` 表示「不设」，不是 100 —— 早期版本给的是默认 100，但 CLI 从未
+    #: 消费它，于是「文档说每 100 步输出、实际只写末态」。默认 None 后，只有显式写了
+    #: 这个键才会开启逐帧输出，不会让既有算例突然开始写一堆文件。
+    output_interval: int | None = None
     #: 局部时间步长（稳态加速）。每个单元走自己的 ``V_i / Σ(|u·n|+a)_f A_f``，
     #: 远场大单元不再被边界层密单元拖慢。**时间精度丢失** —— 只能用于求稳态。
     local_stepping: bool = False

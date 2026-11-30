@@ -202,6 +202,52 @@ def _resolve_output_format(case: Case, mesh: StructuredMesh | UnstructuredMesh) 
     return fmt
 
 
+def _resolve_every(case: Case) -> int | None:
+    """合并 ``[time] output_interval`` 与 ``[output] every`` —— 两者是同一件事。
+
+    ``output_interval`` 早于 ``[output] every`` 存在，但 CLI 一直只读后者，于是
+    「文档写着每 N 步输出、实际只写末态」。现在让两者都生效，并且**不静默择一**：
+    同时给出不同值时直接报错 —— 猜一个会让用户以为自己设的是另一个。
+
+    Returns:
+        每 N 步写一帧的间隔；``None`` 表示只写末态。
+    """
+    from_legacy = case.time.output_interval
+    from_output = case.output.every
+    if from_legacy is not None and from_output is not None and from_legacy != from_output:
+        raise CaseError(
+            f"{case.source}: [time] output_interval = {from_legacy} 与 "
+            f"[output] every = {from_output} 冲突。两处控制同一件事（每 N 步写一帧），"
+            "只保留一处"
+        )
+    return from_output if from_output is not None else from_legacy
+
+
+def _prepare_frame_output(
+    case: Case, mesh: StructuredMesh | UnstructuredMesh
+) -> tuple[StepCallback | None, list[_Frame]]:
+    """按「每 N 步输出一帧」的配置准备回调与帧列表。
+
+    把这段从 ``_cmd_run`` 里抽出来，一是让主流程保持「解析 → 构建 → 推进 → 写出」的
+    可读长度，二是让这条与网格类型耦合的报错逻辑只有一个出口。
+
+    Raises:
+        CaseError: 配了逐帧输出但网格是结构化的（逐帧 ``.vts`` 未实现）。
+    """
+    every = _resolve_every(case)
+    frames: list[_Frame] = []
+    if every is None:
+        return None, frames
+    if not isinstance(mesh, UnstructuredMesh):
+        raise CaseError(
+            f"{case.source}: 每 {every} 步输出一帧（[output] every 或 "
+            "[time] output_interval）但网格是结构化的："
+            "逐帧 .vts 输出尚未实现（见 docs/CASE_FORMAT.md §10）。"
+            "去掉该键只用末态 .vts，或改用非结构网格"
+        )
+    return _make_step_callback(case, mesh, every, frames), frames
+
+
 def _write_outputs(
     case: Case,
     mesh: StructuredMesh | UnstructuredMesh,
@@ -262,7 +308,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     from pycfd.core.runtime import Runtime
     from pycfd.mesh.structured import StructuredMesh
-    from pycfd.mesh.unstructured import UnstructuredMesh
     from pycfd.postprocess import write_residual_csv
     from pycfd.solver.time.integrate import IntegrateOptions, integrate
 
@@ -289,24 +334,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
         gradient=case.numerics.gradient,
+        # 无粘通量：必须在**这里**接线。与 local_stepping 同一类坑 —— 配置解析了、
+        # 容器声明了、文档写了，但构造 options 时漏传，于是 TOML 里的 flux 被静默忽略。
+        flux=case.numerics.flux,
         # 粘性模型同时决定残差里的粘性通量与显式扩散的步长上限；两者由 integrate 一并接管。
         viscous=build_viscous_model(case),
+        # 局部时间步长：**必须在这里传递**。此前 case/parse 解析并校验了它、
+        # IntegrateOptions 也有该字段，但这一行缺失使 TOML 里的
+        # ``local_stepping = true`` 被静默忽略（跑出来是全局步长），
+        # 而所有测试都在 integrate 层直接构造 options，所以全绿也拦不住。
+        local_stepping=case.time.local_stepping,
     )
     # 格式与网格类型不匹配时**在推进前**报错：跑完几千步才发现写不出场太浪费。
     _resolve_output_format(case, mesh)
 
-    # 每 N 步输出一次场快照（写盘逻辑由 _make_step_callback 注入）
-    every = case.output.every
-    frames: list[_Frame] = []
-    on_step: StepCallback | None = None
-    if every is not None:
-        if not isinstance(mesh, UnstructuredMesh):
-            raise CaseError(
-                f"{case.source}: [output] every = {every} 但网格是结构化的："
-                "逐帧 .vts 输出尚未实现（见 docs/CASE_FORMAT.md §10）。"
-                "去掉 every 只用末态 .vts，或改用非结构网格"
-            )
-        on_step = _make_step_callback(case, mesh, every, frames)
+    # 每 N 步输出一次场快照（写盘逻辑由 _make_step_callback 注入）。
+    on_step, frames = _prepare_frame_output(case, mesh)
 
     final, report = integrate(
         conserved,

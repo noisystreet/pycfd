@@ -12,7 +12,8 @@ import torch
 from pycfd import __version__
 from pycfd.case import load_case
 from pycfd.case.schema import Case
-from pycfd.cli import _Frame, _write_outputs, main
+from pycfd.cli import _Frame, _resolve_every, _write_outputs, main
+from pycfd.core.errors import CaseError
 from pycfd.mesh.cells import Cells
 from pycfd.mesh.topology import Faces
 from pycfd.mesh.unstructured import UnstructuredMesh
@@ -356,3 +357,130 @@ def test_run_rejects_gradient_on_structured_mesh(
     assert main(["run", str(_write_case(tmp_path, text))]) == 1
     err = capsys.readouterr().err
     assert "只对非结构网格生效" in err
+
+
+# ---------------------------------------------------------------------------
+# [time] 段的接线：local_stepping 与 output_interval
+# ---------------------------------------------------------------------------
+
+
+def test_run_forwards_local_stepping_to_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``[time] local_stepping = true`` 必须真的到达 ``IntegrateOptions``。
+
+    这条测的**不是**局部步长算法（见 ``test_local_stepping.py``），而是接线：
+    该键曾被 ``parse`` 解析、被 ``IntegrateOptions`` 声明，却唯独漏在 ``cli`` 的
+    构造参数里 —— 于是算例写 ``true``、实际跑的是全局步长，而所有测试都在
+    ``integrate`` 层直接构造 options，全绿也拦不住。
+    """
+    pytest.importorskip("pyvista")
+    case_path = _write_case(
+        tmp_path, _TINY_CASE.replace("t_end = 0.02", "t_end = 0.02\nlocal_stepping = true")
+    )
+
+    import pycfd.solver.time.integrate as integrate_module
+    from pycfd.solver.time.integrate import IntegrateOptions
+
+    seen: dict[str, bool] = {}
+    real = integrate_module.integrate
+
+    def spy(
+        conserved: object, faces: object, options: IntegrateOptions, **kwargs: object
+    ) -> object:
+        seen["local_stepping"] = options.local_stepping
+        return real(conserved, faces, options, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(integrate_module, "integrate", spy)
+
+    assert main(["run", str(case_path)]) == 0
+    assert seen["local_stepping"] is True, "local_stepping 没被传进 IntegrateOptions"
+
+
+def test_run_defaults_to_global_stepping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """不给该键时必须是全局步长（默认关闭，不能因为修接线就默默开启）。"""
+    pytest.importorskip("pyvista")
+    case_path = _write_case(tmp_path)
+
+    import pycfd.solver.time.integrate as integrate_module
+    from pycfd.solver.time.integrate import IntegrateOptions
+
+    seen: dict[str, bool] = {}
+    real = integrate_module.integrate
+
+    def spy(
+        conserved: object, faces: object, options: IntegrateOptions, **kwargs: object
+    ) -> object:
+        seen["local_stepping"] = options.local_stepping
+        return real(conserved, faces, options, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(integrate_module, "integrate", spy)
+
+    assert main(["run", str(case_path)]) == 0
+    assert seen["local_stepping"] is False
+
+
+def test_resolve_every_accepts_output_interval_alone(tmp_path: Path) -> None:
+    """``[time] output_interval`` 单独出现时等价于 ``[output] every``。"""
+    text = _TINY_CASE.replace("t_end = 0.02", "t_end = 0.02\noutput_interval = 3")
+    case = load_case(_write_case(tmp_path, text))
+
+    assert _resolve_every(case) == 3
+
+
+def test_resolve_every_accepts_output_every_alone(tmp_path: Path) -> None:
+    """只给 ``[output] every`` 时行为不变。"""
+    text = _TINY_CASE.replace('format = "vts"', 'format = "vts"\nevery = 5')
+    case = load_case(_write_case(tmp_path, text))
+
+    assert _resolve_every(case) == 5
+
+
+def test_resolve_every_rejects_conflicting_values(tmp_path: Path) -> None:
+    """两处给不同值必须报错，而不是静默择一 —— 否则用户以为自己设的是另一处。"""
+    text = _TINY_CASE.replace('format = "vts"', 'format = "vts"\nevery = 5').replace(
+        "t_end = 0.02", "t_end = 0.02\noutput_interval = 3"
+    )
+    case = load_case(_write_case(tmp_path, text))
+
+    with pytest.raises(CaseError, match="冲突"):
+        _resolve_every(case)
+
+
+def test_run_rejects_output_interval_on_structured_mesh(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """结构化网格 + ``output_interval`` 与 ``every`` 同罪：逐帧 ``.vts`` 未实现，直接报错。"""
+    text = _TINY_CASE.replace("t_end = 0.02", "t_end = 0.02\noutput_interval = 2")
+
+    assert main(["run", str(_write_case(tmp_path, text))]) == 1
+    err = capsys.readouterr().err
+    assert "output_interval" in err
+    assert "结构化" in err
+
+
+def test_run_forwards_flux_scheme(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``[numerics] flux = "roe"`` 必须真的到达 ``IntegrateOptions``。
+
+    与 ``local_stepping`` 是同一类坑：解析器放行、容器有字段、文档写了，唯独
+    ``cli`` 构造 options 时漏传。这条测试专门守那一行。
+    """
+    pytest.importorskip("pyvista")
+    case_path = _write_case(tmp_path, _TINY_CASE.replace('flux = "hllc"', 'flux = "roe"'))
+
+    import pycfd.solver.time.integrate as integrate_module
+    from pycfd.solver.time.integrate import IntegrateOptions
+
+    seen: dict[str, str] = {}
+    real = integrate_module.integrate
+
+    def spy(
+        conserved: object, faces: object, options: IntegrateOptions, **kwargs: object
+    ) -> object:
+        seen["flux"] = options.flux
+        return real(conserved, faces, options, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(integrate_module, "integrate", spy)
+
+    assert main(["run", str(case_path)]) == 0
+    assert seen["flux"] == "roe", "flux 没被传进 IntegrateOptions"
