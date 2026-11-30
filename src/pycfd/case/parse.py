@@ -34,6 +34,7 @@ from pycfd.case.schema import (
 from pycfd.core.errors import CaseError
 from pycfd.core.scaling import ReferenceScales
 from pycfd.mesh.boundary import BoundaryKind
+from pycfd.solver.torch_compile import COMPILE_MODES
 from pycfd.solver.viscosity import SUTHERLAND_AIR
 
 _SCHEMA_VERSION = 1
@@ -69,7 +70,7 @@ _BOUNDARY_COMMON_KEYS = frozenset({"kind", "state", "p", "pair", "temperature"})
 _TIME_KEYS = frozenset(
     {"scheme", "cfl", "t_end", "max_steps", "residual_tol", "output_interval", "local_stepping"}
 )
-_NUMERICS_KEYS = frozenset({"flux", "reconstruction", "limiter", "gradient"})
+_NUMERICS_KEYS = frozenset({"flux", "reconstruction", "limiter", "gradient", "compile"})
 _OUTPUT_KEYS = frozenset({"dir", "format", "fields", "residual_csv", "pvd", "every"})
 
 #: M1 已实现的枚举取值。不在此集合内的合法枚举值会被明确拒绝。
@@ -599,8 +600,19 @@ def _parse_numerics(raw: dict[str, Any], source: Path) -> NumericsConfig:
         where,
         source,
     )
+    compile_mode = _choice(
+        _get_str(raw, "compile", where, source, "off"),
+        COMPILE_MODES,
+        "compile",
+        where,
+        source,
+    )
     return NumericsConfig(
-        flux=flux, reconstruction=reconstruction, limiter=limiter, gradient=gradient
+        flux=flux,
+        reconstruction=reconstruction,
+        limiter=limiter,
+        gradient=gradient,
+        compile=compile_mode,
     )
 
 

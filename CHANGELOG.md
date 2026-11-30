@@ -7,6 +7,47 @@
 
 ## [Unreleased]
 
+### Added（`[numerics] compile = "all"`：torch.compile 加速热路径）
+
+新增 `solver/torch_compile.py` + 算例键 `[numerics] compile`（`off` 默认 / `all`）。
+`all` 在 `integrate` 之前把 EOS、粘性通量、残差装配挂上 `torch.compile`，使三者**合进
+同一个 graph**。实测（平板细网格 399,168 单元、f32/cuda、cfl 0.9）：
+
+| 配置 | 100 步 | ms/步 | 相对基线 |
+|---|---|---|---|
+| 不编译（默认） | 14.5 s | 145.0 | 1.00× |
+| 只编 `eos` | 15.1 s | 151.0 | 0.96×（**更慢**）|
+| 只编 `viscous` | 8.9 s | 89.0 | 1.63× |
+| 只编 `assemble` | 10.4 s | 104.0 | 1.39× |
+| **`all`** | **4.2 s** | **42.0** | **3.45×** |
+
+单编三项合起来远大于各自之和（1.63 + 1.39 + 0.96 不可能凑出 3.45）—— 跨函数融合只在
+同一个 graph 内发生。所以对外**只暴露 `off` / `all`**，不提供会让人选到更慢配置的细粒度。
+
+实现记了三个坑（都在 `solver/torch_compile.py` 模块文档里）：
+
+1. **别名替换**：`solver/operator.py` 是 `from ...assemble import assemble`，只换
+   `assemble.assemble` 影响不到已绑定的名字 —— 安装时扫 `sys.modules` 一起换。
+2. **类方法的描述符绑定**：`setattr(IdealGas, "primitive", torch.compile(...))` 会丢
+   `__get__`，报 `missing 1 required positional argument` —— 用 `_CompiledMethod` 补回。
+3. **惰性编译**：首次调用才生成 graph，计时必须把首次调用单独算。
+
+**代价：不再逐位可复现。** 融合改变浮点运算顺序，`index_add_` 在 GPU 上本就是原子加；
+实测 100 步后 `T_wall` 差 0.06%。ADR 0004 的逐位基线在 CPU 上跑，不受影响，但
+**逐位回归时不要打开**。
+
+**收益随网格规模增长**（走真实 CLI，f32/cuda、cfl 0.9、600 步、温编译缓存）：
+
+| 算例 | 单元 | 不编译 | `compile = "all"` | 倍数 |
+|---|---|---|---|---|
+| `plate.cgns` | 109,668 | 35.0 ms/步 | 24.7 ms/步 | 1.42× |
+| `project1.cgns` | 399,168 | 145 ms/步 | 42 ms/步 | 3.45× |
+
+小算例不值得开 —— 每步里"与规模无关的固定开销"占比更高，融合能省的更少。
+
+`tests/test_cli.py` 两条用例：`compile` 必须真的到达 `install()`（默认传 `off`），
+以及未知取值必须报错而不是静默退回 `off`。文档见 `docs/CASE_FORMAT.md` §9.2。
+
 ### Changed（热路径消除 D2H 读回：`Faces.n_interior` 缓存 + `eos.POSITIVITY_CHECKS`）
 
 torch profiler 抓 2 步（`agent_space/plate/profile_run.py`，trace 在

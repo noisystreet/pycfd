@@ -290,6 +290,20 @@ def _write_outputs(
     return f"{final_path}（共 {len(frames)} 帧，索引 {pvd_path}）"
 
 
+def _install_compile(case: Case) -> None:
+    """按 ``[numerics] compile`` 装 ``torch.compile``。**必须在 integrate 之前调用**。
+
+    抽成函数是因为内联进 ``_cmd_run`` 会把那个函数顶过 lizard 的 100 行阈值。
+    ``torch.compile`` 是惰性的（首次调用才编译），所以这里只换绑定、不花时间；
+    真正编译发生在第一级 RK。
+    """
+    from pycfd.solver.torch_compile import install as install_torch_compile
+
+    compiled = install_torch_compile(case.numerics.compile)
+    if compiled:
+        print(f"torch.compile: 已编译 {len(compiled)} 个热路径函数（首次调用时生成 graph）")
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     """跑一个算例：解析 → 网格 → 初场 → 推进 → 写结果。
 
@@ -316,6 +330,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     mesh = build_mesh(case, runtime)
     regions = build_boundary_regions(case, mesh)
     conserved = build_initial(case, mesh, runtime)
+    _install_compile(case)
 
     t_end = args.t_end if args.t_end is not None else case.time.t_end
     if t_end is None:

@@ -171,6 +171,11 @@ class NumericsConfig:
     #: 非结构网格的梯度格式（``green_gauss`` 默认 / ``lsq``）。结构化网格走逐轴差分，
     #: 不使用本字段 —— 显式给出时 `parse.py` 会直接报错。
     gradient: str = "green_gauss"
+    #: 是否用 ``torch.compile`` 编译热路径（``off`` 默认 / ``all``）。
+    #: ``all`` 把 EOS、粘性通量、残差装配合进**同一个** graph，实测每步 145→42 ms；
+    #: 单独编某一项反而更慢，所以只暴露开关式的两档。代价是**不再逐位可复现**
+    #: （见 `solver/torch_compile.py` 模块文档）。
+    compile: str = "off"
 
 
 @dataclass(frozen=True, slots=True)

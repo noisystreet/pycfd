@@ -484,3 +484,41 @@ def test_run_forwards_flux_scheme(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     assert main(["run", str(case_path)]) == 0
     assert seen["flux"] == "roe", "flux 没被传进 IntegrateOptions"
+
+
+def test_run_forwards_compile_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``[numerics] compile`` 必须真的到达 ``install()``，且默认是 ``off``。
+
+    与 ``flux`` / ``local_stepping`` 是同一类坑：解析器放行、容器有字段、文档写了，
+    唯独 ``cli`` 里漏了那一行。这里用假的 ``install`` 顶替真实现 —— 真实现会全局
+    给 solver 打 ``torch.compile`` 补丁，不能进单测。
+    """
+    pytest.importorskip("pyvista")
+    import pycfd.solver.torch_compile as compile_module
+
+    seen: list[str] = []
+
+    def fake_install(mode: str) -> tuple[str, ...]:
+        seen.append(mode)
+        return ("fake.target",) if mode != "off" else ()
+
+    monkeypatch.setattr(compile_module, "install", fake_install)
+
+    # 默认（不写该键）⇒ off
+    assert main(["run", str(_write_case(tmp_path, _TINY_CASE))]) == 0
+    assert seen[-1] == "off", "默认应当传 off 给 install()"
+
+    # 显式 all ⇒ 原样透传
+    text = _TINY_CASE.replace('flux = "hllc"', 'flux = "hllc"\ncompile = "all"')
+    assert main(["run", str(_write_case(tmp_path, text))]) == 0
+    assert seen[-1] == "all", 'compile = "all" 没被传进 install()'
+
+
+def test_run_rejects_unknown_compile_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """未知的 ``compile`` 取值必须报错，不能静默退回 ``off``。"""
+    text = _TINY_CASE.replace('flux = "hllc"', 'flux = "hllc"\ncompile = "max-autotune"')
+
+    assert main(["run", str(_write_case(tmp_path, text))]) == 1
+    assert "compile" in capsys.readouterr().err

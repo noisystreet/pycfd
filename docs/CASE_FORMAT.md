@@ -322,6 +322,7 @@ local_stepping = true     # 只能用于求稳态
 | `reconstruction` | str | `"first_order"` | `first_order` / `muscl` |
 | `limiter` | str | `"minmod"` | `minmod` / `van_leer` / `van_albada`（仅 `muscl` 时生效） |
 | `gradient` | str | `"green_gauss"` | `green_gauss` / `lsq`（**仅非结构网格**） |
+| `compile` | str | `"off"` | `off` / `all` —— 是否用 `torch.compile` 编译热路径 |
 
 `reconstruction = "first_order"` 时给 `limiter` 抛警告性质的日志（不报错）。
 
@@ -385,6 +386,34 @@ Green–Gauss（正交网格上 GG 已经精确，不受影响）。
 
 结论：**非结构二阶目前可用于 t ≲ 0.5 的算例**，`t_end = 1.0` 这类全程还没验证过；
 `gradient` 默认留在 `green_gauss`。
+
+### 9.2 `compile` —— `torch.compile` 加速
+
+`compile = "all"` 在 `integrate` 之前给三个热路径函数挂上 `torch.compile`（`EOS`、
+粘性通量、残差装配），使它们**合进同一个 graph**。
+
+**收益随网格规模增长**（f32/cuda、cfl 0.9、走真实 CLI）：
+
+| 算例 | 单元 | 不编译 | `compile = "all"` | 倍数 |
+|---|---|---|---|---|
+| `plate.cgns` | 109,668 | 35.0 ms/步 | **24.7 ms/步** | 1.42× |
+| `project1.cgns` | 399,168 | 145 ms/步 | **42 ms/步** | 3.45× |
+
+网格越小，每步里"与规模无关的固定开销"占比越高，融合能省的就越少。**小算例不值得开**。
+
+三条必须知道的：
+
+1. **只有 `all` 值得用。** 单独编译 `eos` 反而更慢（151 vs 145 ms/步）—— 一次 D2H 读回加
+   三个小 kernel 被拆进独立 graph，只多了调度开销。跨函数融合只在同一个 graph 里发生，
+   所以单编的三项（1.63× / 1.39× / 1.04×）合起来才有 3.45×。因此不暴露细粒度取值。
+2. **不再逐位可复现。** 融合改变了浮点运算顺序；`index_add_` 在 GPU 上本来就是原子加。
+   实测 100 步后 `T_wall` 差 0.06%。**不要**在逐位回归（ADR 0004 基线）时打开它。
+3. **首次调用才编译，且 Inductor 有磁盘缓存。** 冷缓存约 13 s，之后约 2 s。计时脚本
+   要把首次调用单独计时，否则量到的是编译时间；也不要用"200 步"这种短跑判断收益
+   （会被首次编译吃掉）。
+
+实现在 `solver/torch_compile.py`，模块文档记了三个实现坑（别名替换、类方法描述符绑定、
+粒度选择）。
 
 ## 10. `[output]` —— 输出
 
