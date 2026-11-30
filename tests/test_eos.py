@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from pycfd.core.runtime import DEFAULT_RUNTIME
+from pycfd.solver import eos as eos_mod
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.state import N_VARS, Conserved, Primitive, Residual, SolverState
 
@@ -110,6 +111,28 @@ def test_non_positive_density_is_rejected() -> None:
     q = _scalar([[0.0, 0.0, 0.0, 0.0, 1.0]])
     with pytest.raises(ValueError, match="rho"):
         eos.pressure(q)
+
+
+def test_positivity_check_is_on_by_default() -> None:
+    """默认必须开启 —— 关掉它是对性能的显式取舍，不能是默认行为。"""
+    assert eos_mod.POSITIVITY_CHECKS is True
+
+
+def test_positivity_check_can_be_disabled_for_hot_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    """关掉开关后不再读回（性能路径），但开关恢复后校验立刻回来。
+
+    前者钉住「关掉确实生效」，后者钉住「关掉不是永久副作用」—— 两条缺一条，
+    这个开关都可能悄悄变成「一直关着」。
+    """
+    gas = IdealGas(gamma=_GAMMA)
+    q = _scalar([[0.0, 0.0, 0.0, 0.0, 1.0]])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(eos_mod, "POSITIVITY_CHECKS", False)
+        gas.pressure(q)  # 不抛：校验被跳过（结果不是物理的，但不会拦）
+
+    with pytest.raises(ValueError, match="rho"):
+        gas.pressure(q)  # 开关恢复后立刻报错
 
 
 # ---------------------------------------------------------------------------

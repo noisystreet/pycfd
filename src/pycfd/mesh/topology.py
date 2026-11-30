@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -33,6 +33,9 @@ class Faces:
     Note:
         ``is_boundary`` 与 ``neighbor == -1`` 冗余存储。代价是一个布尔数组，
         收益是掩码预计算：热路径上少一次比较与广播。
+
+        ``_n_interior`` 是构造期由 ``is_boundary`` 推出的缓存（见 ``n_interior``），
+        不参与 ``__init__``。
     """
 
     owner: torch.Tensor
@@ -41,6 +44,8 @@ class Faces:
     normal: torch.Tensor
     center: torch.Tensor
     is_boundary: torch.Tensor
+    #: ``n_interior`` 的缓存（构造期算一次，见 ``__post_init__``）。
+    _n_interior: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         n_faces = self.owner.shape[0]
@@ -56,6 +61,9 @@ class Faces:
             actual = tuple(getattr(self, name).shape)
             if actual != shape:
                 raise ValueError(f"{name} 期望 shape={shape}，收到 {actual}")
+        # 内部面数量在这里算一次。它被热路径当成切片边界反复读取（实测每一步 53 次），
+        # 而 `(~is_boundary).sum().item()` 每次都是一趟 D2H 拷贝 + 隐式同步。
+        object.__setattr__(self, "_n_interior", int((~self.is_boundary).sum().item()))
 
     def __len__(self) -> int:
         """面数。"""
@@ -63,9 +71,13 @@ class Faces:
 
     @property
     def n_interior(self) -> int:
-        """内部面数量。
+        """内部面数量（构造期算好，热路径零同步）。
 
         依赖「内部面在前」的排序契约（DATA_MODEL §4.1）。用它切片取内部面，
         比每次算 ``~is_boundary`` 更快，也避免了掩码广播。
+
+        该值在 :meth:`__post_init__` 里缓存 —— ``Faces`` 是 frozen，但张量本身
+        仍可原地改；**构造后不要再原地改 ``is_boundary``**，否则缓存会与之一致性
+        失效（``tests/test_mesh_containers.py`` 有一条断言钉住二者相等）。
         """
-        return int((~self.is_boundary).sum().item())
+        return self._n_interior

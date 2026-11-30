@@ -29,6 +29,29 @@ def _faces(n: int) -> Faces:
     )
 
 
+def test_n_interior_is_cached_but_consistent_with_is_boundary() -> None:
+    """``n_interior`` 在构造期算好（热路径零 D2H 同步），但它必须与 ``is_boundary`` 一致。
+
+    这个缓存是个陷阱：``Faces`` 是 frozen，张量却仍可原地改。若有人构造后
+    原地翻转 ``is_boundary``，缓存会静默失真 —— 这条断言是那种改法的报警器。
+    """
+    n, n_boundary = 10, 3
+    is_boundary = torch.zeros(n, dtype=torch.bool)
+    is_boundary[n - n_boundary :] = True
+    faces = Faces(
+        owner=torch.zeros(n, dtype=torch.int64),
+        neighbor=torch.zeros(n, dtype=torch.int64),
+        area=torch.ones(n, dtype=torch.float64),
+        normal=torch.zeros((n, 3), dtype=torch.float64),
+        center=torch.zeros((n, 3), dtype=torch.float64),
+        is_boundary=is_boundary,
+    )
+
+    assert faces.n_interior == n - n_boundary
+    assert faces.n_interior == int((~faces.is_boundary).sum())
+    assert isinstance(faces.n_interior, int)
+
+
 def _cells(n: int) -> Cells:
     """n 个单元，体积恒为 1（正性由 check.py 负责，这里只需形状对）。"""
     return Cells(

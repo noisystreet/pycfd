@@ -7,6 +7,43 @@
 
 ## [Unreleased]
 
+### Changed（热路径消除 D2H 读回：`Faces.n_interior` 缓存 + `eos.POSITIVITY_CHECKS`）
+
+torch profiler 抓 2 步（`agent_space/plate/profile_run.py`，trace 在
+`agent_space/plate/trace/trace.json`）发现平板细网格算例（399,168 单元、f32、cuda）
+**每步 107 次 `aten::_local_scalar_dense`** —— 每次都是一趟 D2H 拷贝 + 隐式同步：
+
+| 次数/步 | 调用点 |
+|---|---|
+| **53** | `mesh/topology.py` 的 `Faces.n_interior`（`@property` 每次重算 `(~is_boundary).sum().item()`）|
+| **38** | `solver/eos.py` 的 `_require_positive`（每个 RK 级的 EOS 调用各查一次）|
+| 4+4+3+3 | `bc.make_ghost_states_fn` / `viscosity.__call__` / `hllc.face_states` 等 |
+
+两处改动：
+
+- `Faces.n_interior` 改为**构造期缓存**（`__post_init__` 算一次，`_n_interior` 字段）。
+  它被热路径当切片边界反复读，现在读取是纯 Python 属性访问，**零同步**。
+  注意 `Faces` 是 frozen 但张量仍可原地改 —— 构造后再翻转 `is_boundary` 会让缓存失真，
+  `tests/test_mesh_containers.py` 有一条断言钉住二者相等。
+- 新增 `solver/eos.py:POSITIVITY_CHECKS`（**默认 `True`，行为与之前完全一致**）。
+  关掉它可去掉那 38 次读回；代价是非正密度不再立即报错，只能靠
+  `cfl.cfl_dt_per_cell` 每步的非正压力检查兜底。`tests/test_eos.py` 两条用例分别钉住
+  「默认必须是开的」和「关掉后恢复开关校验立刻回来」。
+
+实测（同一算例、cfl 0.9、400 步以内短跑）：
+
+| | 读回/步 | kernel/步 | GPU busy ms/步 | CPU self ms/步 | 墙钟 ms/步 |
+|---|---|---|---|---|---|
+| 改前 | 107 | 3,259 | 152.5 | 158.1 | **148.9** |
+| 只改 `n_interior` | 54 | 3,100 | 140.4 | 144.4 | **145.3** |
+| 再加 `POSITIVITY_CHECKS=False` | **16** | — | — | — | **144.0** |
+
+**墙钟只快 3.3%** —— 与 profile 的判断一致：GPU 时间线空转率只有 8%，
+瓶颈是 3,100 个逐点小 kernel 的访存/启动开销，不是 CPU 同步。这次改动的价值是
+**CPU 侧余量**（158 → 144 ms），为下一步算子融合腾出空间。
+
+逐位基线（ADR 0004 三算例 88 步）`atol=0` **3/3 True**；`pytest -q` **413 passed**。
+
 ### Added（粘性路径的解析解验证：剪切波 + Stokes 第一问题）
 
 `tests/test_viscous.py` 只验"给定线性场 → 面通量对不对"，`test_viscous_integration.py`

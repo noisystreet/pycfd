@@ -23,6 +23,21 @@ import torch
 
 from pycfd.solver.state import Conserved, Primitive
 
+#: 热路径正性校验开关。**默认开启，行为与引入该开关之前完全一致。**
+#:
+#: 关掉它的唯一理由是性能：``rho()`` / ``primitive()`` 每一步会被调用 ~38 次
+#: （3 个 RK 级 × 各级内的 EOS 调用），而每次 ``(values > 0).all()`` 都是一趟
+#: D2H 读回 + 隐式同步。平板细网格算例实测每步 107 次读回中有 38 次来自这里
+#: （见 ``agent_space/plate/find_host_readbacks.py``）。
+#:
+#: **关掉后没有替代网**：非正密度会让 ``T = γp/ρ`` 变成 inf/nan，最终在
+#: ``cfl.cfl_dt_per_cell`` 的非正压力检查处才暴露（那条检查每步都跑，不受本开关
+#: 影响）。所以只在「输入已确认可信、并且愿意用性能换校验」的批量算例里关。
+#:
+#: 改它应该显式、可见：``pycfd.solver.eos.POSITIVITY_CHECKS = False``，
+#: 不要藏在模块导入副作用里。
+POSITIVITY_CHECKS: bool = True
+
 
 @dataclass(frozen=True, slots=True)
 class IdealGas:
@@ -116,7 +131,13 @@ class IdealGas:
 
 
 def _require_positive(values: torch.Tensor, name: str) -> None:
-    """密度必须为正；否则速度/温度会算出 inf 或 nan 并污染整场。"""
+    """密度必须为正；否则速度/温度会算出 inf 或 nan 并污染整场。
+
+    受模块级 :data:`POSITIVITY_CHECKS` 控制（默认开启）。关掉它只是省掉一次
+    D2H 读回，**不会**把非正密度变合法。
+    """
+    if not POSITIVITY_CHECKS:
+        return
     if not bool((values > 0.0).all()):
         worst = int(values.argmin().item())
         raise ValueError(
