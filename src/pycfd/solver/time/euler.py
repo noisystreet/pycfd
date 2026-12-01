@@ -23,12 +23,12 @@ from __future__ import annotations
 
 import torch
 
-from pycfd.mesh.topology import Faces
 from pycfd.solver.flux import FluxFn, hllc_flux
 from pycfd.solver.jacobian import BlockJacobian
 from pycfd.solver.jacobian import build as build_jacobian
-from pycfd.solver.linalg.lusgs import BlockLusgs, build_plan
+from pycfd.solver.linalg.lusgs import BlockLusgs
 from pycfd.solver.state import Conserved, Residual
+from pycfd.solver.viscous import ViscousOperator
 
 
 class ImplicitEuler:
@@ -52,35 +52,40 @@ class ImplicitEuler:
         只要 82 ms，每步都重建会让隐式毫无收益（ADR 0005 §8.4）。
     """
 
-    __slots__ = ("_age", "_jacobian", "faces", "flux", "gamma", "jacobian_every", "lusgs")
+    __slots__ = (
+        "_age",
+        "_jacobian",
+        "flux",
+        "gamma",
+        "jacobian_every",
+        "lusgs",
+        "viscous",
+    )
 
-    faces: Faces
     gamma: float
     flux: FluxFn
     lusgs: BlockLusgs
     jacobian_every: int
+    viscous: ViscousOperator | None
     _jacobian: BlockJacobian | None
     _age: int
 
     def __init__(
         self,
         *,
-        faces: Faces,
-        volume: torch.Tensor,
+        lusgs: BlockLusgs,
         gamma: float,
         flux: FluxFn = hllc_flux,
         jacobian_every: int = 1,
+        viscous: ViscousOperator | None = None,
     ) -> None:
         if jacobian_every < 1:
             raise ValueError(f"jacobian_every 必须 >= 1，收到 {jacobian_every}")
-        n_cells = int(volume.numel())
-        self.faces = faces
         self.gamma = gamma
         self.flux = flux
         self.jacobian_every = jacobian_every
-        self.lusgs = BlockLusgs(
-            faces=faces, plan=build_plan(faces, volume), volume=volume, n_cells=n_cells
-        )
+        self.viscous = viscous
+        self.lusgs = lusgs
         self._jacobian = None
         self._age = 0
 
@@ -104,7 +109,9 @@ class ImplicitEuler:
         tau = self._as_tensor(dt)
         self._age += 1
         if self._jacobian is None or self._age % self.jacobian_every == 0:
-            self._jacobian = build_jacobian(state, self.faces, gamma=self.gamma, flux=self.flux)
+            self._jacobian = build_jacobian(
+                state, self.lusgs.faces, gamma=self.gamma, flux=self.flux, viscous=self.viscous
+            )
         delta = self.lusgs.solve(self._jacobian, residual, tau, jacobian_sign=-1.0)
         return Conserved(q=state.q + delta, volume=state.volume), residual
 

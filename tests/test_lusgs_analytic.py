@@ -8,27 +8,26 @@
    这一条专门抓"隐式更新公式自己往场里注入耗散"这类错误（比如符号错、或
    ``I/Δτ`` 与 ``J`` 的权重写反）。
 
-实测（N=16）：
+实测（N=16、Re=100、`residual_tol=1e-3`）：
 
 ===================  ==========  ===========  ==================
 方案                 步数        最终 A/A₀    说明
 ===================  ==========  ===========  ==================
 rk4 cfl=0.8          799         9.9e-4       显式基准
-euler（隐式）cfl=1   389         9.4e-4       少 2.05× 步数
+euler（隐式）cfl=1   566         9.7e-4       受 Δτ 限制
+euler（隐式）cfl≥5   357         9.8e-4       **CFL 饱和**，比显式少 2.24×
 ===================  ==========  ===========  ==================
 
-.. warning::
-   **隐式在粘性算例上目前只能取 cfl ≈ 1**：`:func:`pycfd.solver.jacobian.build` 只对
-   **无粘**通量求导，粘性项没有进入隐式算子。实测 cfl=5 及以上会发散（压力变负）。
-   所以下面的「少 2 倍步数」是**一阶后向 Euler 相对 RK4 的稳定性优势**，不是大 CFL 的
-   加速。补上粘性 Jacobian 才能放开 CFL —— 那是独立的一步。
+``cfl = 5 / 20 / 100 / 500`` 给出**完全相同**的 357 步 —— 这是隐式算子被正确稳定的
+标志：到达饱和后收敛率由物理与算子质量决定，不再由稳定性决定。
+
+粘性只以**标量谱半径**进块对角（Blazek 式 6.19/6.51），``L``/``U`` 的支撑不变 ——
+所以“只取对角项”不是向性能妥协，而是因为粘性刚度本来就是局部的。
 """
 
 from __future__ import annotations
 
 import math
-
-import pytest
 
 from pycfd.solver.time.integrate import IntegrateOptions, IntegrationReport, integrate
 from test_viscous_analytic import (
@@ -93,11 +92,11 @@ def test_implicit_converges_to_analytic_steady_state_and_beats_explicit_in_steps
 
     1. ``A/A₀ < 2e-3`` —— 收敛到解析解。两者用的是同一 ``residual_tol``，所以是
        **同一个收敛水平**上的比较，不是各自看运气；
-    2. ``隐式步数 < 0.7 × 显式步数`` —— 实测 389 vs 799（2.05×）。留到 0.7 是因为这个
-       比值取决于格式的**稳定域**（后向 Euler 对刚性粘性模态比 RK4 更能压），不是
-       实现细节，不该随重构剧烈抖动。
+    2. ``隐式步数 < 0.6 × 显式步数`` —— 实测 357 vs 799（2.24×）。隐式取 ``cfl=20``
+       （饱和区）：``cfl=1`` 时反而更慢（566 步），因为粘性对角把 ΔU 压小了却没用上
+       大步长 —— **比较必须在隐式的设计工作点上做**，否则是用它的坏档位去比。
     """
-    implicit_ratio, implicit_report = _decay("euler", 1.0)
+    implicit_ratio, implicit_report = _decay("euler", 20.0)
     explicit_ratio, explicit_report = _decay("rk4", 0.8)
 
     assert implicit_ratio < 2e-3, (
@@ -108,20 +107,27 @@ def test_implicit_converges_to_analytic_steady_state_and_beats_explicit_in_steps
         f"显式基准本身没收敛到 u≡0: A/A₀={explicit_ratio:.3e}（{explicit_report.steps} 步）"
     )
 
-    assert implicit_report.steps < 0.7 * explicit_report.steps, (
+    assert implicit_report.steps < 0.6 * explicit_report.steps, (
         f"隐式步数没优势: 隐式 {implicit_report.steps} vs 显式 {explicit_report.steps}"
-        f"（比值 {implicit_report.steps / explicit_report.steps:.2f}，预期 < 0.7）"
+        f"（比值 {implicit_report.steps / explicit_report.steps:.2f}，预期 < 0.6）"
     )
 
 
-@pytest.mark.parametrize("cfl", [5.0, 20.0])
-def test_large_pseudo_cfl_on_viscous_case_is_known_broken(cfl: float) -> None:
-    """记录**已知限制**：粘性算例上大伪时间 CFL 会发散，因为隐式算子缺粘性 Jacobian。
+def test_large_pseudo_cfl_is_stable_and_saturates() -> None:
+    """粘性算例上大伪时间 CFL 必须**稳定**，且步数**饱和**。
 
-    这条测试不是"证明实现正确"，而是把当前的边界钉住：
-    ``jacobian.build`` 只对无粘通量求导，粘性刚度不在算子里，于是 ``I/Δτ`` 一旦被
-    放大（大 CFL）就没有任何东西能压住它。日后补上粘性 Jacobian 时，**这条应当失败**
-    —— 那时把它删掉并换成正向的「大 CFL 可用」用例。
+    两条断言各对应一个曾经的真实缺陷：
+
+    1. **稳定**：把粘性刚度加进块对角之前，`cfl=5` 就会压力变负、直接中止
+       （ADR 0005 §7 有这段历史）。现在 `cfl=5` 与 `cfl=100` 都必须跑通。
+    2. **饱和**：两者必须给出**相同**步数。若步数随 CFL 一直下降，说明还在靠放大步长
+       "蹭"收敛，而不是真正稳定 —— 那种情况下继续加大 CFL 迟早重新发散。
     """
-    with pytest.raises(ValueError, match="非正"):
-        _decay("euler", cfl, max_steps=200, residual_tol=0.0)
+    ratio_low, report_low = _decay("euler", 5.0)
+    ratio_high, report_high = _decay("euler", 100.0)
+
+    assert ratio_low < 2e-3, f"cfl=5 未收敛到 u≡0: A/A₀={ratio_low:.3e}"
+    assert ratio_high < 2e-3, f"cfl=100 未收敛到 u≡0: A/A₀={ratio_high:.3e}"
+    assert report_low.steps == report_high.steps, (
+        f"步数未饱和: cfl=5 → {report_low.steps} 步，cfl=100 → {report_high.steps} 步"
+    )

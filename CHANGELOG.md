@@ -7,6 +7,38 @@
 
 ## [Unreleased]
 
+### Added（粘性刚度进块对角：大伪时间 CFL 现在可用）
+
+`jacobian.build` 新增可选参数 `viscous=`，把粘性贡献以**标量谱半径**加进块对角，
+`left` / `right` 仍是纯无粘的 —— 块的支撑不变，**不需要扩到两跳**。
+
+依据 Blazek *CFD: Principles and Applications* (3rd ed)：
+
+- **式 (6.19)** 粘性谱半径 `r̂v = max(4/3, γ/Pr)·(μ/ρ)·S²/Ω`；
+- **式 (6.51)** 对角块里粘性只以 `Āv·S ≈ r̂v` 出现，不进 L/U。
+
+换到本仓口径（`R = dU/dt` 已除体积）：`s_i = max(4/3, γ/Pr)·ν_i·Σ_f A_f²/V_i²`，
+然后 **`diag -= s_i·I`**。
+
+**符号踩过坑**：粘性在 `∂R/∂U` 里是负贡献（扩散是阻尼），必须 `-=`。初版写成 `+=`，
+于是 `d = -diag + I/Δτ` 里的阻尼变成反阻尼，实测 `cfl=5` 立刻压力变负。
+
+实测（双周期盒剪切波，N=16 / Re=100，`residual_tol=1e-3`）：
+
+| 方案 | 步数 | 最终 A/A₀ |
+|---|---|---|
+| rk4 cfl=0.8 | 799 | 9.9e-4 |
+| euler cfl=1 | 566 | 9.7e-4 |
+| euler **cfl=5 / 20 / 100 / 500** | **357**（四档完全相同） | 9.8e-4 |
+
+四档大 CFL 给出**相同**步数 = **CFL 饱和**：限制收敛的已是物理与算子质量，
+不是稳定性。这是补之前做不到的 —— 当时 `cfl=5` 就发散。
+
+新增 1 条单元测试（刚度非负、与 `1/Re` 成正比）并把 `test_lusgs_analytic.py` 里
+「记录已知限制」的用例翻转成正向的「大 CFL 稳定且饱和」。
+
+`just ci` 全绿：440 passed（原 440），basedpyright 0 error，lizard 无超限。
+
 ### Added（在有解析解的算例上验证隐式 LU-SGS）
 
 `tests/test_lusgs_analytic.py`：复用 `test_viscous_analytic.py` 的双周期盒剪切波

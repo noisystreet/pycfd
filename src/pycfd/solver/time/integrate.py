@@ -22,6 +22,7 @@ from pycfd.solver.assemble import FaceStates, FaceStatesFn
 from pycfd.solver.bc import BoundaryRegion, GhostStatesFn, make_ghost_states_fn
 from pycfd.solver.flux import DEFAULT_FLUX, resolve_flux
 from pycfd.solver.limiters import LimiterFn, resolve_limiter
+from pycfd.solver.linalg.lusgs import BlockLusgs, build_plan
 from pycfd.solver.operator import ExplicitOperator
 from pycfd.solver.reconstruct import muscl_face_states, muscl_face_states_unstructured
 from pycfd.solver.state import Conserved, Residual
@@ -273,6 +274,7 @@ def _prepare_stepper(
     options: IntegrateOptions,
     faces: Faces,
     conserved: Conserved,
+    viscous: ViscousOperator | None,
 ) -> tuple[_Stepper, float, IntegrateOptions]:
     """按 ``scheme`` 选单步推进器，并返回生效的 CFL 上限与参数。
 
@@ -297,11 +299,16 @@ def _prepare_stepper(
     if options.jacobian_every < 1:
         raise ValueError(f"jacobian_every 必须 >= 1，收到 {options.jacobian_every}")
     stepper: _Stepper = ImplicitEuler(
-        faces=faces,
-        volume=conserved.volume,
+        lusgs=BlockLusgs(
+            faces=faces,
+            plan=build_plan(faces, conserved.volume),
+            volume=conserved.volume,
+            n_cells=len(conserved),
+        ),
         gamma=options.gamma,
         flux=resolve_flux(options.flux),
         jacobian_every=options.jacobian_every,
+        viscous=viscous,
     )
     # 隐式不受显式稳定界约束，``cfl`` 在这里按**伪时间** CFL 解释。
     effective = options
@@ -334,10 +341,11 @@ def integrate(
         ``t`` 略小于 ``t_end`` 而永不退出。末步的 ``dt`` 被夹到 ``remaining``，
         因此不会越过终点。
     """
-    stepper, max_cfl, options = _prepare_stepper(options, faces, conserved)
-    implicit = options.scheme == "euler"
     face_states = _build_face_states(options, mesh, faces, boundary_regions)
     viscous = _build_viscous_operator(options, mesh, faces, face_states.ghost)
+    # 隐式算子要粘性模型才能把粘性刚度加进块对角，所以 stepper 必须在 viscous 之后建。
+    stepper, max_cfl, options = _prepare_stepper(options, faces, conserved, viscous)
+    implicit = options.scheme == "euler"
     # 空间算子在这里构造一次：面状态与粘性算子都是「一次性准备、每步复用」的东西，
     # 而粘性**通量**仍在每次 residual 时按当时的状态重算（见 ExplicitOperator）。
     operator = ExplicitOperator(

@@ -98,3 +98,29 @@ def test_build_rejects_wrong_block_shape() -> None:
             right=good,
             boundary_owner=torch.zeros(2, 5, 4, dtype=torch.float64),
         )
+
+
+def test_viscous_stiffness_is_positive_and_scales_with_inverse_reynolds() -> None:
+    """粘性刚度的两条不变量：**非负**、且与 ``1/Re`` 成正比。
+
+    这是加进块对角的那个标量（Blazek 6.19/6.51 的谱半径近似）。符号在 ``diag`` 里
+    要取负，所以这个函数的返回值必须是**正的量级** —— 若它自己带了负号，就会在
+    ``diag -= s`` 处翻成正的，把阻尼变成反阻尼（实测表现为大 CFL 立刻发散）。
+    """
+    from pycfd.solver.jacobian import _viscous_stiffness
+    from pycfd.solver.viscous import ViscousModel
+
+    n_cells = 6
+    faces, volume = chain(n_cells)
+    state = _state(n_cells, volume)
+
+    def stiffness(reynolds: float) -> torch.Tensor:
+        model = ViscousModel(reynolds=reynolds, prandtl=0.72, gamma=GAMMA)
+        return _viscous_stiffness(state, faces, model=model, gamma=GAMMA)
+
+    slow = stiffness(100.0)
+    fast = stiffness(200.0)
+
+    assert slow.shape == (n_cells,)
+    assert bool((slow > 0.0).all()), "粘性刚度必须为正量级（符号由 diag -= 负责）"
+    torch.testing.assert_close(slow, 2.0 * fast, rtol=1e-12, atol=0.0)

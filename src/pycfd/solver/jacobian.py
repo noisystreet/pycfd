@@ -42,9 +42,11 @@ from dataclasses import dataclass
 import torch
 
 from pycfd.mesh.topology import Faces
+from pycfd.solver.eos import IdealGas
 from pycfd.solver.flux import FluxFn, hllc_flux
 from pycfd.solver.flux.hllc import face_states as first_order_states
 from pycfd.solver.state import N_VARS, Conserved
+from pycfd.solver.viscous import ViscousModel, ViscousOperator
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,12 +146,68 @@ def _face_blocks(
     return left, right
 
 
+def _viscous_stiffness(
+    state: Conserved,
+    faces: Faces,
+    *,
+    model: ViscousModel,
+    gamma: float,
+) -> torch.Tensor:
+    """每单元的粘性刚度 ``s_i``（1/时间），加进块对角。
+
+    按 Blazek *CFD: Principles and Applications* (3rd ed) 的 LU-SGS 配方：
+
+    - **式 (6.19)**：粘性谱半径（逐方向）``r̂v = max(4/3, γ/Pr)·(μ/ρ)·S²/Ω``；
+    - **式 (6.51)**：对角块里粘性只以 ``Āv·S ≈ r̂v`` 出现，**不进 L/U 的支撑**。
+
+    这正是"粘性只取对角项"的标准做法，也是它能在不扩支撑的前提下压住 ``I/Δτ`` 的原因：
+    粘性刚度是**局部**的（只依赖单元自己的面环），所以一个标量加到对角就够。
+
+    换算到本仓的口径注意两件事：
+
+    1. ``R = dU/dt`` 已除体积，故对角是 1/时间，且**粘性刚度以负号进入**
+       ``∂R/∂U``（扩散是阻尼项）；
+    2. ``BlockLusgs`` 用 ``jacobian_sign = -1``，即 ``d = -diag + I/Δτ``，
+       于是这里的 ``-s`` 正好变成 ``d += s`` 的正阻尼。
+
+    .. math::
+
+        s_i = \\Big\\max\\Big(\\tfrac{4}{3}, \\tfrac{\\gamma}{Pr}\\Big)
+              \\; \\nu_i \\; \\frac{\\sum_{f \\ni i} A_f^2}{V_i^2}
+              \\quad\\Longrightarrow\\quad
+              \\texttt{diag}_i \\mathrel{-}= s_i I
+
+    正交立方单元上 ``Σ A²/V² = 6/Δx²``，与逐方向 ``2·r̂v/Ω`` 三个方向相加同量级。
+
+    Args:
+        state: 当前守恒量（取 ``T``、``ρ`` 与 ``volume``）。
+        faces: 面拓扑。
+        model: 粘性参数（``Re`` / ``Pr`` / Sutherland）。
+        gamma: 比热比。
+
+    Returns:
+        ``(n_cells,)``，单位 1/时间。恒为非负。
+    """
+    prim = IdealGas(gamma=gamma).primitive(state)
+    kinematic = model.dynamic_viscosity(prim.T) / (model.reynolds * prim.rho)
+    factor = max(4.0 / 3.0, gamma / model.prandtl)
+
+    area_squared = faces.area * faces.area
+    total = torch.zeros_like(state.volume)
+    total.index_add_(0, faces.owner, area_squared)
+    n_interior = faces.n_interior
+    if n_interior:
+        total.index_add_(0, faces.neighbor[:n_interior], area_squared[:n_interior])
+    return factor * kinematic * total / (state.volume * state.volume)
+
+
 def build(
     state: Conserved,
     faces: Faces,
     *,
     gamma: float,
     flux: FluxFn = hllc_flux,
+    viscous: ViscousOperator | None = None,
 ) -> BlockJacobian:
     """装配块 Jacobian（一阶）。
 
@@ -159,6 +217,9 @@ def build(
         gamma: 比热比。
         flux: 无粘面的数值通量，需与残差装配用的一致，否则 Jacobian 与残差不匹配
             （收敛会变慢而不是报错 —— 这类不一致最难查）。
+        viscous: 粘性算子。给出时**只把粘性刚度加到块对角**（Blazek 6.19/6.51 的
+            谱半径近似），``left`` / ``right`` 仍是纯无粘的 —— 粘性通量依赖梯度，
+            精确求导要把支撑扩到两跳，而谱半径近似已足够压住 ``I/Δτ``。
 
     Returns:
         :class:`BlockJacobian`。
@@ -167,6 +228,8 @@ def build(
         边界面按**零梯度**（ghost = owner 拷贝）处理，即 ``q_R = q_L = q_owner``。
         于是边界面通量对 owner 的导数必须**同时**包含对 ``q_L`` 与 ``q_R`` 两项 ——
         这是初版漏掉的地方，:func:`apply` 与 block 对账会立刻发现。
+
+        粘性对边界面的贡献（壁面摩擦）尚未进块对角，属已知缺口。
     """
     n_interior = faces.n_interior
     q = state.q
@@ -190,6 +253,12 @@ def build(
     boundary_owner = boundary_left + boundary_right
 
     diag = _assemble_diag(state, faces, left, right, boundary_owner)
+    if viscous is not None:
+        # 粘性只加对角（Blazek 6.51）：L/U 的支撑不动。注意**负号** —— 扩散在 ∂R/∂U
+        # 里是阻尼项；配合 solve(jacobian_sign=-1) 的 d = -diag + I/Δτ，最终是正阻尼。
+        stiffness = _viscous_stiffness(state, faces, model=viscous.model, gamma=gamma)
+        eye = torch.eye(N_VARS, dtype=diag.dtype, device=diag.device)
+        diag = diag - stiffness.unsqueeze(1).unsqueeze(2) * eye
     return BlockJacobian(diag=diag, left=left, right=right, boundary_owner=boundary_owner)
 
 
