@@ -1,0 +1,276 @@
+"""块 Jacobian 装配（M3，docs/DATA_MODEL.md §8）。
+
+**为什么不是 ``jacrev(整个 residual)``**：`docs/DATA_MODEL.md` §8 的草图是
+``jacrev(vmap(residual_fn))`` 返回 ``(nc,5,5)``，但那只覆盖**块对角**。若直接对整个
+残差向量求导，产出的是 ``(5·nc) × (5·nc)`` 的**稠密**矩阵，规模 O(n²)。实测
+（`agent_space/probe_jacrev.py`，f64 CPU，1D 单元链）：
+
+===========  ==================  ==========
+单元数        稠密矩阵规模         耗时
+===========  ==================  ==========
+32           160 × 160           7.1 ms
+128          640 × 640           35.9 ms
+512          2560 × 2560         895.9 ms
+===========  ==================  ==========
+
+128→512 单元只放大 4 倍，耗时涨 25 倍 —— 严格 O(n²)。外推到平板细网格（399 168 单元）
+是数十小时一次。**所以隐式路径不能依赖「整残差求导」。**
+
+**实际做法**：利用本仓的面-单元散射架构（决策 D5）拆成面级一阶导数：
+
+.. math::
+
+    J_f^{L} = \\frac{\\partial (F\\cdot n)_f A_f}{\\partial q_L}, \\qquad
+    J_f^{R} = \\frac{\\partial (F\\cdot n)_f A_f}{\\partial q_R}
+
+每条面两个 5×5 块，代价 O(n_faces)，全程不形成全局矩阵。再由
+:func:`pycfd.solver.linalg.sparse.incident_faces` 散射出块对角与邻块 ——
+结构与 :func:`pycfd.solver.assemble.assemble` 同构，符号逐项对齐（见
+:func:`apply` 的推导注释）。
+
+.. warning::
+   **这是「一阶 Jacobian」**：块取自**一阶**面状态（``q_L = q_owner``、
+   ``q_R = q_neighbor``），不含 MUSCL 重构对邻居的依赖。这是隐式 CFD 的标准做法
+   （defect correction：隐式算子用一阶近似，残差仍用高阶），代价是收敛率而非正确性
+   —— 稳态解由残差决定，不受此影响。放宽这一条要等 dual-time 落地后单独评估。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+from pycfd.mesh.topology import Faces
+from pycfd.solver.flux import FluxFn, hllc_flux
+from pycfd.solver.flux.hllc import face_states as first_order_states
+from pycfd.solver.state import N_VARS, Conserved
+
+
+@dataclass(frozen=True, slots=True)
+class BlockJacobian:
+    """块 Jacobian：块对角 + 每条内部面的两个邻块。
+
+    Attributes:
+        diag: ``(n_cells, 5, 5)``，``∂R_i/∂U_i``（已除体积、已含符号）。
+        left: ``(n_interior, 5, 5)``，``∂(F·n·A)/∂q_L``，**未除体积、未取负** ——
+            这是面相量，散射方式由 :func:`apply` 决定。
+        right: ``(n_interior, 5, 5)``，``∂(F·n·A)/∂q_R``。
+        boundary_owner: ``(n_boundary, 5, 5)``，边界面 ``∂(F·n·A)/∂q_owner``。
+
+    Note:
+        ``left`` / ``right`` 保持面相量的原始形态（不预先除体积），因为同一条面会同时
+        贡献给 owner 与 neighbor，而两侧体积不同 —— 预先除体积就得分两份存。
+
+        ``boundary_owner`` 是 ``J_L + J_R`` 的**和**，不是 ``J_L``：零梯度 ghost 下
+        ``q_R = q_L = q_owner``，两侧同时随 owner 变，只取 ``J_L`` 会漏掉一半
+        （``tests/test_jacobian.py`` 的 matvec 用例就是靠这一项抓到初版的漏算）。
+    """
+
+    diag: torch.Tensor
+    left: torch.Tensor
+    right: torch.Tensor
+    boundary_owner: torch.Tensor
+
+    def __post_init__(self) -> None:
+        for name in ("diag", "left", "right", "boundary_owner"):
+            t = getattr(self, name)
+            if t.ndim != 3 or t.shape[1:] != (N_VARS, N_VARS):
+                raise ValueError(f"{name} 必须是 (n, {N_VARS}, {N_VARS})，收到 {tuple(t.shape)}")
+
+
+def _flux_one_face(
+    q_left: torch.Tensor,
+    q_right: torch.Tensor,
+    normal: torch.Tensor,
+    area: torch.Tensor,
+    gamma: float,
+    flux: FluxFn,
+) -> torch.Tensor:
+    """单条面的通量，返回 ``(5,)``。
+
+    面通量实现按 ``(n_faces, ...)`` 批量写；这里补一维批轴再取回，好让
+    ``jacrev`` 看到「5 个输入 → 5 个输出」的纯量映射。
+    """
+    out = flux(
+        q_left.reshape(1, N_VARS),
+        q_right.reshape(1, N_VARS),
+        normal.reshape(1, 3),
+        area.reshape(1),
+        gamma=gamma,
+    )
+    return out[0]
+
+
+def _blocks_per_face(
+    q_left: torch.Tensor,
+    q_right: torch.Tensor,
+    normal: torch.Tensor,
+    area: torch.Tensor,
+    gamma: float,
+    flux: FluxFn,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """**单条面**的两个 5×5 块。此函数整体被 ``vmap`` 到全部面上。
+
+    四个几何/状态参数都必须作为 ``vmap`` 的映射输入传进来，**不能靠闭包捕获整批
+    张量** —— 闭包里拿到的是 ``(n_faces, ...)``，套上 vmap 后每个 lane 仍会看到全量，
+    形状对不上（或更糟：静默算错）。
+    """
+
+    def flux_of_left(ql: torch.Tensor) -> torch.Tensor:
+        return _flux_one_face(ql, q_right, normal, area, gamma, flux)
+
+    def flux_of_right(qr: torch.Tensor) -> torch.Tensor:
+        return _flux_one_face(q_left, qr, normal, area, gamma, flux)
+
+    return (
+        torch.func.jacrev(flux_of_left)(q_left),
+        torch.func.jacrev(flux_of_right)(q_right),
+    )
+
+
+def _face_blocks(
+    q_left: torch.Tensor,
+    q_right: torch.Tensor,
+    normal: torch.Tensor,
+    area: torch.Tensor,
+    gamma: float,
+    flux: FluxFn,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """批量求每条面的 ``∂(F·n·A)/∂q_L`` 与 ``∂/∂q_R``，各 ``(n,5,5)``。"""
+    left, right = torch.func.vmap(_blocks_per_face, in_dims=(0, 0, 0, 0, None, None))(
+        q_left, q_right, normal, area, gamma, flux
+    )
+    return left, right
+
+
+def build(
+    state: Conserved,
+    faces: Faces,
+    *,
+    gamma: float,
+    flux: FluxFn = hllc_flux,
+) -> BlockJacobian:
+    """装配块 Jacobian（一阶）。
+
+    Args:
+        state: 线性化点处的守恒量。
+        faces: 面拓扑，须满足「内部面在前」。
+        gamma: 比热比。
+        flux: 无粘面的数值通量，需与残差装配用的一致，否则 Jacobian 与残差不匹配
+            （收敛会变慢而不是报错 —— 这类不一致最难查）。
+
+    Returns:
+        :class:`BlockJacobian`。
+
+    Note:
+        边界面按**零梯度**（ghost = owner 拷贝）处理，即 ``q_R = q_L = q_owner``。
+        于是边界面通量对 owner 的导数必须**同时**包含对 ``q_L`` 与 ``q_R`` 两项 ——
+        这是初版漏掉的地方，:func:`apply` 与 block 对账会立刻发现。
+    """
+    n_interior = faces.n_interior
+    q = state.q
+    owner = faces.owner[:n_interior]
+    neighbor = faces.neighbor[:n_interior]
+
+    q_left, q_right = first_order_states(q, owner, neighbor)
+    left, right = _face_blocks(
+        q_left, q_right, faces.normal[:n_interior], faces.area[:n_interior], gamma, flux
+    )
+
+    q_owner_b = q[faces.owner[n_interior:]]
+    boundary_left, boundary_right = _face_blocks(
+        q_owner_b,
+        q_owner_b,
+        faces.normal[n_interior:],
+        faces.area[n_interior:],
+        gamma,
+        flux,
+    )
+    boundary_owner = boundary_left + boundary_right
+
+    diag = _assemble_diag(state, faces, left, right, boundary_owner)
+    return BlockJacobian(diag=diag, left=left, right=right, boundary_owner=boundary_owner)
+
+
+def _assemble_diag(
+    state: Conserved,
+    faces: Faces,
+    left: torch.Tensor,
+    right: torch.Tensor,
+    boundary_owner: torch.Tensor,
+) -> torch.Tensor:
+    """散射出 ``∂R_i/∂U_i``。
+
+    符号由 :func:`apply` 里那段推导给出：``acc`` 在 owner 侧加 ``+flux``、neighbor 侧
+    加 ``-flux``，最后 ``R = -acc / V``。对角项于是为
+
+    .. math::
+
+        \\frac{\\partial R_i}{\\partial U_i}
+        = -\\frac{1}{V_i}\\Big(\\sum_{f:\\,i=\\mathrm{owner}} J_f^{L}
+          - \\sum_{f:\\,i=\\mathrm{neighbor}} J_f^{R}\\Big)
+    """
+    n_interior = faces.n_interior
+    owner = faces.owner[:n_interior]
+    neighbor = faces.neighbor[:n_interior]
+    owner_boundary = faces.owner[n_interior:]
+    acc = torch.zeros(len(state), N_VARS, N_VARS, dtype=left.dtype, device=left.device)
+    if owner.numel():
+        acc.index_add_(0, owner, left)
+        acc.index_add_(0, neighbor, -right)
+    if owner_boundary.numel():
+        acc.index_add_(0, owner_boundary, boundary_owner)
+    return -acc / state.volume.unsqueeze(1).unsqueeze(2)
+
+
+def _block_matvec(blocks: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+    """``(n,5,5) × (n,5) → (n,5)``，逐面/逐单元收缩。"""
+    return torch.einsum("nij,nj->ni", blocks, delta)
+
+
+def apply(
+    jac: BlockJacobian,
+    delta: torch.Tensor,
+    faces: Faces,
+    volume: torch.Tensor,
+) -> torch.Tensor:
+    """计算 ``J · ΔU``（矩阵-free 形式的 matvec）。
+
+    用来把「散射出来的块」与「整残差 ``jacrev`` 的稠密结果」逐项对账 —— 这是 M3
+    的验收判据（``ARCHITECTURE.md`` §8：「jacrev vs 解析 Jacobian 自校验」）。
+
+    符号推导（内部面 ``f``，``o = owner``、``n = neighbor``）::
+
+        acc_o += flux       acc_n += -flux        R_i = -acc_i / V_i
+        ∂R_o/∂q_o = -J_L/V_o    ∂R_o/∂q_n = -J_R/V_o
+        ∂R_n/∂q_n = +J_R/V_n    ∂R_n/∂q_o = +J_L/V_n
+
+    Args:
+        jac: :func:`build` 的产物。
+        delta: ``(n_cells, 5)`` 扰动方向。
+        faces: 面拓扑。
+        volume: ``(n_cells,)`` 单元体积。
+
+    Returns:
+        ``(n_cells, 5)``，``J · ΔU``。
+    """
+    n_interior = faces.n_interior
+    owner = faces.owner[:n_interior]
+    neighbor = faces.neighbor[:n_interior]
+    out = torch.zeros_like(delta)
+
+    if n_interior:
+        v_owner = volume[owner].unsqueeze(1)
+        v_neighbor = volume[neighbor].unsqueeze(1)
+        flux_owner = _block_matvec(jac.left, delta[owner])
+        flux_neighbor = _block_matvec(jac.right, delta[neighbor])
+        out.index_add_(0, owner, (-flux_owner - flux_neighbor) / v_owner)
+        out.index_add_(0, neighbor, (flux_neighbor + flux_owner) / v_neighbor)
+
+    owner_boundary = faces.owner[n_interior:]
+    if owner_boundary.numel():
+        bnd = _block_matvec(jac.boundary_owner, delta[owner_boundary])
+        out.index_add_(0, owner_boundary, -bnd / volume[owner_boundary].unsqueeze(1))
+
+    return out
