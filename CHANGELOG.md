@@ -7,6 +7,84 @@
 
 ## [Unreleased]
 
+### Added（隐式时间推进 `scheme="euler"`：后向 Euler 伪时间 + 块 LU-SGS）
+
+第一次把隐式路径**接进 `integrate()`**。显式路径（`rk4` / `ssp_rk3`）逐位不变。
+
+**`solver/time/euler.py`** —— `ImplicitEuler` 复用 `integrate()` 的主循环、收敛判据、
+`on_step` 回调与报告组装（ADR 0004 §4 的初衷：这些逻辑只有一份）。签名与显式 stepper
+一致，故 `integrate()` 只多了一个分支。
+
+- `IntegrateOptions` 新增两个**可选**字段：`pseudo_cfl`（默认 `None`，沿用 `cfl`）、
+  `jacobian_every`（modified Newton 的重建间隔，默认 1）；
+- `cfl.py` 新增 `IMPLICIT_MAX_CFL = 1e4`；显式的 `SCHEME_MAX_CFL["euler"] = 1.0`
+  **保持不动** —— 两者同名但不是一回事；
+- `case/parse.py` 的 `time.scheme` 白名单加入 `euler`。
+
+**抓到的真 bug（值得记住）**：初版把线性系统写成 `(I/Δτ + J)ΔU = -R`，而向后 Euler 的
+正确形式是 `(I/Δτ - J)ΔU = R`。两者在 `Δτ→∞` 时等价，`Δτ→0` 时符号相反 —— 错版退化成
+`U - ΔτR`（倒着走），表现为**残差单调上升但不报错**。修复方式是给 `BlockLusgs.solve`
+加显式参数 `jacobian_sign`（`-1` 表示解 `(I/Δτ - J)ΔU = R`），而不是悄悄取反。
+
+**测试设计上的坑**：最初用「20 步内残差必须下降」当判据，被声波瞬变误导（全透射边界 +
+局部扰动会让 `||R||` 先升，纯显式一步也一样）。改为「600 步后收敛到 1e-5 以下」并
+`parametrize(cfl=[1,5,20,50])` —— 四档全过，其中 `cfl=50` 到 `2.0e-8`。
+
+`just ci` 全绿：436 passed（原 427），basedpyright 0 error，lizard 无超限。
+
+### Added（块 LU-SGS：分层双扫 + 5×5 块求解）
+
+隐式路径的求解器部分，**尚未接进 `integrate()`**，显式结果未动。
+
+**`solver/linalg/lusgs.py`** —— 解 ``(I/Δτ + ∂R/∂U) ΔU = -R``，对称 Gauss-Seidel 分裂
+``A = D + L + U``，``D`` 是 5×5 块对角（伪时间项 + 一阶块 Jacobian），用批量线性求解，
+不做谱半径近似（文献实测精确块收敛率更好，ADR 0005 §8.3）。
+
+双扫按 BFS 层分批：同层内无依赖，一层一次批量运算，外层循环次数是**网格直径**而非
+单元数，满足 AGENTS §2.3 的禁逐单元循环。实测平板细网格直径 **289 层**、并列面
+**0 / 1 174 464**（分层精确，无近似）。
+
+**实现中抓到两个静默错误**（都由 `tests/test_lusgs.py` 抓到，值得记住）：
+
+1. **每层分组只覆盖「本层有面的单元」** ⇒ 最低层（无更低邻居）永远不被前扫赋值，
+   后扫里 `D·ΔU*` 取到 0，整层结果静默变 0；
+2. **用「哪一侧是 owner」而非「层号高低」决定 target** ⇒ 1D 链上 owner 恰好全是低层，
+   整个前扫被分空。
+
+测试用**逐单元循环的串行参考实现**对账（`rtol=1e-10`），而不是对精确解 —— LU-SGS 是
+``(D+L)D⁻¹(D+U) = A + L D⁻¹ U`` 的近似分解，对任何非平凡矩阵都不精确。另有一条
+``dt → 0`` 用例专门钉住对角路径（邻块退化后只剩 `ΔU ≈ dt·b`）。
+
+新增 4 条测试；`just ci` 全绿：427 passed（原 423），basedpyright 0 error，lizard 无超限。
+
+### Added（M3 起步：块 Jacobian + 分层扫描序）
+
+隐式路径的第一层地基，**不接进时间推进**（`integrate()` 与显式结果未动）。
+
+**`solver/jacobian.py`** —— 面级 5×5 块 + 块对角，供 block-LU-SGS 使用。
+
+没有按 `DATA_MODEL` §8 的草图直接 `jacrev(整个 residual)`：那样产出的是
+`(5·nc) × (5·nc)` 的**稠密**矩阵，实测（`agent_space/probe_jacrev.py`，f64 CPU）
+32/128/512 单元分别 7.1/35.9/895.9 ms —— 单元数 ×4 而耗时 ×25，严格 O(n²)。
+改走面-单元散射（决策 D5）：每条内部面两个 5×5 块，代价 O(n_faces)，全程不形成
+全局矩阵。
+
+- `build()` 返回 `BlockJacobian`（`diag` / `left` / `right` / `boundary_owner`）；
+- `apply()` 提供 `J·ΔU`，用于与稠密 `jacrev` 逐项对账（`rtol=1e-8`）；
+- 边界面在零梯度 ghost 下 `q_R = q_L = q_owner`，块必须取 `J_L + J_R` ——
+  初版只取了 `J_L`，matvec 用例一次就抓到（`tests/test_jacobian.py`）。
+
+**`solver/linalg/sparse.py`** —— 单元→面 CSR + 分层扫描序。
+
+LU-SGS 的双扫本质串行，而 AGENTS §2.3 禁止逐单元循环。解法是按依赖分层：同层可批量、
+层间有序，外层循环次数等于**网格直径**（平板细网格约 255）而不是单元数。并列面
+（同层相邻单元之间的面）不静默丢弃，`n_ties` / `tie_faces` 显式暴露。
+
+新增 7 条测试（CSR 覆盖性、分层对内部面的划分不变量、单单元退化、块 Jacobian 与
+稠密 `jacrev` 一致、块形状校验）。`just ci` 全绿：423 passed（原 416），
+basedpyright 0 error。
+
+
 ### Added（运行中按档打印进度：步 / 伪时间 / 残差）
 
 跑几万步的算例时，`run` 只在**结束**时报一次残差 —— 既判断不了「还在降吗」，也判断不了

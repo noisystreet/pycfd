@@ -286,8 +286,8 @@ temperature = 280.0    # K（有 [freestream] 时）；不给则绝热
 
 | 键 | 类型 | 默认 | 约束 |
 |----|------|------|------|
-| `scheme` | str | 必填 | `rk4` / `ssp_rk3`（M1） / `euler` / `dual_time`（M3） |
-| `cfl` | float | 必填 | `> 0`，`<= 10` 警告 |
+| `scheme` | str | 必填 | `rk4` / `ssp_rk3`（M1） / `euler`（M3，隐式伪时间） / `dual_time`（未实现） |
+| `cfl` | float | 必填 | `> 0`；`scheme="euler"` 时含义是**伪时间** CFL（不受显式稳定界约束，上限 `1e4`） |
 | `t_end` | float | 与 `max_steps` 二选一 | `> 0`，单位 s |
 | `max_steps` | int | 与 `t_end` 二选一 | `> 0` |
 | `residual_tol` | float | `1e-8` | `> 0`，L2 相对残差收敛判据 |

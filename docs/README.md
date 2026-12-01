@@ -30,6 +30,7 @@
 | [adr/0002-three-module-split.md](adr/0002-three-module-split.md) | 为何三主干 + 两薄支撑 | 已接受 |
 | [adr/0003-nondimensional-formulation.md](adr/0003-nondimensional-formulation.md) | 求解器内部使用无量纲量 | 已接受 |
 | [adr/0004-implicit-residual-seam.md](adr/0004-implicit-residual-seam.md) | 为隐式时间推进预留残差算子接缝 | 提议 |
+| [adr/0005](adr/0005-block-jacobian-and-layered-sweep.md) | 块 Jacobian 与分层扫描 | 部分采纳 |
 
 ## 仓库级文档
 

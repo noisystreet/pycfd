@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -25,7 +25,8 @@ from pycfd.solver.limiters import LimiterFn, resolve_limiter
 from pycfd.solver.operator import ExplicitOperator
 from pycfd.solver.reconstruct import muscl_face_states, muscl_face_states_unstructured
 from pycfd.solver.state import Conserved, Residual
-from pycfd.solver.time.cfl import SCHEME_MAX_CFL, cfl_dt, cfl_dt_per_cell
+from pycfd.solver.time.cfl import IMPLICIT_MAX_CFL, SCHEME_MAX_CFL, cfl_dt, cfl_dt_per_cell
+from pycfd.solver.time.euler import ImplicitEuler
 from pycfd.solver.time.rk4 import rk4_step
 from pycfd.solver.time.ssp_rk3 import ssp_rk3_step
 from pycfd.solver.viscous import ViscousModel, ViscousOperator
@@ -71,6 +72,16 @@ class IntegrateOptions:
     #: 无粘数值通量：``DEFAULT_FLUX``（hllc）或 ``"roe"``。未知名字在 ``integrate``
     #: 入口报错而不回退 —— 「配了某种格式却静默走另一种」是最难查的一类问题。
     flux: str = DEFAULT_FLUX
+    #: 隐式（``scheme="euler"``）的伪时间 CFL。``None`` 时沿用 ``cfl``。
+    #:
+    #: 显式格式的 ``cfl`` 有稳定上限（≤ 2），隐式没有；两者同名但不是一回事，
+    #: 所以把「显式稳定界」与「伪时间步大小」拆开表达。
+    pseudo_cfl: float | None = None
+    #: 隐式每多少个伪时间步重建一次 Jacobian（modified Newton）。
+    #:
+    #: 平板细网格实测重建一次 255 ms（f32）而一步 LU-SGS 只要 82 ms，每步都重建会
+    #: 让隐式毫无收益；取 5–20 较合理（ADR 0005 §8.4）。显式路径不看该字段。
+    jacobian_every: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,15 +229,21 @@ def _step_sizes(
     faces: Faces,
     max_cfl: float,
     remaining: float,
+    per_cell: bool,
 ) -> tuple[float, float | torch.Tensor]:
     """算本步步长。
+
+    Args:
+        per_cell: 强制逐单元步长。隐式（``scheme="euler"``）恒为 ``True`` ——
+            LU-SGS 的块对角要按各单元自己的 ``Δτ`` 构造，且稳态伪时间推进本来就该让
+            密单元少走、远场大单元多走。
 
     Returns:
         ``(dt_advance, dt_step)``。``dt_advance`` 用于累加 ``t`` —— 局部时间步长时取
         **最慢单元**的值（``t`` 只有收尾判断的语义）；``dt_step`` 直接交给 stepper，
         标量（全场同步）或 ``(n_cells,)`` 张量（逐单元）。
     """
-    if options.local_stepping:
+    if per_cell or options.local_stepping:
         # 逐单元步长：先逐元素夹到 remaining，保证谁都不越过终点。
         dt_cell = cfl_dt_per_cell(
             state,
@@ -250,6 +267,47 @@ def _step_sizes(
         remaining,
     )
     return dt, dt
+
+
+def _prepare_stepper(
+    options: IntegrateOptions,
+    faces: Faces,
+    conserved: Conserved,
+) -> tuple[_Stepper, float, IntegrateOptions]:
+    """按 ``scheme`` 选单步推进器，并返回生效的 CFL 上限与参数。
+
+    隐式分支单独抽出来，是因为 ``integrate`` 的主体已经贴着 lizard 的 100 行上限 ——
+    把选型与参数改写（伪时间 CFL）塞进主循环会让一个"读起来线性"的推进循环变长，
+    而这段逻辑本身是**与循环无关的初始化**。
+
+    Args:
+        options: 推进参数。
+        faces: 面拓扑。
+        conserved: 初始守恒量（隐式要它来建扫描计划）。
+
+    Returns:
+        ``(stepper, max_cfl, options)``。隐式时 ``options.cfl`` 已被换成伪时间 CFL。
+
+    Raises:
+        ValueError: ``jacobian_every < 1``，或 ``scheme`` 未知（由 ``_resolve_stepper`` 抛）。
+    """
+    if options.scheme != "euler":
+        return _resolve_stepper(options.scheme), SCHEME_MAX_CFL[options.scheme], options
+
+    if options.jacobian_every < 1:
+        raise ValueError(f"jacobian_every 必须 >= 1，收到 {options.jacobian_every}")
+    stepper: _Stepper = ImplicitEuler(
+        faces=faces,
+        volume=conserved.volume,
+        gamma=options.gamma,
+        flux=resolve_flux(options.flux),
+        jacobian_every=options.jacobian_every,
+    )
+    # 隐式不受显式稳定界约束，``cfl`` 在这里按**伪时间** CFL 解释。
+    effective = options
+    if options.pseudo_cfl is not None:
+        effective = replace(options, cfl=options.pseudo_cfl)
+    return stepper, IMPLICIT_MAX_CFL, effective
 
 
 def integrate(
@@ -276,8 +334,8 @@ def integrate(
         ``t`` 略小于 ``t_end`` 而永不退出。末步的 ``dt`` 被夹到 ``remaining``，
         因此不会越过终点。
     """
-    stepper = _resolve_stepper(options.scheme)
-    max_cfl = SCHEME_MAX_CFL[options.scheme]
+    stepper, max_cfl, options = _prepare_stepper(options, faces, conserved)
+    implicit = options.scheme == "euler"
     face_states = _build_face_states(options, mesh, faces, boundary_regions)
     viscous = _build_viscous_operator(options, mesh, faces, face_states.ghost)
     # 空间算子在这里构造一次：面状态与粘性算子都是「一次性准备、每步复用」的东西，
@@ -305,7 +363,7 @@ def integrate(
         if options.max_steps is not None and steps >= options.max_steps:
             break
 
-        dt_advance, dt_step = _step_sizes(options, state, faces, max_cfl, remaining)
+        dt_advance, dt_step = _step_sizes(options, state, faces, max_cfl, remaining, implicit)
         if dt_advance <= 0.0:
             break
 

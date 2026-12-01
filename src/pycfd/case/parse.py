@@ -79,7 +79,7 @@ _IMPLEMENTED = {
     "mesh.format": ("auto", "cgns"),
     "physics.model": ("euler", "navier_stokes"),
     "initial.kind": ("uniform", "piecewise", "file"),
-    "time.scheme": ("rk4", "ssp_rk3"),
+    "time.scheme": ("rk4", "ssp_rk3", "euler"),
     "numerics.flux": ("hllc", "roe"),
     "numerics.reconstruction": ("first_order", "muscl"),
 }

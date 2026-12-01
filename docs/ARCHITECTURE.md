@@ -123,9 +123,9 @@ solver/
   limiters.py     ★ minmod / van Leer / van Albada（向量化纯函数）
   bc.py           ★ 边界 ghost：wall / symmetry / inlet / outlet / farfield
   assemble.py     ★ assemble_residual：面通量 → index_add_ 散射（内部重构 + 边界 ghost）
-  jacobian.py     autograd 单元 Jacobian（未实现）
+  jacobian.py     ★ 块 Jacobian（面级 5×5 块 + 块对角，一阶；ADR 0005）
   time/           ★ rk4.py · ssp_rk3.py · cfl.py · integrate.py；euler.py / dual_time.py 未实现
-  linalg/         sparse.py · gmres.py · lusgs.py · precond.py
+  linalg/         ★ sparse.py · lusgs.py（块 LU-SGS，分层双扫）；gmres.py / precond.py 未实现
 
 postprocess/
   writers.py      ★ write_vts（结构化网格 → .vts；pyvista 为可选依赖）
@@ -206,9 +206,9 @@ case/
 | `solver/` 重构与限制器 | **已实现（M1/M2）** | 结构化逐轴差分；非结构 GG/LSQ 梯度 + 限幅（`muscl` 须配 SSP） |
 | `solver/` 时间推进（显式） | 部分实现（M1/M2） | RK4 / SSP-RK3 + CFL（含扩散限制）、局部步长；一次 Euler 未实现 |
 | `solver/` 边界条件 | **已实现（M1/M2）** | 八种全实现（含 `periodic`、等温壁、`supersonic_outlet`） |
-| `solver/` 时间推进（隐式） | 待实现（M3） | dual-time、LU-SGS |
-| `solver/` 线性求解 | 待实现（M3） | GMRES + 预条件 |
-| `solver/` Jacobian | 待实现（M3） | autograd |
+| `solver/` 时间推进（隐式） | **已实现（M3）** | `scheme="euler"`：后向 Euler 伪时间 + 块 LU-SGS；`dual-time` 未实现 |
+| `solver/` 线性求解 | 部分（M3 起步） | `sparse.py` · `lusgs.py`（分层双扫 + 5×5 块求解）；`gmres`/`precond` 待做 |
+| `solver/` Jacobian | 部分（M3 起步） | 面级 5×5 块 + 块对角（一阶）；与稠密 `jacrev` 对账 `rtol=1e-8` 通过 |
 | `solver/` 粘性（NS） | **已实现（M2）** | Sutherland / 常数粘度、应力 + 导热通量、`wall_no_slip`、显式扩散步长 |
 | `postprocess/` | 部分实现（M1） | `.vts` / `.vtu` / `series.pvd`、残差 CSV；探针 / 守恒统计未实现 |
 | `case/` | **已实现（M1/M2）** | TOML 解析 + §13 校验 + 网格/初场构建；`[initial]` 三种 kind；`[restart]` 未实现 |
