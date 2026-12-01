@@ -294,20 +294,72 @@ def _unstructured_patches(
         )
 
     aggregates: dict[str, _Aggregate] = {}
-    for bc in raw_bcs:
-        if bc.location != "FaceCenter":
-            raise MeshError(
-                f"BC {bc.name!r} 的 GridLocation 是 {bc.location!r}，非结构 zone 需要 'FaceCenter'"
+    try:
+        for bc in raw_bcs:
+            if bc.location != "FaceCenter":
+                raise MeshError(
+                    f"BC {bc.name!r} 的 GridLocation 是 {bc.location!r}，"
+                    "非结构 zone 需要 'FaceCenter'"
+                )
+            faces = _faces_in_span(
+                _element_span(bc), element_sets, boundary_by_vertices, name=bc.name
             )
-        faces = _faces_in_span(_element_span(bc), element_sets, boundary_by_vertices, name=bc.name)
-        _accumulate(aggregates, bc, faces)
+            _accumulate(aggregates, bc, faces)
+    except MeshError as exc:
+        # ICEM 式布局：ZoneBC 的 PointRange 落在另一套编号，与本仓的
+        # 「元素范围 → 面顶点」不相容。这类文件的**边界本身就是具名 Elements_t**
+        # （FAR / WALL / SYMM1 …），直接按集合名建 patch 即可。
+        # 只对这一种失败回退，别的 MeshError 照常抛。
+        if "不与任何面元素集相交" not in str(exc):
+            raise
+        patches = _patches_from_sets(element_sets, boundary_by_vertices)
+        if not patches:
+            raise
+        return patches
 
     return _to_patches(aggregates)
 
 
-def _read_face_element_sets(zone: object) -> list[tuple[int, int, int, np.ndarray]]:
-    """读 zone 下所有面元素集，返回 ``(start, end, n_verts, connectivity)``。"""
-    sets: list[tuple[int, int, int, np.ndarray]] = []
+def _patches_from_sets(
+    element_sets: list[tuple[str, int, int, int, np.ndarray]],
+    lookup: dict[tuple[int, ...], int],
+) -> tuple[BoundaryPatch, ...]:
+    """每个具名面元素集 → 一个 patch（节点名即 patch 名）。
+
+    这是 ICEM 一类导出器的原生布局：``FAR`` / ``WALL`` / ``OUT`` / ``SYMM1`` …
+    各自是一个 ``Elements_t``。体单元集（``FLUID``）已在
+    :func:`_read_face_element_sets` 里按元素类型过滤掉了。
+
+    ``kind`` 由 :func:`_kind_from_label` 查表，查不到就是 ``None`` —— 网格层不猜，
+    由算例 TOML 的 ``[boundary.<name>].kind`` 决定。
+    """
+    patches: list[BoundaryPatch] = []
+    for set_name, _start, _end, n_verts, connectivity in element_sets:
+        count = connectivity.size // n_verts
+        if count == 0:
+            continue
+        faces = _match_vertices(connectivity.reshape(count, n_verts), lookup, name=set_name)
+        patches.append(
+            BoundaryPatch(
+                name=set_name,
+                kind=_kind_from_label(set_name),
+                face_index=_to_int64_tensor(faces),
+            )
+        )
+    return tuple(patches)
+
+
+def _read_face_element_sets(
+    zone: object,
+) -> list[tuple[str, int, int, int, np.ndarray]]:
+    """读 zone 下所有面元素集，返回 ``(节点名, start, end, n_verts, connectivity)``。
+
+    节点名一并带回来：ICEM 这类导出器把每条边界写成 zone 级的 ``Elements_t``，
+    **节点名就是边界名**（``FAR`` / ``WALL`` / ``SYMM1`` …）。名字以前被丢弃了，
+    于是「按名字直接建 patch」那条路只能重新遍历 zone —— 实测那条路会拿到 tuple
+    并抛 TypeError，所以改成在这里一次取够。
+    """
+    sets: list[tuple[str, int, int, int, np.ndarray]] = []
     for key in zone:  # type: ignore[attr-defined]
         node = zone[key]  # type: ignore[index]
         if not hasattr(node, "keys") or _attr_text(node, "label") != "Elements_t":
@@ -319,7 +371,15 @@ def _read_face_element_sets(zone: object) -> list[tuple[int, int, int, np.ndarra
             continue
         bounds = np.asarray(node["ElementRange"][" data"][()]).ravel()
         connectivity = np.asarray(node["ElementConnectivity"][" data"][()]).ravel()
-        sets.append((int(bounds[0]), int(bounds[1]), n_verts, connectivity.astype(np.int64)))
+        sets.append(
+            (
+                str(key),
+                int(bounds[0]),
+                int(bounds[1]),
+                n_verts,
+                connectivity.astype(np.int64),
+            )
+        )
     return sets
 
 
@@ -335,7 +395,7 @@ def _element_span(bc: _RawBC) -> tuple[int, int]:
 
 def _faces_in_span(
     span: tuple[int, int],
-    element_sets: list[tuple[int, int, int, np.ndarray]],
+    element_sets: list[tuple[str, int, int, int, np.ndarray]],
     lookup: dict[tuple[int, ...], int],
     *,
     name: str,
@@ -347,7 +407,7 @@ def _faces_in_span(
     """
     first, last = span
     pieces: list[np.ndarray] = []
-    for start, end, n_verts, connectivity in element_sets:
+    for _set_name, start, end, n_verts, connectivity in element_sets:
         lo = max(first, start)
         hi = min(last, end)
         if lo > hi:

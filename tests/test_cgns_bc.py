@@ -265,8 +265,8 @@ def test_faces_in_span_crosses_multiple_element_sets() -> None:
     """范围跨两个元素集时逐集求交集 —— mix.cgns 的 OUT 就是这种情况。"""
     lookup = {(0, 1, 2): 10, (1, 2, 3): 11, (0, 1, 2, 3): 20, (1, 2, 3, 4): 21}
     element_sets = [
-        (1, 2, 3, np.array([1, 2, 3, 2, 3, 4], dtype=np.int64)),
-        (3, 4, 4, np.array([1, 2, 3, 4, 2, 3, 4, 5], dtype=np.int64)),
+        ("tri", 1, 2, 3, np.array([1, 2, 3, 2, 3, 4], dtype=np.int64)),
+        ("quad", 3, 4, 4, np.array([1, 2, 3, 4, 2, 3, 4, 5], dtype=np.int64)),
     ]
     ids = _faces_in_span((1, 4), element_sets, lookup, name="b")
     assert ids.tolist() == [10, 11, 20, 21]
@@ -275,12 +275,39 @@ def test_faces_in_span_crosses_multiple_element_sets() -> None:
 def test_faces_in_span_can_take_a_sub_range() -> None:
     """只取范围内的一部分元素，不能整集全给。"""
     lookup = {(0, 1, 2): 10, (1, 2, 3): 11, (2, 3, 4): 12}
-    element_sets = [(1, 3, 3, np.array([1, 2, 3, 2, 3, 4, 3, 4, 5], dtype=np.int64))]
+    element_sets = [("quad", 1, 3, 3, np.array([1, 2, 3, 2, 3, 4, 3, 4, 5], dtype=np.int64))]
     ids = _faces_in_span((2, 3), element_sets, lookup, name="b")
     assert ids.tolist() == [11, 12]
 
 
 def test_faces_in_span_rejects_disjoint_range() -> None:
-    element_sets = [(1, 2, 3, np.zeros(6, dtype=np.int64))]
+    element_sets = [("set", 1, 2, 3, np.zeros(6, dtype=np.int64))]
     with pytest.raises(MeshError, match="不与任何面元素集相交"):
         _faces_in_span((99, 100), element_sets, {}, name="b")
+
+
+def test_patches_from_sets_builds_one_patch_per_named_set() -> None:
+    """ICEM 式布局：每个具名面元素集 → 一个 patch，**节点名即 patch 名**。
+
+    这是「按名字直取」的核心单元测试（不需要 CGNS 文件）：给两组四边形连接性，
+    应当得到两个 patch，面号由顶点集合反查。``kind`` 走 ``_kind_from_label``：
+    认得的名字填上，认不出的留 ``None``（网格层不猜，交给算例 TOML）。
+    """
+    from pycfd.mesh.cgns_bc import _patches_from_sets
+
+    # 顶点编号在 CGNS 里是 1-based；lookup 的键是升序 0-based 顶点元组。
+    quad_a = np.array([1, 2, 3, 4], dtype=np.int64)
+    quad_b = np.array([2, 5, 6, 3], dtype=np.int64)
+    element_sets = [
+        ("FAR", 1, 1, 4, quad_a),
+        ("WALL", 2, 2, 4, quad_b),
+    ]
+    lookup = {(0, 1, 2, 3): 7, (1, 2, 4, 5): 9}
+
+    patches = _patches_from_sets(element_sets, lookup)
+
+    assert [patch.name for patch in patches] == ["FAR", "WALL"]
+    assert patches[0].face_index.tolist() == [7]
+    assert patches[1].face_index.tolist() == [9]
+    assert patches[0].kind is None, "FAR 不在已知名字表里，网格层不该猜"
+    assert patches[1].kind is BoundaryKind.WALL
