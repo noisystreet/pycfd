@@ -7,6 +7,25 @@
 
 ## [Unreleased]
 
+### Added（在有解析解的算例上验证隐式 LU-SGS）
+
+`tests/test_lusgs_analytic.py`：复用 `test_viscous_analytic.py` 的双周期盒剪切波
+（`u = U0 e^{-nu k^2 t} cos(ky)`，解析稳态是 `u ≡ 0`），把隐式路径钉在解析解上。
+
+两条可判定的参照：
+
+1. **`viscous = None` 时剪切波是 Euler 的精确稳态** → 隐式必须逐位不改动它。
+   实测 `A/A0 = 1.000e+00`、残差 `0.00e+00`。这条专抓「隐式更新公式自己注入耗散」
+   （符号错、`I/Δτ` 与 `J` 权重写反、`jacobian_sign` 漏传）。
+2. **有粘性时解析稳态是 `u ≡ 0`** → 隐式必须把它压到零。实测步数 389 vs 显式 rk4 的
+   799（2.05× 少），两者在同一 `residual_tol` 下比较。
+
+**同时钉住一条已知限制**：粘性算例上伪时间 CFL 只能取到 ≈1，`cfl=5` 及以上压力变负。
+原因是 `jacobian.build` 只对无粘通量求导，粘性刚度不在隐式算子里 —— 已在 ADR 0005 §7
+记为最要紧的遗留项（补它要把块的支撑扩到两跳，属结构改动）。
+
+`just ci` 全绿：440 passed（原 436），basedpyright 0 error，lizard 无超限。
+
 ### Added（隐式时间推进 `scheme="euler"`：后向 Euler 伪时间 + 块 LU-SGS）
 
 第一次把隐式路径**接进 `integrate()`**。显式路径（`rk4` / `ssp_rk3`）逐位不变。
