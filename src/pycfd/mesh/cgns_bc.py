@@ -519,6 +519,22 @@ def _structured_cell_ids(
     return (k + ncz * (j + ncy * i)).astype(np.int64)
 
 
+def _kind_from_label(label: str) -> BoundaryKind | None:
+    """family/节点名 → 边界类型；查不到返回 ``None``（**不猜**）。
+
+    精确匹配优先，失败再按前缀匹配并取最长命中（``SYMM1`` → ``symm``，
+    且不会被 ``in`` 抢走 ``inflow``）。
+    """
+    key = label.strip().lower()
+    kind = _FAMILY_TO_KIND.get(key)
+    if kind is not None:
+        return kind
+    prefixed = [name for name in _FAMILY_TO_KIND if key.startswith(name)]
+    if prefixed:
+        return _FAMILY_TO_KIND[max(prefixed, key=len)]
+    return None
+
+
 def _kind_of(bc: _RawBC) -> BoundaryKind | None:
     """由 family 名查表；**查不到就返回 ``None``，不猜、也不报错**。
 
@@ -534,15 +550,7 @@ def _kind_of(bc: _RawBC) -> BoundaryKind | None:
     于是分工是：网格层只如实报告它**认得**的（精确匹配 → 前缀匹配，前缀匹配用来
     兜住 ``SYMM1`` 这类带序号的名字），认不得就留空；真正的判定权在配置文件。
     """
-    key = bc.label.strip().lower()
-    kind = _FAMILY_TO_KIND.get(key)
-    if kind is not None:
-        return kind
-
-    prefixed = [name for name in _FAMILY_TO_KIND if key.startswith(name)]
-    if prefixed:
-        return _FAMILY_TO_KIND[max(prefixed, key=len)]
-    return None
+    return _kind_from_label(bc.label)
 
 
 def _to_int64_tensor(values: np.ndarray) -> torch.Tensor:
