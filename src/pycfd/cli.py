@@ -148,7 +148,7 @@ def _make_step_callback(
     eos = IdealGas(gamma=case.physics.gamma)
     selection = FieldSelection(names=case.output.fields, gamma=case.physics.gamma)
 
-    def dump(step: int, t: float, state: Conserved) -> None:
+    def dump(step: int, t: float, state: Conserved, _residual_rms: float) -> None:
         if step % every:
             return
         path = write_vtu(
@@ -161,6 +161,34 @@ def _make_step_callback(
         frames.append(_Frame(step=step, time=t, path=path))
 
     return dump
+
+
+def _with_progress(on_step: StepCallback | None, max_steps: int | None) -> StepCallback | None:
+    """把「每 N 步打一行进度」套在已有的 ``on_step`` 外层。
+
+    长算例（几万步、几十分钟）只看结束时报的那一行残差，等于**没有趋势**：
+    既判断不了「还在下降吗」，也判断不了「卡住了吗」。所以运行中按总步数分 10 档
+    打一行 ``步/t/残差``；``max_steps`` 未知（按 ``t_end`` 推进）时退回每 1000 步。
+
+    注意 ``t`` 是**伪时间**：局部时间步长下它按最慢单元推进，不能当物理时间读。
+    """
+    total = max_steps
+    every = max(1, total // 10) if total else 1000
+
+    def report(step: int, t: float, _state: Conserved, residual_rms: float) -> None:
+        if step % every:
+            return
+        suffix = f"/{total}" if total else ""
+        print(f"  步 {step:>7}{suffix}  t={t:.4e}  残差={residual_rms:.4e}", flush=True)
+
+    if on_step is None:
+        return report
+
+    def both(step: int, t: float, state: Conserved, residual_rms: float) -> None:
+        report(step, t, state, residual_rms)
+        on_step(step, t, state, residual_rms)
+
+    return both
 
 
 def _resolve_output_format(case: Case, mesh: StructuredMesh | UnstructuredMesh) -> str:
@@ -339,11 +367,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "（加 --t-end，或在算例里给出 t_end）"
         )
 
+    max_steps = args.max_steps if args.max_steps is not None else case.time.max_steps
     options = IntegrateOptions(
         gamma=case.physics.gamma,
         cfl=args.cfl if args.cfl is not None else case.time.cfl,
         t_end=t_end,
-        max_steps=args.max_steps if args.max_steps is not None else case.time.max_steps,
+        max_steps=max_steps,
         residual_tol=case.time.residual_tol,
         scheme=case.time.scheme,
         reconstruction=case.numerics.reconstruction,
@@ -365,6 +394,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     # 每 N 步输出一次场快照（写盘逻辑由 _make_step_callback 注入）。
     on_step, frames = _prepare_frame_output(case, mesh)
+    on_step = _with_progress(on_step, max_steps)
 
     final, report = integrate(
         conserved,

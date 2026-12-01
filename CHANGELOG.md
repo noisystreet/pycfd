@@ -7,6 +7,30 @@
 
 ## [Unreleased]
 
+### Added（运行中按档打印进度：步 / 伪时间 / 残差）
+
+跑几万步的算例时，`run` 只在**结束**时报一次残差 —— 既判断不了「还在降吗」，也判断不了
+「卡住了吗」。现在运行中按总步数分 10 档打一行：
+
+```
+  步      50/500  t=4.0054e-04  残差=1.4988e+02
+  步     100/500  t=8.0093e-04  残差=6.6760e+01
+```
+
+- `t` 是**伪时间**（局部时间步长下按最慢单元推进），不是物理时间 —— 文档与代码注释都写明；
+- 间隔取**生效的** `max_steps // 10`（`--max-steps` 覆盖也算）；`max_steps` 未知
+  （按 `t_end` 推进）时退回每 1000 步。
+
+为了让回调能带出残差，`StepCallback` 的签名从 `(step, t, state)` 扩成
+`(step, t, state, residual_rms)`。残差是收敛的唯一判据，可 `integrate` 的循环里本来
+每步都算了（`_rms(residual.dudt)`），不额外付出。`on_step` 全仓只有两处使用
+（`integrate` 内部调用、`cli._make_step_callback` 构造），无测试直接构造它。
+
+`_with_progress` 负责把「进度」套在「逐帧写盘」外层，两者互不覆盖：
+`[output] every` 配了帧输出时，一次回调同时打进度和写帧。
+
+`tests/test_cli.py` 新增一条用例，钉住「至少打出 2 行、带残差、且显示 step/total」。
+
 ### Added（`[numerics] compile = "all"`：torch.compile 加速热路径）
 
 新增 `solver/torch_compile.py` + 算例键 `[numerics] compile`（`off` 默认 / `all`）。

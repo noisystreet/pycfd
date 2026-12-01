@@ -522,3 +522,23 @@ def test_run_rejects_unknown_compile_mode(
 
     assert main(["run", str(_write_case(tmp_path, text))]) == 1
     assert "compile" in capsys.readouterr().err
+
+
+def test_run_prints_periodic_progress_with_residual(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """长算例运行中要按档打「步/t/残差」，不能只在结束时报一次。
+
+    结束时报一行残差等于**没有趋势**：判断不了「还在降吗」，也判断不了「卡住了吗」。
+    这条用例把 ``max_steps`` 设成 20（⇒ 每 2 步一行），确认至少打出 2 行、且带残差。
+    """
+    pytest.importorskip("pyvista")
+    text = _TINY_CASE.replace("t_end = 0.02", "t_end = 2.0\nmax_steps = 20")
+
+    assert main(["run", str(_write_case(tmp_path, text))]) == 0
+
+    out = capsys.readouterr().out
+    progress = [line for line in out.splitlines() if line.startswith("  步 ")]
+    assert len(progress) >= 2, f"进度行太少（{len(progress)} 行）:\n{out}"
+    assert "残差=" in progress[0]
+    assert "/20" in progress[0], "有 max_steps 时应显示 step/total"

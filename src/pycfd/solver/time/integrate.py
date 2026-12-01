@@ -177,7 +177,11 @@ def _build_face_states(
 #:
 #: 由调用方注入写盘、打印或统计逻辑 —— ``solver/`` 不认识 `postprocess/`（AGENTS §2.1），
 #: 所以「每 N 步输出一次场」只能通过回调实现，不能在求解器里直接调 writer。
-StepCallback = Callable[[int, float, Conserved], None]
+#: 每步回调：``(step, t, state, residual_rms)``。
+#:
+#: 残差是**收敛的唯一判据**，所以必须随每步一起给出去 —— 否则想在运行中看残差趋势
+#: 只能自己重算（或等跑完）。局部时间步长下 ``t`` 是伪时间，单看步数没有物理意义。
+StepCallback = Callable[[int, float, Conserved, float], None]
 
 
 def _build_viscous_operator(
@@ -312,7 +316,7 @@ def integrate(
         records.append((t, current_rms))
 
         if on_step is not None:
-            on_step(steps, t, state)
+            on_step(steps, t, state, current_rms)
 
         if first_rms is None:
             first_rms = current_rms
