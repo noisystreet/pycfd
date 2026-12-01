@@ -1,0 +1,107 @@
+schema_version = 1
+name = "plate_m3"
+
+# 平板绕流 M = 3（Navier-Stokes 源码包 project1，AIAA 短课程标准算例）。
+#
+# 边界是**原生的**：本项目 7154eaf 起能直接读 ICEM 式布局的 CGNS — 边界就是
+# zone 下的具名 Elements_t，patch 名即节点名（FAR / WALL / OUT / SYMM1 / SYMM2）。
+# 不再需要按几何切 patch 的临时脚本，也不需要手工核面积。
+#
+# 网格实测（load_cgns 读回，399,168 单元 / 1,220,544 面）：
+#   SYMM1 symmetry    1176 面   1600.00 m²
+#   WALL  wall        2856 面   4000.00 m²
+#   SYMM2 symmetry   33264 面  28000.00 m²
+#   FAR   farfield    6408 面   6600.00 m²
+#   OUT   outlet      2376 面   1000.00 m²
+#   四 patch 面积与几何切分（6600 / 1000 / 4000 / 29600 mm²）逐位吻合。
+#
+# 无量纲化（case/ 的 [freestream] 归一化尚未实现，故 [initial.state] 必须填归一化值）：
+#   U_ref = c_∞ = sqrt(γ R T∞) = sqrt(1.4 × 287 × 300) = 347.31 m/s
+#   û = 1041.929 / 347.31 = 3.0
+#   rho* = 1、p* = 1 / (γ M²) = 1 / 12.6 = 0.0793651
+#   Re = 3.334e5（L_ref = 1 m），故 Re_x = Re·û·x —— x = 0.1016 处 1.016e5，
+#   与源码包「Re_x ≈ 1.0e5 湍流」的设定一致。
+
+[compute]
+device = "cpu"
+dtype  = "float64"
+
+[mesh]
+kind   = "file"
+format = "cgns"
+# 细网格（399k 单元）。原始 project1.cgns 是 ADF 容器，本项目走 HDF5 库读不了：
+# 先 `cgnsconvert -h -l project1.cgns project1_hdf.cgns` 转一份。
+# path 相对**本算例文件所在目录**（cases/）解析，不是相对仓库根。
+path  = "../agent_space/plate/project1_hdf.cgns"
+scale = 1.0e-3          # 源文件单位是 mm
+
+[physics]
+model        = "navier_stokes"
+gamma        = 1.4
+gas_constant = 287.0
+reynolds     = 3.334e5
+prandtl      = 0.72
+
+[freestream]
+mach        = 3.0
+pressure    = 1526.5106  # Pa
+temperature = 300.0      # K
+
+[initial]
+kind = "uniform"
+
+[initial.state]
+rho = 1.0
+u   = 3.0
+v   = 0.0
+w   = 0.0
+p   = 0.07936507936507937   # 1 / (γ M²)
+
+# 五个 patch 一一对应网格里的具名元素集。kind 由**算例**决定，不由网格层猜。
+[boundary.FAR]
+kind = "farfield"
+
+# 远场来流。注意 state 是**原语量 (ρ,u,v,w,p)**，不是守恒量 —— 误填总能量会得到
+# T* = 7.31 这种荒唐温度（见 HANDOFF §4.15）。
+[boundary.FAR.state]
+rho = 1.0
+u   = 3.0
+v   = 0.0
+w   = 0.0
+p   = 0.07936507936507937
+
+# 绝热无滑移壁（不给 temperature 即绝热）。这里必须是无滑移，否则壁面摩擦整块丢失。
+[boundary.WALL]
+kind = "wall_no_slip"
+
+# M = 3 是超声速出流：下游特征值全往外指，直接外推即可，不需要给背压。
+[boundary.OUT]
+kind = "supersonic_outlet"
+
+[boundary.SYMM1]
+kind = "symmetry"
+
+[boundary.SYMM2]
+kind = "symmetry"
+
+[time]
+scheme = "euler"            # 隐式 LU-SGS 双扫
+# 冷启动 CFL。均匀初值直接上 100 会发散（400k 单元实测在 20 步内出 rho < 0）——
+# 边界层首层 0.01 mm 对 10⁵ 长宽比，隐式算子还没「站稳」就乘了大步长。
+# 起来之后再往上加：跑 2000 步稳定后改 50，再改 100。
+cfl    = 5.0
+# 稳定化放大系数 ω_g ∈ [1, 2)：1 是逐点无阻尼，2 越过射流分裂点会让双扫失去耗散。
+omega  = 1.5
+# 每 20 步重建一次 (V/Δt + Aⁿ)，中间复用。实测精度不降而墙钟降 3.3%。
+jacobian_every = 20
+local_stepping = true       # 稳态加速（丢弃时间精度）
+max_steps      = 20000
+residual_tol   = 1.0e-9
+
+[numerics]
+flux           = "roe"
+reconstruction = "first_order"
+
+[output]
+dir    = "output/plate_m3"
+format = "vtu"              # 非结构网格必须是 vtu（vts 是结构化的）

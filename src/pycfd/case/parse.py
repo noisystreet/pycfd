@@ -68,7 +68,17 @@ _INITIAL_KEYS = frozenset({"kind", "state", "split", "left", "right", "path"})
 _STATE_KEYS = frozenset({"rho", "u", "v", "w", "p"})
 _BOUNDARY_COMMON_KEYS = frozenset({"kind", "state", "p", "pair", "temperature"})
 _TIME_KEYS = frozenset(
-    {"scheme", "cfl", "t_end", "max_steps", "residual_tol", "output_interval", "local_stepping"}
+    {
+        "scheme",
+        "cfl",
+        "t_end",
+        "max_steps",
+        "residual_tol",
+        "output_interval",
+        "local_stepping",
+        "omega",
+        "jacobian_every",
+    }
 )
 _NUMERICS_KEYS = frozenset({"flux", "reconstruction", "limiter", "gradient", "compile"})
 _OUTPUT_KEYS = frozenset({"dir", "format", "fields", "residual_csv", "pvd", "every"})
@@ -554,6 +564,16 @@ def _parse_time(raw: dict[str, Any], source: Path) -> TimeConfig:
     if output_interval is not None and output_interval <= 0:
         _fail(source, where, f"output_interval 必须 > 0，收到 {output_interval}")
 
+    # 隐式稳定化与 Jacobian 重建间隔：两者只对 scheme = "euler" 生效，显式格式读不到。
+    # 这里做**配置层**的范围校验（omega ∈ [1,2)），solver 层只检查 > 0 —— 早期小 CFL
+    # 下 ω<1 也能跑，但那是「没有阻尼」，不该出现在算例文件里。
+    omega = _get_optional_float(raw, "omega", where, source)
+    if omega is not None and not 1.0 <= omega < 2.0:
+        _fail(source, where, f"omega 必须在 [1, 2) 内，收到 {omega}")
+    jacobian_every = _get_optional_int(raw, "jacobian_every", where, source)
+    if jacobian_every is not None and jacobian_every <= 0:
+        _fail(source, where, f"jacobian_every 必须 > 0，收到 {jacobian_every}")
+
     return TimeConfig(
         scheme=scheme,
         cfl=cfl,
@@ -564,6 +584,8 @@ def _parse_time(raw: dict[str, Any], source: Path) -> TimeConfig:
         ),
         output_interval=output_interval,
         local_stepping=_get_bool(raw, "local_stepping", where, source, False),
+        omega=omega,
+        jacobian_every=jacobian_every if jacobian_every is not None else 1,
     )
 
 

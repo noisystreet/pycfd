@@ -155,10 +155,24 @@ class TimeConfig:
     #: 局部时间步长（稳态加速）。每个单元走自己的 ``V_i / Σ(|u·n|+a)_f A_f``，
     #: 远场大单元不再被边界层密单元拖慢。**时间精度丢失** —— 只能用于求稳态。
     local_stepping: bool = False
+    #: 隐式（``scheme = "euler"``）的稳定化放大系数 ω_g，必须在 ``[1, 2)`` 内。
+    #:
+    #: 从面通量 Jacobian 的谱半径上再乘 ω 且取绝对值，等价于给算子加一条阻尼：
+    #: 1 是逐点无阻尼（对边界层里 10⁵ 长宽比的单元，病态的 A⁻ 不够稳），2 越过
+    #: 射流分裂点会让双扫不再耗散。默认 1.5。显式格式读不到它。
+    omega: float | None = None
+    #: 隐式 Jacobian 的重建间隔 N：每 N 步重建一次 ``V/Δt + Aⁿ``，中间复用。
+    #:
+    #: 1 = 每步重建（最稳、最慢）；20 实测精度不降而墙钟降 3.3%。显式格式不用它。
+    jacobian_every: int = 1
 
     def __post_init__(self) -> None:
         if self.t_end is None and self.max_steps is None:
             raise ValueError("t_end 与 max_steps 至少给一个，当前两者均为 None")
+        if self.omega is not None and not 1.0 <= self.omega < 2.0:
+            raise ValueError(f"omega 必须在 [1, 2) 内，收到 {self.omega}")
+        if self.jacobian_every <= 0:
+            raise ValueError(f"jacobian_every 必须 > 0，收到 {self.jacobian_every}")
 
 
 @dataclass(frozen=True, slots=True)
