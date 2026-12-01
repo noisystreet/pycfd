@@ -35,7 +35,12 @@ import torch
 from pycfd.core.errors import IoError, MeshError, MissingOptionalDependency
 from pycfd.mesh.boundary import BoundaryKind, BoundaryPatch
 
-#: family 名（小写）→ 边界类型。猜不出时报错，不静默当成 wall。
+#: family 名（小写）→ 边界类型。
+#:
+#: **这里只做「认得就填、认不得就留空」的机械映射，不做语义猜测**：判不出时
+#: :func:`_kind_of` 返回 ``None``，由算例 TOML 的 ``[boundary.<name>].kind`` 显式给出。
+#: 名字推断在 ICEM / Pointwise / 各类导出器之间差异很大（``FAR`` vs ``farfield``），
+#: 靠猜会静默把远场当壁面；宁可少填，让配置成为唯一答案。
 _FAMILY_TO_KIND: dict[str, BoundaryKind] = {
     "wall": BoundaryKind.WALL,
     "symm": BoundaryKind.SYMMETRY,
@@ -75,9 +80,9 @@ class _RawBC:
 
 @dataclass
 class _Aggregate:
-    """按 family 聚合的中间态。"""
+    """按 family 聚合的中间态。``kind=None`` 表示网格层认不出该 family。"""
 
-    kind: BoundaryKind
+    kind: BoundaryKind | None
     faces: list[np.ndarray] = field(default_factory=list)
 
 
@@ -514,12 +519,20 @@ def _structured_cell_ids(
     return (k + ncz * (j + ncy * i)).astype(np.int64)
 
 
-def _kind_of(bc: _RawBC) -> BoundaryKind:
-    """由 family 名判定边界类型；判不出就报错，不静默当成 wall。
+def _kind_of(bc: _RawBC) -> BoundaryKind | None:
+    """由 family 名查表；**查不到就返回 ``None``，不猜、也不报错**。
 
-    先精确匹配，失败再按**前缀**匹配，且取最长的已知名字（避免 ``in`` 抢走
-    ``inflow``）。实测 ICEM 导出的 family 名带序号（``SYMM1``），只做精确匹配会
-    直接失败 —— 而这属于「文件能读、但算例跑不起来」的阻塞，越早报清楚越好。
+    为什么不再猜测也不报错：
+
+    - 各导出器的 family 命名差异很大（ICEM 的 ``FAR`` / ``SYMM1`` vs Pointwise 的
+      ``farfield`` / ``symmetry``）。靠名字猜有**静默猜错**的风险 —— 把远场当壁面
+      不会报错，只会让解看起来「外边界怪怪的」。
+    - 更关键的是：本仓的**数值路径本来就不看** ``BoundaryPatch.kind`` ——
+      ``case/build.py::build_boundary_regions`` 用的是算例 TOML 里的
+      ``[boundary.<name>].kind``。所以网格层猜出来的 kind 只是「参考信息」。
+
+    于是分工是：网格层只如实报告它**认得**的（精确匹配 → 前缀匹配，前缀匹配用来
+    兜住 ``SYMM1`` 这类带序号的名字），认不得就留空；真正的判定权在配置文件。
     """
     key = bc.label.strip().lower()
     kind = _FAMILY_TO_KIND.get(key)
@@ -529,12 +542,7 @@ def _kind_of(bc: _RawBC) -> BoundaryKind:
     prefixed = [name for name in _FAMILY_TO_KIND if key.startswith(name)]
     if prefixed:
         return _FAMILY_TO_KIND[max(prefixed, key=len)]
-
-    raise MeshError(
-        f"无法从 {key!r} 判定边界类型（BC {bc.name!r}）。"
-        f"已知可识别的名字：{', '.join(sorted(_FAMILY_TO_KIND))}。"
-        "请在算例的 [boundary.<name>] 里显式指定 kind。"
-    )
+    return None
 
 
 def _to_int64_tensor(values: np.ndarray) -> torch.Tensor:

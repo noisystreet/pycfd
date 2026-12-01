@@ -351,8 +351,13 @@ def check_boundaries(
             if structured and _is_degenerate(name, case.mesh.dim):
                 resolved.append(BoundarySpec(name=name, kind=BoundaryKind.SYMMETRY))
             elif not structured:
-                # 文件网格：沿用 CGNS family 推断出的类型
-                resolved.append(BoundarySpec(name=name, kind=by_name[name].kind))
+                # 文件网格：只有网格层**认得** family 名时才沿用；认不得（kind=None）
+                # 就当作「缺配置」——判定权在配置文件，不做名字猜测。
+                inferred = by_name[name].kind
+                if inferred is None:
+                    missing.append(name)
+                else:
+                    resolved.append(BoundarySpec(name=name, kind=inferred))
             else:
                 missing.append(name)
             continue

@@ -217,11 +217,16 @@ def test_family_names_map_to_kinds(family: str, expected: BoundaryKind) -> None:
     assert _kind_of(bc) is expected
 
 
-def test_unknown_family_raises_instead_of_defaulting_to_wall() -> None:
-    """猜不出就报错 —— 静默当成 wall 会让边界条件整体错用。"""
+def test_unknown_family_yields_none_instead_of_defaulting_to_wall() -> None:
+    """认不出就返回 ``None`` —— 既不报错、也**绝不**静默当成 wall。
+
+    这条在语义上比「报错」更强：报错只保证不会错用，而 ``None`` 把判定权交给
+    算例 TOML（``case/build.py`` 遇到 ``kind is None`` 且未配置会直接报错）。
+    为什么不再报错：各导出器的 family 命名差异极大（ICEM 的 ``FAR`` vs Pointwise 的
+    ``farfield``），让网格层猜属于启发式；配置才是唯一真源。
+    """
     bc = _RawBC(name="bc", family="mystery_zone", location="Vertex", point_range=())
-    with pytest.raises(MeshError, match="无法从"):
-        _kind_of(bc)
+    assert _kind_of(bc) is None
 
 
 # ---------------------------------------------------------------------------

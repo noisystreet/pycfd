@@ -48,16 +48,21 @@ class BoundaryPatch:
 
     Attributes:
         name: patch 名，须与算例 TOML 的 ``[boundary.<name>]`` 对应。
-        kind: 边界类型。
+        kind: 边界类型；``None`` 表示**网格层认不出**（如 ICEM 的 ``FAR``），
+            此时必须由算例 TOML 的 ``[boundary.<name>].kind`` 显式给出。
         face_index: ``(n_patch_faces,)`` int64，指向 ``Faces`` 的全局面编号。
 
     Note:
         算例解析后要做**双向核对**：TOML 里有而网格没有、或网格有而 TOML 没配，
         均为错误（CASE_FORMAT §7 第 10 条）。此校验在 ``case/``，不在本模块。
+
+        ``kind`` 可为 ``None`` 是**有意的**：网格层只如实报告它认得的 family 名，
+        不做语义猜测（猜错会把远场当壁面，且不报错）。判定权在配置文件 ——
+        ``case/build.py`` 在 ``kind is None`` 且 TOML 未配置时直接报错要求显式指定。
     """
 
     name: str
-    kind: BoundaryKind
+    kind: BoundaryKind | None
     face_index: torch.Tensor
 
     def __post_init__(self) -> None:
