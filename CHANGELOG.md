@@ -7,6 +7,50 @@
 
 ## [Unreleased]
 
+### Added（隐式推进的两处稳定化：`omega` 隐式耗散 + Δτ 不再计粘性）
+
+平板细网格上隐式 CFL 一直卡在 ~2（`cfl=5` 在前缘单元负压中止）。读 Blazek
+《CFD: Principles and Applications》§6.2.4 后确认，缺的是**两处稳定化**，
+和「一阶 Jacobian 不含 MUSCL」无关：
+
+1. **隐式耗散 `½ω·σ_i·I`**（式 6.58 的 `½ω(r̂c)_i`，经典 `1 < ω < 2`）。新增
+   `IntegrateOptions.omega`（默认 `None` = 不开，行为逐位不变），给定时把对流谱半径
+   加进块对角，大 CFL 下保持对角占优。
+2. **隐式时 Δτ 不再计入粘性扩散限制**。§6.2.4 原文：「the viscous eigenvalue should
+   be omitted, since the viscous terms are already contained in the implicit
+   operator」。粘性刚度已进块对角，再拿它限 Δτ 是**双重保守**。
+
+实测（平板细网格 399k 单元、f32 GPU、`jacobian_every=20`、`omega=1.5`）：
+
+| 配置 | 结果 |
+|---|---|
+| 改前（无 ω，Δτ 含粘性） | CFL 卡在 ~2；`cfl=5` 前缘单元负压中止 |
+| cfl=10, ω=1.5 | 20 步稳，`t=8.08e-4` |
+| **cfl=100, ω=1.5** | **20 步稳，`t=8.03e-3`**（Δτ 真的放大 10×） |
+| cfl=100, ω=1.9 | 亦稳（ω 越大耗散越多） |
+| **cfl=100, 200 步** | `res` 2.2e3 → 143，`t=6.50e-2` |
+
+对照：修之前 `cfl=2` 走 3000 步才把 `t` 累到 `6.4e-3`。**每步推进的伪时间差约 30 倍。**
+
+**一处结论更正**：上一条条目里写的「`cfl = 5/20/100/500` 步数完全相同（357）」是**改动 1
+之前**的测量结果，当时两档 `Δτ` 都被粘性下限夹住，所以步数恰好相等，看着像「CFL 饱和」。
+去掉粘性夹持后 `Δτ` 真的随 CFL 放大，两档给出 **547 vs 472 步**，不再相等。
+这是正确行为（`Δτ` 越大，到同一残差水平越少步），但那句「饱和」作为**判据**不再成立 ——
+`tests/test_lusgs_analytic.py` 里已改为断言「加大 CFL 不劣化」。
+
+**另一个实测边界**：`Δτ` 去掉粘性限制后，纯扩散算例在 `cfl=100`、**无 ω** 时会发散
+（负密度中止）。也就是说大 CFL **必须**配 ω —— 这正是 Blazek「CFL 1e4–1e6 靠 ω
+控制收敛」的含义，ω 不是可选装饰。
+
+顺带把 `ImplicitEuler` 的算子旋钮打包成 `ImplicitOptions`（gamma / flux /
+jacobian_every / viscous / omega）——再平铺一个参数就越过 lizard 的 6 个上限。
+
+新增 4 条测试：ω 改变对角阻尼（且只动对角、方向为负）、ω 不扰动精确稳态、
+ω 不改变收敛到的解（解析稳态 `u≡0`）、`_convective_stiffness` 与 `cfl.py` 的
+`σ = 1/Δτ` 同口径交叉断言（ADR 里声明过的那条）。
+
+`just ci` 全绿：444 passed（原 440），basedpyright 0 error，lizard 无超限。
+
 ### Added（粘性刚度进块对角：大伪时间 CFL 现在可用）
 
 `jacobian.build` 新增可选参数 `viscous=`，把粘性贡献以**标量谱半径**加进块对角，

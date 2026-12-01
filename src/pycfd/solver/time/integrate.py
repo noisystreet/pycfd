@@ -27,7 +27,7 @@ from pycfd.solver.operator import ExplicitOperator
 from pycfd.solver.reconstruct import muscl_face_states, muscl_face_states_unstructured
 from pycfd.solver.state import Conserved, Residual
 from pycfd.solver.time.cfl import IMPLICIT_MAX_CFL, SCHEME_MAX_CFL, cfl_dt, cfl_dt_per_cell
-from pycfd.solver.time.euler import ImplicitEuler
+from pycfd.solver.time.euler import ImplicitEuler, ImplicitOptions
 from pycfd.solver.time.rk4 import rk4_step
 from pycfd.solver.time.ssp_rk3 import ssp_rk3_step
 from pycfd.solver.viscous import ViscousModel, ViscousOperator
@@ -83,6 +83,11 @@ class IntegrateOptions:
     #: 平板细网格实测重建一次 255 ms（f32）而一步 LU-SGS 只要 82 ms，每步都重建会
     #: 让隐式毫无收益；取 5–20 较合理（ADR 0005 §8.4）。显式路径不看该字段。
     jacobian_every: int = 1
+    #: 隐式的过松弛参数 ``ω``（Blazek 式 6.52/6.58，经典 ``1 < ω < 2``）。
+    #:
+    #: 提供隐式耗散：给定时把对流谱半径 ``½ω·σ`` 加进块对角，使大 CFL 下对角占优。
+    #: ``None`` = 不开（行为与之前逐位一致）。显式路径不看该字段。
+    omega: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,21 +235,30 @@ def _step_sizes(
     faces: Faces,
     max_cfl: float,
     remaining: float,
-    per_cell: bool,
+    implicit: bool,
 ) -> tuple[float, float | torch.Tensor]:
     """算本步步长。
 
     Args:
-        per_cell: 强制逐单元步长。隐式（``scheme="euler"``）恒为 ``True`` ——
-            LU-SGS 的块对角要按各单元自己的 ``Δτ`` 构造，且稳态伪时间推进本来就该让
-            密单元少走、远场大单元多走。
+        implicit: 走隐式（``scheme="euler"``）。它带来两个额外语义：
+
+            1. **恒用逐单元步长** —— LU-SGS 的块对角要按各单元自己的 ``Δτ`` 构造，
+               且稳态伪时间推进本来就该让密单元少走、远场大单元多走；
+            2. **Δτ 不再计入粘性扩散限制**（``viscous=None``）。Blazek 3rd ed §6.2.4
+               明确要求省略 ——「the viscous eigenvalue should be omitted, since the
+               viscous terms are already contained in the implicit operator」。粘性刚度
+               已经通过 ``jacobian._viscous_stiffness`` 进了块对角，再拿它限 Δτ 等于
+               **双重保守**，白白把步长压小一两个量级。
 
     Returns:
         ``(dt_advance, dt_step)``。``dt_advance`` 用于累加 ``t`` —— 局部时间步长时取
         **最慢单元**的值（``t`` 只有收尾判断的语义）；``dt_step`` 直接交给 stepper，
         标量（全场同步）或 ``(n_cells,)`` 张量（逐单元）。
     """
-    if per_cell or options.local_stepping:
+    # 隐式的粘性已在算子里，不再限步长；显式的局部步长仍要它（否则细网格必炸）。
+    limit_viscous = None if implicit else options.viscous
+
+    if implicit or options.local_stepping:
         # 逐单元步长：先逐元素夹到 remaining，保证谁都不越过终点。
         dt_cell = cfl_dt_per_cell(
             state,
@@ -252,7 +266,7 @@ def _step_sizes(
             gamma=options.gamma,
             cfl=options.cfl,
             max_cfl=max_cfl,
-            viscous=options.viscous,
+            viscous=limit_viscous,
         ).clamp(max=remaining)
         return float(dt_cell.min()), dt_cell
 
@@ -305,10 +319,13 @@ def _prepare_stepper(
             volume=conserved.volume,
             n_cells=len(conserved),
         ),
-        gamma=options.gamma,
-        flux=resolve_flux(options.flux),
-        jacobian_every=options.jacobian_every,
-        viscous=viscous,
+        options=ImplicitOptions(
+            gamma=options.gamma,
+            flux=resolve_flux(options.flux),
+            jacobian_every=options.jacobian_every,
+            viscous=viscous,
+            omega=options.omega,
+        ),
     )
     # 隐式不受显式稳定界约束，``cfl`` 在这里按**伪时间** CFL 解释。
     effective = options

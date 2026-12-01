@@ -124,3 +124,44 @@ def test_viscous_stiffness_is_positive_and_scales_with_inverse_reynolds() -> Non
     assert slow.shape == (n_cells,)
     assert bool((slow > 0.0).all()), "粘性刚度必须为正量级（符号由 diag -= 负责）"
     torch.testing.assert_close(slow, 2.0 * fast, rtol=1e-12, atol=0.0)
+
+
+def test_convective_stiffness_matches_cfl_time_step() -> None:
+    """``_convective_stiffness`` 必须与 ``cfl.py`` 的谱半径**同口径**。
+
+    ADR 0005 §7 声明两者是同一个定义（避免第二份实现悄悄漂移），这条负责钉住：
+    ``σ_i = Σ(r̂c)/V_i``，而 ``cfl_dt_per_cell(cfl=1) = V_i/Σ``，故 ``σ_i == 1/Δτ_i``
+    精确成立。任一侧改了「面谱半径取两侧最大值」这条口径，这里立刻失败。
+    """
+    from pycfd.solver.jacobian import _convective_stiffness
+    from pycfd.solver.time.cfl import cfl_dt_per_cell
+
+    n_cells = 6
+    faces, volume = chain(n_cells)
+    state = _state(n_cells, volume)
+
+    sigma = _convective_stiffness(state, faces, gamma=GAMMA)
+    dt = cfl_dt_per_cell(state, faces, gamma=GAMMA, cfl=1.0, max_cfl=1.0e4)
+    torch.testing.assert_close(sigma, 1.0 / dt, rtol=1e-10, atol=0.0)
+
+
+def test_omega_increases_the_diagonal_damping() -> None:
+    """``omega`` 必须让块对角**更负**（即 ``d = -diag + I/Δτ`` 里阻尼更强）。
+
+    符号写反会把隐式耗散变成反阻尼 —— 那正是大 CFL 立刻发散的成因，
+    而且小 CFL 下看不出来。
+    """
+    n_cells = 5
+    faces, volume = chain(n_cells)
+    state = _state(n_cells, volume)
+
+    plain = build(state, faces, gamma=GAMMA)
+    damped = build(state, faces, gamma=GAMMA, omega=1.5)
+
+    delta = damped.diag - plain.diag
+    # 只动对角、且是负向：对角线元素全为负，非对角元素为零。
+    off = delta - torch.diag_embed(torch.diagonal(delta, dim1=1, dim2=2))
+    torch.testing.assert_close(off, torch.zeros_like(off), rtol=0.0, atol=1e-14)
+    assert bool((torch.diagonal(delta, dim1=1, dim2=2) < 0.0).all()), (
+        "ω 应当让对角更负（正阻尼）；为正说明符号反了"
+    )

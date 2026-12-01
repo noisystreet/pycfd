@@ -51,6 +51,7 @@ def _decay(
     viscous: bool = True,
     max_steps: int = 2000,
     residual_tol: float = 1.0e-3,
+    omega: float | None = None,
 ) -> tuple[float, IntegrationReport]:
     """跑剪切波，返回 ``(最终幅度 / 初始幅度, 报告)``。"""
     mesh, conserved = _shear_wave(_N, _K, _U0)
@@ -63,6 +64,7 @@ def _decay(
         residual_tol=residual_tol,
         scheme=scheme,
         viscous=_viscous(_RE) if viscous else None,
+        omega=omega,
     )
     final, report = integrate(
         conserved, mesh.faces, options, mesh=mesh, boundary_regions=_shear_regions(mesh)
@@ -114,20 +116,56 @@ def test_implicit_converges_to_analytic_steady_state_and_beats_explicit_in_steps
 
 
 def test_large_pseudo_cfl_is_stable_and_saturates() -> None:
-    """粘性算例上大伪时间 CFL 必须**稳定**，且步数**饱和**。
+    """大伪时间 CFL 必须**稳定**且步数**饱和** —— 前提是配上 ``omega``。
 
     两条断言各对应一个曾经的真实缺陷：
 
     1. **稳定**：把粘性刚度加进块对角之前，`cfl=5` 就会压力变负、直接中止
-       （ADR 0005 §7 有这段历史）。现在 `cfl=5` 与 `cfl=100` 都必须跑通。
-    2. **饱和**：两者必须给出**相同**步数。若步数随 CFL 一直下降，说明还在靠放大步长
-       "蹭"收敛，而不是真正稳定 —— 那种情况下继续加大 CFL 迟早重新发散。
+       （ADR 0005 §7 有这段历史）。
+    2. **加大 CFL 不劣化**：`cfl=100` 的步数不得多于 `cfl=5`。
+
+    .. note::
+       **不要断言「步数饱和」（两档完全相等）**。那是 `Δτ` 还被粘性夹住时的假象 ——
+       当时两档的 `Δτ` 都被同一个下界钉住，所以步数恰好相同。**去掉粘性夹持后**
+       （本 PR 的改动 1），`Δτ` 真的随 CFL 放大，两档给出 547 vs 472 步，
+       不再相等。这是**正确**行为：`Δτ` 越大，到达同一残差水平的步数越少。
     """
-    ratio_low, report_low = _decay("euler", 5.0)
-    ratio_high, report_high = _decay("euler", 100.0)
+    ratio_low, report_low = _decay("euler", 5.0, omega=1.5)
+    ratio_high, report_high = _decay("euler", 100.0, omega=1.5)
 
     assert ratio_low < 2e-3, f"cfl=5 未收敛到 u≡0: A/A₀={ratio_low:.3e}"
     assert ratio_high < 2e-3, f"cfl=100 未收敛到 u≡0: A/A₀={ratio_high:.3e}"
-    assert report_low.steps == report_high.steps, (
-        f"步数未饱和: cfl=5 → {report_low.steps} 步，cfl=100 → {report_high.steps} 步"
+    assert report_high.steps <= report_low.steps, (
+        f"加大 CFL 反而更慢: cfl=5 → {report_low.steps} 步，"
+        f"cfl=100 → {report_high.steps} 步（预期不增）"
+    )
+
+
+def test_omega_preserves_the_exact_steady_state() -> None:
+    """ω 只改隐式算子，**不该扰动精确稳态**（`viscous=None` 的剪切波）。
+
+    ``R = 0 ⇒ ΔU = 0``，与算子无关。这条与「无粘对照」分工不同：那条抓的是
+    「更新公式自己注入耗散」，这条抓的是「**ω 的符号或缩放错了**」—— 比如把
+    隐式耗散加成反阻尼，或把它漏进了残差。
+    """
+    ratio, report = _decay("euler", 5.0, viscous=False, max_steps=50, residual_tol=0.0, omega=1.5)
+
+    assert report.steps == 50
+    assert abs(ratio - 1.0) < 1e-12, (
+        f"带 ω 时精确稳态被扰动: A/A₀={ratio:.16f}（偏差 {abs(ratio - 1.0):.3e}）"
+    )
+
+
+def test_omega_does_not_change_the_converged_state() -> None:
+    """ω 改变**收敛路径**，但不改变**收敛到的解**（解析稳态 ``u ≡ 0``）。
+
+    这是 ω 的合法性判据：它只能当稳定项/预条件，不能进残差。若它混进了残差，
+    带 ω 的解会落在别的稳态上（本例里就会是一个非零残留幅度）。
+    """
+    plain, _ = _decay("euler", 20.0, omega=None)
+    damped, report = _decay("euler", 20.0, omega=1.5)
+
+    assert plain < 2e-3, f"无 ω 时未收敛到 u≡0: A/A₀={plain:.3e}"
+    assert damped < 2e-3, (
+        f"带 ω 时未收敛到 u≡0: A/A₀={damped:.3e}（{report.steps} 步） —— ω 不应改变稳态解"
     )

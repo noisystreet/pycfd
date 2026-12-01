@@ -201,6 +201,46 @@ def _viscous_stiffness(
     return factor * kinematic * total / (state.volume * state.volume)
 
 
+def _convective_stiffness(
+    state: Conserved,
+    faces: Faces,
+    *,
+    gamma: float,
+) -> torch.Tensor:
+    """每单元的对流谱半径刚度 ``σ_i = Σ_f (|u·n| + a)_f A_f / V_i``（1/时间）。
+
+    Blazek 3rd ed 式 (6.58) 的 ``(r̂c)_i``：对角块里对流部分以 ``½ω·σ_i·I`` 的形式
+    提供**隐式耗散**，让 LU-SGS 在大 CFL 下保持对角占优。缺了这一项，CFL 一过 5 就会
+    发散（本项目实测，见 ADR 0005 §7）。
+
+    面谱半径取**两侧最大值**（与 ``cfl.py`` 的步长估计同一口径）：``owner`` 只是编号
+    较小的单元，与「速度较大」无关，单侧取值会在间断处低估。
+
+    Note:
+        这段与 :func:`pycfd.solver.time.cfl.cfl_dt_per_cell` 里的谱半径计算是同一个
+        定义。没有直接复用，是因为 ``jacobian`` 被 ``time.euler`` 依赖，反过来 import
+        ``time.cfl`` 会经过 ``time/__init__`` 构成循环。**两者必须一致** —— 由
+        ``tests/test_jacobian.py`` 里的一条交叉断言钉住（σ 与 ``cfl/Δτ`` 相等）。
+
+    Returns:
+        ``(n_cells,)``，单位 1/时间，恒为非负。
+    """
+    prim = IdealGas(gamma=gamma).primitive(state)
+    sonic = torch.sqrt(gamma * prim.p / prim.rho)
+    owner = faces.owner
+    spectral = ((prim.vel[owner] * faces.normal).sum(dim=-1).abs() + sonic[owner]) * faces.area
+    n_interior = faces.n_interior
+    if n_interior:
+        neighbor = faces.neighbor[:n_interior]
+        other = (
+            (prim.vel[neighbor] * faces.normal[:n_interior]).sum(dim=-1).abs() + sonic[neighbor]
+        ) * faces.area[:n_interior]
+        spectral = torch.cat([torch.maximum(spectral[:n_interior], other), spectral[n_interior:]])
+    total = torch.zeros_like(state.volume)
+    total.index_add_(0, owner, spectral)
+    return total / state.volume
+
+
 def build(
     state: Conserved,
     faces: Faces,
@@ -208,6 +248,7 @@ def build(
     gamma: float,
     flux: FluxFn = hllc_flux,
     viscous: ViscousOperator | None = None,
+    omega: float | None = None,
 ) -> BlockJacobian:
     """装配块 Jacobian（一阶）。
 
@@ -220,6 +261,9 @@ def build(
         viscous: 粘性算子。给出时**只把粘性刚度加到块对角**（Blazek 6.19/6.51 的
             谱半径近似），``left`` / ``right`` 仍是纯无粘的 —— 粘性通量依赖梯度，
             精确求导要把支撑扩到两跳，而谱半径近似已足够压住 ``I/Δτ``。
+        omega: 过松弛参数（Blazek 6.52/6.58 的 ``ω``，经典取值 ``1 < ω < 2``）。
+            给出时把对流谱半径 ``½ω·σ_i`` 也加到块对角，提供**隐式耗散**让大 CFL 下
+            对角占优。``None`` = 不开，行为与之前逐位一致。
 
     Returns:
         :class:`BlockJacobian`。
@@ -253,12 +297,19 @@ def build(
     boundary_owner = boundary_left + boundary_right
 
     diag = _assemble_diag(state, faces, left, right, boundary_owner)
-    if viscous is not None:
-        # 粘性只加对角（Blazek 6.51）：L/U 的支撑不动。注意**负号** —— 扩散在 ∂R/∂U
-        # 里是阻尼项；配合 solve(jacobian_sign=-1) 的 d = -diag + I/Δτ，最终是正阻尼。
-        stiffness = _viscous_stiffness(state, faces, model=viscous.model, gamma=gamma)
+    if viscous is not None or omega is not None:
+        # 两个阻尼项都只加对角（Blazek 6.58）：L/U 的支撑不动。注意**负号** ——
+        # 它们在 ∂R/∂U 里是阻尼项；配合 solve(jacobian_sign=-1) 的 d = -diag + I/Δτ，
+        # 最终在 d 上是正阻尼。
         eye = torch.eye(N_VARS, dtype=diag.dtype, device=diag.device)
-        diag = diag - stiffness.unsqueeze(1).unsqueeze(2) * eye
+        if viscous is not None:
+            viscous_scale = _viscous_stiffness(state, faces, model=viscous.model, gamma=gamma)
+            diag = diag - viscous_scale.unsqueeze(1).unsqueeze(2) * eye
+        if omega is not None:
+            if not omega > 0.0:
+                raise ValueError(f"omega 必须 > 0（经典范围 1 < ω < 2），收到 {omega!r}")
+            convective = _convective_stiffness(state, faces, gamma=gamma)
+            diag = diag - (0.5 * omega) * convective.unsqueeze(1).unsqueeze(2) * eye
     return BlockJacobian(diag=diag, left=left, right=right, boundary_owner=boundary_owner)
 
 
