@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import math
 
+import pytest
+
 from pycfd.solver.time.integrate import IntegrateOptions, IntegrationReport, integrate
 from test_viscous_analytic import (
     _GAMMA,
@@ -171,3 +173,48 @@ def test_omega_does_not_change_the_converged_state() -> None:
     assert damped < 2e-3, (
         f"带 ω 时未收敛到 u≡0: A/A₀={damped:.3e}（{report.steps} 步） —— ω 不应改变稳态解"
     )
+
+
+def test_cfl_ramp_is_wired_into_the_main_loop() -> None:
+    """默认 CFL 爬坡必须真的影响主循环的步长，而不只是 ``_ramp_cfl`` 算对了。
+
+    这条是回归保护：``integrate`` 的循环里如果忘了用 ``replace(options, cfl=ramped)``
+    构造 ``step_options``，开/关爬坡的时间推进就会**一模一样**，这里立刻红。
+
+    实测基准（手工跑过一次，现固化为断言）：
+
+    - 开爬坡从 0.01 起步，同样步数下 ``t`` 比固定 ``cfl=10`` 小三个量级；
+    - 相邻步的增量比恒为几何比 ``(end/start)^(1/steps)`` —— 逐位相等。
+    """
+    mesh, conserved = _shear_wave(_N, _K, _U0)
+    regions = _shear_regions(mesh)
+
+    def times(**overrides: object) -> list[float]:
+        marks: list[float] = []
+        options = IntegrateOptions(
+            gamma=_GAMMA,
+            cfl=10.0,
+            t_end=1.0e9,
+            max_steps=8,
+            scheme="euler",
+            **overrides,  # type: ignore[arg-type]
+        )
+        integrate(
+            conserved,
+            mesh.faces,
+            options,
+            mesh=mesh,
+            boundary_regions=regions,
+            on_step=lambda _step, t, _state, _rms: marks.append(t),
+        )
+        return marks
+
+    ramped = times()
+    fixed = times(cfl_ramp_steps=0)
+
+    assert len(ramped) == len(fixed) == 8
+    assert all(a < b for a, b in zip(ramped, fixed, strict=True)), "爬坡没有生效"
+
+    ratios = [(ramped[i + 1] - ramped[i]) / (ramped[i] - ramped[i - 1]) for i in range(1, 7)]
+    assert max(ratios) - min(ratios) < 1e-9, "增量比不是常数 —— 不是几何插值"
+    assert ratios[0] == pytest.approx((10.0 / 0.01) ** (1.0 / 1000), rel=1e-9)
