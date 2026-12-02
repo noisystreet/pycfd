@@ -58,18 +58,12 @@ repos:
         language: system
         stages: [commit-msg]
 
-      # 类型检查与测试较慢，放到 push 前，不阻塞每次 commit。
+      # 类型检查放到 push 前（不阻塞每次 commit）。**pytest 不在这里**：
+      # 全量测试单次约 2 分钟，挡在 push 前会让每次推送都卡住；它是 CI 的职责
+      # （.github/workflows/ci.yml 调 just ci）。本地需要时手动 `just test`。
       - id: basedpyright
         name: basedpyright 类型检查
         entry: just type
-        language: system
-        pass_filenames: false
-        types: [python]
-        stages: [pre-push]
-
-      - id: pytest
-        name: pytest
-        entry: just test
         language: system
         pass_filenames: false
         types: [python]
