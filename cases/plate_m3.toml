@@ -18,13 +18,19 @@ name = "plate_m3"
 # 无量纲化（case/ 的 [freestream] 归一化尚未实现，故 [initial.state] 必须填归一化值）：
 #   U_ref = c_∞ = sqrt(γ R T∞) = sqrt(1.4 × 287 × 300) = 347.31 m/s
 #   û = 1041.929 / 347.31 = 3.0
-#   rho* = 1、p* = 1 / (γ M²) = 1 / 12.6 = 0.0793651
+#   rho* = 1、p* = 1/γ = 0.7142857、T* = 1
+#   为什么是 1/γ 而不是 1/(γM²)：本仓 p_ref = rho_ref·U_ref² = γp_∞（scaling.py
+#   的 pressure 属性），所以 p*_inf = p_∞/(γp_∞) = 1/γ。写成 1/(γM²) 等于用动压
+#   归一化，会把 a* 压到 1/M、T* 压到 1/M² —— 实际跑出来是 M=9 而不是 M=3。
 #   Re = 3.334e5（L_ref = 1 m），故 Re_x = Re·û·x —— x = 0.1016 处 1.016e5，
 #   与源码包「Re_x ≈ 1.0e5 湍流」的设定一致。
 
 [compute]
-device = "cpu"
-dtype  = "float64"
+# f32 + GPU 是**显式开启的加速档**（AGENTS §2.4）：fp64 默认，但 399k 单元上 fp64
+# 的 Jacobian 临时张量在 CPU 侧峰值就到 5.4 GB，这张 7.6 GB 的 4060 放不下；
+# f32 同时也是唯一跑得动的档位。换回 fp64 请确认显存/精度需求。
+device = "cuda"
+dtype  = "float32"
 
 [mesh]
 kind   = "file"
@@ -55,7 +61,7 @@ rho = 1.0
 u   = 3.0
 v   = 0.0
 w   = 0.0
-p   = 0.07936507936507937   # 1 / (γ M²)
+p   = 0.7142857142857143   # 1/γ
 
 # 五个 patch 一一对应网格里的具名元素集。kind 由**算例**决定，不由网格层猜。
 [boundary.FAR]
@@ -71,7 +77,7 @@ rho = 1.0
 u   = 3.0
 v   = 0.0
 w   = 0.0
-p   = 0.07936507936507937
+p   = 0.7142857142857143
 
 # 绝热无滑移壁（不给 temperature 即绝热）。这里必须是无滑移，否则壁面摩擦整块丢失。
 [boundary.WALL]
@@ -94,7 +100,7 @@ scheme = "euler"            # 隐式 LU-SGS 双扫
 # 内出 rho < 0，所以冷启动不能直接给大值 —— 这也正是要爬坡的原因。
 cfl    = 0.9
 cfl_ramp_start = 0.01
-cfl_ramp_end   = 10.0
+cfl_ramp_end   = 100.0
 cfl_ramp_steps = 1000
 # 稳定化放大系数 ω_g ∈ [1, 2)：1 是逐点无阻尼，2 越过射流分裂点会让双扫失去耗散。
 omega  = 1.5
@@ -111,3 +117,6 @@ reconstruction = "first_order"
 [output]
 dir    = "output/plate_m3"
 format = "vtu"              # 非结构网格必须是 vtu（vts 是结构化的）
+# 每 500 步写一帧流场（vtu + pvd 索引）。6000 步 → 12 帧 + 末态。
+# residual.csv 是**每步**都记的，不受这个值影响，所以残差曲线是完整的。
+every  = 500
