@@ -24,8 +24,9 @@ from dataclasses import dataclass
 
 import torch
 
+from pycfd.solver.bc import GhostJacobianFn, GhostStatesFn
 from pycfd.solver.flux import FluxFn, hllc_flux
-from pycfd.solver.jacobian import BlockJacobian, Damping
+from pycfd.solver.jacobian import BlockJacobian, BoundaryGhost, Damping
 from pycfd.solver.jacobian import build as build_jacobian
 from pycfd.solver.linalg.lusgs import BlockLusgs
 from pycfd.solver.state import Conserved, Residual
@@ -55,6 +56,10 @@ class ImplicitOptions:
     jacobian_every: int = 1
     viscous: ViscousOperator | None = None
     omega: float | None = None
+    #: 边界面 ghost 状态与逐面 ``∂q_ghost/∂q_owner``（由 ``integrate`` 从
+    #: ``boundary_regions`` 装配后传进来）。给出时边界面块按**真 ghost** 线性化。
+    ghost_states_fn: GhostStatesFn | None = None
+    ghost_jacobian_fn: GhostJacobianFn | None = None
 
     def __post_init__(self) -> None:
         if self.jacobian_every < 1:
@@ -114,14 +119,21 @@ class ImplicitEuler:
         opts = self.options
         self._age += 1
         if self._jacobian is None or self._age % opts.jacobian_every == 0:
-            # 边界面目前仍按零梯度线性化 —— 接线（把 make_ghost_states_fn 的产物
-            # 逐面传进来）尚未完成，见 CHANGELOG 的「未接线」条目。
+            # 边界面按**真 ghost** 线性化：ghost 值与它对自己 owner 的逐面偏导都依赖
+            # 当前状态，所以在这里现算，而不是建 options 时算一次。
+            ghost = None
+            if opts.ghost_states_fn is not None and opts.ghost_jacobian_fn is not None:
+                ghost = BoundaryGhost(
+                    states=opts.ghost_states_fn(state),
+                    gradient=opts.ghost_jacobian_fn(state),
+                )
             self._jacobian = build_jacobian(
                 state,
                 self.lusgs.faces,
                 gamma=opts.gamma,
                 flux=opts.flux,
                 damping=Damping(viscous=opts.viscous, omega=opts.omega),
+                ghost=ghost,
             )
         delta = self.lusgs.solve(self._jacobian, residual, tau, jacobian_sign=-1.0)
         return Conserved(q=state.q + delta, volume=state.volume), residual

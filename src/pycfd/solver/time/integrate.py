@@ -19,7 +19,13 @@ from pycfd.mesh.structured import StructuredMesh
 from pycfd.mesh.topology import Faces
 from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.assemble import FaceStates, FaceStatesFn
-from pycfd.solver.bc import BoundaryRegion, GhostStatesFn, make_ghost_states_fn
+from pycfd.solver.bc import (
+    BoundaryRegion,
+    GhostJacobianFn,
+    GhostStatesFn,
+    make_ghost_jacobian_fn,
+    make_ghost_states_fn,
+)
 from pycfd.solver.flux import DEFAULT_FLUX, resolve_flux
 from pycfd.solver.limiters import LimiterFn, resolve_limiter
 from pycfd.solver.linalg.lusgs import BlockLusgs, build_plan
@@ -88,6 +94,13 @@ class IntegrateOptions:
     #: 提供隐式耗散：给定时把对流谱半径 ``½ω·σ`` 加进块对角，使大 CFL 下对角占优。
     #: ``None`` = 不开（行为与之前逐位一致）。显式路径不看该字段。
     omega: float | None = None
+    #: 边界面 ghost 状态与逐面 ``∂q_ghost/∂q_owner``。
+    #:
+    #: 给出时隐式 Jacobian 的边界面块按**真 ghost** 线性化，而不是恒为零梯度
+    #: （见 :class:`pycfd.solver.jacobian.BoundaryGhost`）。两者都依赖当前状态，
+    #: 所以在每步重建 Jacobian 时现算。显式路径不读这两个字段。
+    ghost_states_fn: GhostStatesFn | None = None
+    ghost_jacobian_fn: GhostJacobianFn | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +338,8 @@ def _prepare_stepper(
             jacobian_every=options.jacobian_every,
             viscous=viscous,
             omega=options.omega,
+            ghost_states_fn=options.ghost_states_fn,
+            ghost_jacobian_fn=options.ghost_jacobian_fn,
         ),
     )
     # 隐式不受显式稳定界约束，``cfl`` 在这里按**伪时间** CFL 解释。
@@ -359,6 +374,15 @@ def integrate(
         因此不会越过终点。
     """
     face_states = _build_face_states(options, mesh, faces, boundary_regions)
+    # 边界面 Jacobian 按真 ghost 线性化：把 ghost 状态与它对自己 owner 的逐面偏导
+    # 一起交给隐式 stepper。必须在 _prepare_stepper **之前** —— stepper 把 options
+    # 存下来在每步读，晚于它替换就等于没传。
+    if boundary_regions is not None:
+        options = replace(
+            options,
+            ghost_states_fn=face_states.ghost,
+            ghost_jacobian_fn=make_ghost_jacobian_fn(boundary_regions, faces, options.gamma),
+        )
     viscous = _build_viscous_operator(options, mesh, faces, face_states.ghost)
     # 隐式算子要粘性模型才能把粘性刚度加进块对角，所以 stepper 必须在 viscous 之后建。
     stepper, max_cfl, options = _prepare_stepper(options, faces, conserved, viscous)

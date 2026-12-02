@@ -37,9 +37,17 @@
   **非零**，需要逐面求导接口（`ghost_fn` 是整块的，直接 `jacrev` 会得到
   `(n_bnd·5, n_cells·5)` 稠密矩阵，399k 单元不可行）。这条钉住缺口，修好后会自动变红。
 
-**未接线**：`cli.py` 尚未把 `make_ghost_states_fn` 的产物传给 `build`，所以算例运行
-仍走零梯度。接线需要按 BC 类型给每条边界面分组（`inlet` → fixed，其余 → 待定），
-是下一步。
+**接线已完成**（同轮后续提交）：`bc.make_ghost_jacobian_fn` 用逐面 `vmap(jacrev)`
+给出每张边界面 ghost 对自己 owner 的 `(5,5)` 偏导；`integrate` 把它与
+`face_states.ghost` 一起塞进 `IntegrateOptions` / `ImplicitOptions`，`euler` 在每次
+重建 Jacobian 时现算并传给 `build`。`BoundaryGhost.gradient` 因此从标量权重升级成
+逐面 `(n_boundary, 5, 5)`，镜像类 BC 也能表达。
+
+踩到并钉住的坑：EOS 的正性检查 `bool((values > 0).all())` 是数据相关的 Python 分支，
+被 functorch 抓成「data-dependent control flow」。合成网格上的镜像测试用的是自写的
+ghost 函数、绕过了 `eos`，所以全绿也拦不住 —— 只有跑真实算例（44k 张边界面走
+`_reflective`）才会炸。现在加 `eos.PositivityChecksDisabled` 在该段临时关掉检查，
+并补 `test_ghost_jacobian_fn_matches_autograd` 走真实分派路径。
 
 ### Added（隐式推进的两处稳定化：`omega` 隐式耗散 + Δτ 不再计粘性）
 

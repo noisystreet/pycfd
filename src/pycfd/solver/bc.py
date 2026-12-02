@@ -35,7 +35,7 @@ from dataclasses import dataclass
 import torch
 
 from pycfd.mesh.topology import Faces
-from pycfd.solver.eos import IdealGas
+from pycfd.solver.eos import IdealGas, PositivityChecksDisabled
 from pycfd.solver.state import Conserved
 
 #: 边界面 ghost 状态：给定当前守恒量，返回 ``(n_boundary_faces, 5)``。
@@ -193,30 +193,24 @@ def _uniform(
     return _pack(rho, vel, p, gamma)
 
 
-def make_ghost_states_fn(
+#: 逐面 ``∂q_ghost/∂q_owner``：当前状态 → ``(n_boundary, N_VARS, N_VARS)``。
+GhostJacobianFn = Callable[[Conserved], torch.Tensor]
+
+
+def _prepare_boundary_slots(
     regions: Sequence[BoundaryRegion],
     faces: Faces,
-    gamma: float,
-) -> GhostStatesFn:
-    """把各 patch 的条件合成「当前状态 → 边界面 ghost 状态」函数。
+) -> tuple[int, list[tuple[torch.Tensor, BoundaryRegion, torch.Tensor, torch.Tensor]]]:
+    """校验 region 覆盖全部边界面，返回 ``(n_boundary, 逐 patch 槽位表)``。
 
-    Args:
-        regions: 覆盖**全部**边界面且互不重叠的 patch 条件。
-        faces: 面拓扑，须满足「内部面在前」。
-        gamma: 比热比。
-
-    Returns:
-        返回 ``(n_boundary_faces, 5)``，顺序与 ``faces.owner[n_interior:]`` 一致。
-
-    Raises:
-        ValueError: 某个 region 引用了非边界面，或边界面未被完全覆盖。
+    槽位表元素是 ``(边界面槽位, region, owner, normal)``。ghost **状态**与它的
+    **雅可比**都要这份表，抽出来免得两处校验各写一遍、各漂各的。
     """
     n_interior = faces.n_interior
-    n_faces = len(faces)
-    n_boundary = n_faces - n_interior
+    n_boundary = len(faces) - n_interior
 
     # 全局面号 → 边界面子集内的槽位；非边界面填 -1 以便校验
-    slot = torch.full((n_faces,), -1, dtype=torch.long, device=faces.owner.device)
+    slot = torch.full((len(faces),), -1, dtype=torch.long, device=faces.owner.device)
     slot[n_interior:] = torch.arange(n_boundary, device=faces.owner.device)
 
     covered = torch.zeros(n_boundary, dtype=torch.bool, device=faces.owner.device)
@@ -238,7 +232,28 @@ def make_ghost_states_fn(
     if n_boundary and not bool(covered.all()):
         missing = int((~covered).sum().item())
         raise ValueError(f"有 {missing} 张边界面没有对应的 boundary region")
+    return n_boundary, prepared
 
+
+def make_ghost_states_fn(
+    regions: Sequence[BoundaryRegion],
+    faces: Faces,
+    gamma: float,
+) -> GhostStatesFn:
+    """把各 patch 的条件合成「当前状态 → 边界面 ghost 状态」函数。
+
+    Args:
+        regions: 覆盖**全部**边界面且互不重叠的 patch 条件。
+        faces: 面拓扑，须满足「内部面在前」。
+        gamma: 比热比。
+
+    Returns:
+        返回 ``(n_boundary_faces, 5)``，顺序与 ``faces.owner[n_interior:]`` 一致。
+
+    Raises:
+        ValueError: 某个 region 引用了非边界面，或边界面未被完全覆盖。
+    """
+    n_boundary, prepared = _prepare_boundary_slots(regions, faces)
     eos = IdealGas(gamma=gamma)
 
     def ghost_states(conserved: Conserved) -> torch.Tensor:
@@ -252,6 +267,58 @@ def make_ghost_states_fn(
         return out
 
     return ghost_states
+
+
+def make_ghost_jacobian_fn(
+    regions: Sequence[BoundaryRegion],
+    faces: Faces,
+    gamma: float,
+) -> GhostJacobianFn:
+    """把各 patch 的条件合成「当前状态 → ``∂q_ghost/∂q_owner``」函数。
+
+    Returns:
+        ``(n_boundary_faces, N_VARS, N_VARS)``，第 ``i`` 项是第 ``i`` 张边界面的
+        ghost 对**自己 owner** 的偏导。顺序与 ``faces.owner[n_interior:]`` 一致。
+
+    Note:
+        用 **逐面** ``vmap(jacrev(...))`` 而不是对整块 ``conserved`` 求导：后者得到
+        ``(n_boundary·5, n_cells·5)`` 的稠密矩阵，399k 单元的算例直接爆内存。
+
+        成本 ``O(n_boundary · 5²)`` 靠的是「每种 BC 的 ghost 只依赖自己 owner 那一个
+        单元」—— 唯一的例外是 ``periodic``：它的 ghost 是对侧配对单元的状态，对本地
+        owner 的偏导**恒为零矩阵**，于是直接跳过。
+    """
+    n_boundary, prepared = _prepare_boundary_slots(regions, faces)
+    eos = IdealGas(gamma=gamma)
+
+    def ghost_jacobian(conserved: Conserved) -> torch.Tensor:
+        q = conserved.q
+        n_vars = q.shape[1]
+        out = torch.zeros((n_boundary, n_vars, n_vars), dtype=q.dtype, device=q.device)
+        first = torch.zeros(1, dtype=torch.long, device=q.device)
+
+        # vmap 里面不能有数据相关的 Python 分支 —— EOS 的正性检查正是这种，
+        # 所以整段关掉它（残差路径已经查过，这里只影响报错时机）。
+        with PositivityChecksDisabled():
+            for local, region, owner, normal in prepared:
+                if region.kind == "periodic":
+                    continue  # ghost 来自对侧单元，对本地 owner 的偏导为零
+
+                def per_face(
+                    q_row: torch.Tensor,
+                    n_row: torch.Tensor,
+                    v_row: torch.Tensor,
+                    _region: BoundaryRegion = region,
+                ) -> torch.Tensor:
+                    single = Conserved(q=q_row.unsqueeze(0), volume=v_row.unsqueeze(0))
+                    return _ghost_for(_region, single, eos, first, n_row.unsqueeze(0))[0]
+
+                out[local] = torch.func.vmap(torch.func.jacrev(per_face))(
+                    q[owner], normal, conserved.volume[owner]
+                )
+        return out
+
+    return ghost_jacobian
 
 
 def _ghost_for(

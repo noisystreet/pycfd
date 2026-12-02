@@ -188,7 +188,7 @@ def test_boundary_blocks_follow_real_ghost_states() -> None:
         state,
         faces,
         gamma=GAMMA,
-        ghost=BoundaryGhost(states=fixed, weight=torch.zeros(2, dtype=volume.dtype)),
+        ghost=BoundaryGhost(states=fixed, gradient=torch.zeros(2, 5, 5, dtype=volume.dtype)),
     )
 
     def residual_flat(qflat: torch.Tensor) -> torch.Tensor:
@@ -205,11 +205,6 @@ def test_boundary_blocks_follow_real_ghost_states() -> None:
         torch.testing.assert_close(got, want, rtol=1e-8, atol=1e-12)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="已知缺口：镜像 ghost 的 ∂q_ghost/∂q_owner 非零，需要逐面求导接口；"
-    "当前 build 只支持 zero_gradient / fixed。这条钉住缺口，修好后会自动变红。",
-)
 def test_boundary_blocks_follow_mirrored_ghost_states() -> None:
     """镜像 ghost（``wall_no_slip`` / ``symmetry``）同样要进线性化。
 
@@ -236,8 +231,28 @@ def test_boundary_blocks_follow_mirrored_ghost_states() -> None:
         return _pack_conserved(rho, flipped, p, gamma)
 
     face_states = FaceStates(ghost=mirrored)
-    # 故意走默认 zero_gradient：这条就是钉住「镜像 ghost 未支持」的缺口。
-    jac = build(state, faces, gamma=gamma)
+
+    # 逐面 ∂q_ghost/∂q_owner。镜像 ghost 逐面独立，所以只取「面 ↔ 自己 owner」的
+    # 对角块；顺带验证这个前提确实成立（非对角块为零），否则 5×5 逐面表达不够用。
+    def mirrored_flat(qflat: torch.Tensor) -> torch.Tensor:
+        inner = Conserved(q=qflat.reshape(n_cells, 5), volume=volume)
+        return mirrored(inner).reshape(-1)
+
+    dense_ghost = torch.func.jacrev(mirrored_flat)(state.q.reshape(-1))
+    gradient = torch.zeros(len(owner_b), 5, 5, dtype=volume.dtype)
+    for row, cell in enumerate(owner_b.tolist()):
+        block = dense_ghost[row * 5 : (row + 1) * 5]
+        gradient[row] = block[:, cell * 5 : (cell + 1) * 5]
+        off = block.clone()
+        off[:, cell * 5 : (cell + 1) * 5] = 0.0
+        assert float(off.abs().max()) < 1e-12, "镜像 ghost 不该依赖别的单元"
+
+    jac = build(
+        state,
+        faces,
+        gamma=gamma,
+        ghost=BoundaryGhost(states=mirrored(state), gradient=gradient),
+    )
 
     def residual_flat(qflat: torch.Tensor) -> torch.Tensor:
         inner = Conserved(q=qflat.reshape(n_cells, 5), volume=volume)
@@ -269,3 +284,40 @@ def _pack_conserved(
     kinetic = 0.5 * rho * (vel * vel).sum(dim=1)
     energy = p / (gamma - 1.0) + kinetic
     return torch.cat([rho.unsqueeze(1), rho.unsqueeze(1) * vel, energy.unsqueeze(1)], dim=1)
+
+
+def test_ghost_jacobian_fn_matches_autograd() -> None:
+    """``make_ghost_jacobian_fn`` 的逐面 ``vmap(jacrev)`` 与整体 autograd 一致。
+
+    这条钉住的是一个**踩过的坑**：EOS 的正性检查里有 ``bool((values > 0).all())``，
+    属于数据相关的 Python 分支，被 functorch 抓成
+    「data-dependent control flow」直接报错。合成网格上的镜像测试用的是自己写的
+    ghost 函数，绕过了 ``eos``，所以全绿也拦不住 —— 只有走到 ``_reflective`` /
+    ``_no_slip`` 的真实路径才会炸。这里就用真实分派路径。
+    """
+    from pycfd.solver.bc import BoundaryRegion, make_ghost_jacobian_fn, make_ghost_states_fn
+
+    n_cells = 6
+    faces, volume = chain(n_cells)
+    state = _state(n_cells, volume)
+    boundary = torch.arange(faces.n_interior, len(faces))
+    regions = (BoundaryRegion(kind="symmetry", face_index=boundary),)
+
+    states_fn = make_ghost_states_fn(regions, faces, GAMMA)
+    jac_fn = make_ghost_jacobian_fn(regions, faces, GAMMA)
+
+    def ghost_flat(qflat: torch.Tensor) -> torch.Tensor:
+        inner = Conserved(q=qflat.reshape(n_cells, 5), volume=volume)
+        return states_fn(inner).reshape(-1)
+
+    dense = torch.func.jacrev(ghost_flat)(state.q.reshape(-1))
+    got = jac_fn(state)
+
+    assert got.shape == (len(boundary), 5, 5)
+    for row, cell in enumerate(faces.owner[faces.n_interior :].tolist()):
+        want = dense[row * 5 : (row + 1) * 5, cell * 5 : (cell + 1) * 5]
+        torch.testing.assert_close(got[row], want, rtol=1e-10, atol=1e-12)
+        # 非对角块必须为零：逐面 5×5 表达成立的前提
+        off = dense[row * 5 : (row + 1) * 5].clone()
+        off[:, cell * 5 : (cell + 1) * 5] = 0.0
+        assert float(off.abs().max()) < 1e-12

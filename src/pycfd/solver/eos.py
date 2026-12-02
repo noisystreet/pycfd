@@ -130,6 +130,26 @@ class IdealGas:
         return Conserved(q=q, volume=volume)
 
 
+class PositivityChecksDisabled:
+    """``with`` 块内临时关掉正性检查。
+
+    用于 ``vmap`` / ``jacrev`` 内部：那里的 ``bool((values > 0.0).all())`` 会被
+    functorch 抓成「data-dependent control flow」而直接报错。正性在残差路径上已经
+    查过一遍，线性化再查一次没有意义 —— 它只影响报错时机，不影响数值。
+    """
+
+    _previous: bool = True
+
+    def __enter__(self) -> None:
+        global POSITIVITY_CHECKS
+        self._previous = POSITIVITY_CHECKS
+        POSITIVITY_CHECKS = False  # pyright: ignore[reportConstantRedefinition]
+
+    def __exit__(self, *_exc: object) -> None:
+        global POSITIVITY_CHECKS
+        POSITIVITY_CHECKS = self._previous  # pyright: ignore[reportConstantRedefinition]
+
+
 def _require_positive(values: torch.Tensor, name: str) -> None:
     """密度必须为正；否则速度/温度会算出 inf 或 nan 并污染整场。
 

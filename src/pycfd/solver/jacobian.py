@@ -261,18 +261,18 @@ class BoundaryGhost:
     ``None`` 表示零梯度（``q_ghost = q_owner``）。**线性化点必须用真 ghost** ——
     只调权重而 ``q_R`` 仍取 owner 拷贝，偏导还是在错误的点上算。
 
-    ``weight`` 是逐面的 ``∂q_ghost/∂q_owner`` 标量权重（``(n_boundary,)``）：
+    ``gradient`` 是逐面的 ``∂q_ghost/∂q_owner``（``(n_boundary, 5, 5)``）：
 
-    - ``1`` —— ghost 跟随 owner（``supersonic_outlet`` / 零梯度）；
-    - ``0`` —— ghost 是外部常量，与内部无关（``inlet`` 的固定来流）。
+    - ``I`` —— ghost 跟随 owner（``supersonic_outlet`` / 零梯度）；
+    - ``0`` —— ghost 是外部常量，与内部无关（``inlet`` 的固定来流）；
+    - 镜像类 —— ``wall_no_slip`` / ``symmetry`` 的可逆线性变换；
+    - ``periodic`` —— 恒为零矩阵（ghost 来自对侧单元）。
 
-    混合边界（一个算例里既有 inlet 又有 outlet）靠这个逐面权重表达，不必按 patch
-    分别调用。镜像类 ghost（``wall_no_slip`` / ``symmetry`` / ``pair``）需要的是
-    非标量的 ``(5,5)`` 雅可比，**尚未支持** —— 给它们传 ``weight=1`` 会低估耦合。
+    ``None`` 等价于逐面都是 ``I``（零梯度）。
     """
 
     states: torch.Tensor | None = None
-    weight: torch.Tensor | None = None
+    gradient: torch.Tensor | None = None
 
 
 def build(
@@ -352,12 +352,13 @@ def build(
         gamma,
         flux,
     )
-    # ∂q_ghost/∂q_owner 逐面加权：1 = 跟随 owner（零梯度），0 = 外部常量（inlet）。
-    weight = None if ghost is None else ghost.weight
-    if weight is None:
+    # ∂q_ghost/∂q_owner 逐面给出：identity = 跟随 owner（零梯度），零矩阵 = 外部常量。
+    # 混合边界（一个算例里既有 inlet 又有 outlet 又有壁面）靠这些逐面 5×5 块表达。
+    gradient = None if ghost is None else ghost.gradient
+    if gradient is None:
         boundary_owner = boundary_left + boundary_right
     else:
-        boundary_owner = boundary_left + boundary_right * weight.reshape(-1, 1, 1)
+        boundary_owner = boundary_left + boundary_right @ gradient
 
     diag = _assemble_diag(state, faces, left, right, boundary_owner)
     diag = _apply_damping(diag, state, faces, damping, gamma)
