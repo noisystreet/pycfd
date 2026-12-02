@@ -241,14 +241,48 @@ def _convective_stiffness(
     return total / state.volume
 
 
+@dataclass(frozen=True, slots=True)
+class Damping:
+    """块对角上的两项阻尼。
+
+    打包成容器只是为了不撞 ``build`` 的参数上限（6），两者语义独立：``viscous``
+    是粘性谱半径刚度，``omega`` 是对流隐式耗散。都给 ``None`` 等于不阻尼。
+    """
+
+    viscous: ViscousOperator | None = None
+    omega: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BoundaryGhost:
+    """边界面 ghost 状态，以及它对 owner 的依赖权重。
+
+    ``states`` 给定时，求偏导的线性化点就是真 ghost（``(n_boundary, 5)``）；
+    ``None`` 表示零梯度（``q_ghost = q_owner``）。**线性化点必须用真 ghost** ——
+    只调权重而 ``q_R`` 仍取 owner 拷贝，偏导还是在错误的点上算。
+
+    ``weight`` 是逐面的 ``∂q_ghost/∂q_owner`` 标量权重（``(n_boundary,)``）：
+
+    - ``1`` —— ghost 跟随 owner（``supersonic_outlet`` / 零梯度）；
+    - ``0`` —— ghost 是外部常量，与内部无关（``inlet`` 的固定来流）。
+
+    混合边界（一个算例里既有 inlet 又有 outlet）靠这个逐面权重表达，不必按 patch
+    分别调用。镜像类 ghost（``wall_no_slip`` / ``symmetry`` / ``pair``）需要的是
+    非标量的 ``(5,5)`` 雅可比，**尚未支持** —— 给它们传 ``weight=1`` 会低估耦合。
+    """
+
+    states: torch.Tensor | None = None
+    weight: torch.Tensor | None = None
+
+
 def build(
     state: Conserved,
     faces: Faces,
     *,
     gamma: float,
     flux: FluxFn = hllc_flux,
-    viscous: ViscousOperator | None = None,
-    omega: float | None = None,
+    damping: Damping | None = None,
+    ghost: BoundaryGhost | None = None,
 ) -> BlockJacobian:
     """装配块 Jacobian（一阶）。
 
@@ -264,6 +298,27 @@ def build(
         omega: 过松弛参数（Blazek 6.52/6.58 的 ``ω``，经典取值 ``1 < ω < 2``）。
             给出时把对流谱半径 ``½ω·σ_i`` 也加到块对角，提供**隐式耗散**让大 CFL 下
             对角占优。``None`` = 不开，行为与之前逐位一致。
+        ghost_states: 边界面外部状态 ``(n_boundary, 5)``，须与残差侧
+            ``face_states.ghost(conserved)`` 给出的一致。``None`` 表示零梯度
+            （``q_ghost = q_owner``）。**线性化点必须用真 ghost** —— 只改
+            ``boundary_linearization`` 而对 ``q_R`` 仍取 owner 拷贝，求出的偏导
+            是在错误的点上算的，对账照样不过。
+        boundary_linearization: 边界面 ghost 对 owner 的依赖方式，决定
+            ``∂q_ghost/∂q_owner``：
+
+            - ``"zero_gradient"``（默认）：``q_ghost = q_owner``，故
+              ``∂q_ghost/∂q_owner = I``，边界面贡献是 ``J_L + J_R``。对应
+              ``supersonic_outlet`` / 无 BC 的缺省路径。
+            - ``"fixed"``：ghost 由外部给定、与内部无关，``∂q_ghost/∂q_owner = 0``，
+              边界面贡献只剩 ``J_L``。对应 ``inlet`` / 固定来流。
+
+    注意 ``"fixed"`` 不是可有可无的精度修饰：残差侧在有 ``face_states.ghost`` 时
+    **本来就用真 ghost**（``assemble.py``），若这里仍按零梯度，LHS 与 RHS 就是两个
+    不同的 Jacobian —— modified Newton，收敛变慢而不报错。
+
+    镜像类 ghost（``wall_no_slip`` / ``symmetry`` / ``pair``）的
+    ``∂q_ghost/∂q_owner`` **非零**，需要逐面求导接口，尚未支持；
+    给这类 BC 传 ``"zero_gradient"`` 会低估而非高估耦合。
 
     Returns:
         :class:`BlockJacobian`。
@@ -286,31 +341,54 @@ def build(
     )
 
     q_owner_b = q[faces.owner[n_interior:]]
+    # 线性化点：真 ghost 参与求偏导。ghost 与 owner 相同的退化情形就是零梯度。
+    ghost_states = None if ghost is None else ghost.states
+    q_ghost_b = q_owner_b if ghost_states is None else ghost_states
     boundary_left, boundary_right = _face_blocks(
         q_owner_b,
-        q_owner_b,
+        q_ghost_b,
         faces.normal[n_interior:],
         faces.area[n_interior:],
         gamma,
         flux,
     )
-    boundary_owner = boundary_left + boundary_right
+    # ∂q_ghost/∂q_owner 逐面加权：1 = 跟随 owner（零梯度），0 = 外部常量（inlet）。
+    weight = None if ghost is None else ghost.weight
+    if weight is None:
+        boundary_owner = boundary_left + boundary_right
+    else:
+        boundary_owner = boundary_left + boundary_right * weight.reshape(-1, 1, 1)
 
     diag = _assemble_diag(state, faces, left, right, boundary_owner)
-    if viscous is not None or omega is not None:
-        # 两个阻尼项都只加对角（Blazek 6.58）：L/U 的支撑不动。注意**负号** ——
-        # 它们在 ∂R/∂U 里是阻尼项；配合 solve(jacobian_sign=-1) 的 d = -diag + I/Δτ，
-        # 最终在 d 上是正阻尼。
-        eye = torch.eye(N_VARS, dtype=diag.dtype, device=diag.device)
-        if viscous is not None:
-            viscous_scale = _viscous_stiffness(state, faces, model=viscous.model, gamma=gamma)
-            diag = diag - viscous_scale.unsqueeze(1).unsqueeze(2) * eye
-        if omega is not None:
-            if not omega > 0.0:
-                raise ValueError(f"omega 必须 > 0（经典范围 1 < ω < 2），收到 {omega!r}")
-            convective = _convective_stiffness(state, faces, gamma=gamma)
-            diag = diag - (0.5 * omega) * convective.unsqueeze(1).unsqueeze(2) * eye
+    diag = _apply_damping(diag, state, faces, damping, gamma)
     return BlockJacobian(diag=diag, left=left, right=right, boundary_owner=boundary_owner)
+
+
+def _apply_damping(
+    diag: torch.Tensor,
+    state: Conserved,
+    faces: Faces,
+    damping: Damping | None,
+    gamma: float,
+) -> torch.Tensor:
+    """把粘性刚度与对流隐式耗散加到块对角（Blazek 6.58）。
+
+    两项都**只**动对角 —— L/U 的支撑不变，这正是它们能在不扩支撑的前提下压住
+    ``I/Δτ`` 的原因。注意负号：它们在 ``∂R/∂U`` 里是阻尼项，配合
+    ``solve(jacobian_sign=-1)`` 的 ``d = -diag + I/Δτ`` 最终在 ``d`` 上成为正阻尼。
+    """
+    if damping is None or (damping.viscous is None and damping.omega is None):
+        return diag
+    eye = torch.eye(N_VARS, dtype=diag.dtype, device=diag.device)
+    if damping.viscous is not None:
+        viscous_scale = _viscous_stiffness(state, faces, model=damping.viscous.model, gamma=gamma)
+        diag = diag - viscous_scale.unsqueeze(1).unsqueeze(2) * eye
+    if damping.omega is not None:
+        if not damping.omega > 0.0:
+            raise ValueError(f"omega 必须 > 0（经典范围 1 < ω < 2），收到 {damping.omega!r}")
+        convective = _convective_stiffness(state, faces, gamma=gamma)
+        diag = diag - (0.5 * damping.omega) * convective.unsqueeze(1).unsqueeze(2) * eye
+    return diag
 
 
 def _assemble_diag(

@@ -15,8 +15,8 @@ import pytest
 import torch
 
 from pycfd.mesh.topology import Faces
-from pycfd.solver.assemble import assemble
-from pycfd.solver.jacobian import apply, build
+from pycfd.solver.assemble import FaceStates, assemble
+from pycfd.solver.jacobian import BoundaryGhost, Damping, apply, build
 from pycfd.solver.state import Conserved
 
 GAMMA = 1.4
@@ -156,7 +156,7 @@ def test_omega_increases_the_diagonal_damping() -> None:
     state = _state(n_cells, volume)
 
     plain = build(state, faces, gamma=GAMMA)
-    damped = build(state, faces, gamma=GAMMA, omega=1.5)
+    damped = build(state, faces, gamma=GAMMA, damping=Damping(omega=1.5))
 
     delta = damped.diag - plain.diag
     # 只动对角、且是负向：对角线元素全为负，非对角元素为零。
@@ -165,3 +165,107 @@ def test_omega_increases_the_diagonal_damping() -> None:
     assert bool((torch.diagonal(delta, dim1=1, dim2=2) < 0.0).all()), (
         "ω 应当让对角更负（正阻尼）；为正说明符号反了"
     )
+
+
+def test_boundary_blocks_follow_real_ghost_states() -> None:
+    """边界面必须按**真 ghost** 线性化，而不是恒为零梯度。
+
+    ``assemble(face_states=...)`` 在有 BC 时用的是真 ghost（``assemble.py`` 里
+    ``q_ghost = ghost_fn(conserved)``），而 ``build`` 原先硬编码 ``q_R = q_L = q_owner``。
+    两者一旦不同，LHS 与 RHS 就不是同一个 Jacobian —— modified Newton，收敛变慢
+    而不报错，属于最难查的那一类不一致。
+
+    这里用「固定 ghost」等价 ``inlet``：外部状态与内部无关，于是真实
+    ``∂R/∂q_owner`` 只含 ``J_L`` 一项，而零梯度假设会多算 ``J_R``。
+    """
+    n_cells = 6
+    faces, volume = chain(n_cells)
+    state = _state(n_cells, volume)
+    fixed = torch.tensor([1.0, 0.5, 0.0, 0.0, 2.5], dtype=volume.dtype).repeat(2, 1)
+    face_states = FaceStates(ghost=lambda _conserved: fixed)
+
+    jac = build(
+        state,
+        faces,
+        gamma=GAMMA,
+        ghost=BoundaryGhost(states=fixed, weight=torch.zeros(2, dtype=volume.dtype)),
+    )
+
+    def residual_flat(qflat: torch.Tensor) -> torch.Tensor:
+        inner = Conserved(q=qflat.reshape(n_cells, 5), volume=volume)
+        return assemble(inner, faces, gamma=GAMMA, face_states=face_states).dudt.reshape(-1)
+
+    dense = torch.func.jacrev(residual_flat)(state.q.reshape(-1))
+
+    torch.manual_seed(13)
+    for _ in range(3):
+        delta = torch.randn(n_cells, 5, dtype=volume.dtype)
+        got = apply(jac, delta, faces, volume).reshape(-1)
+        want = dense @ delta.reshape(-1)
+        torch.testing.assert_close(got, want, rtol=1e-8, atol=1e-12)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="已知缺口：镜像 ghost 的 ∂q_ghost/∂q_owner 非零，需要逐面求导接口；"
+    "当前 build 只支持 zero_gradient / fixed。这条钉住缺口，修好后会自动变红。",
+)
+def test_boundary_blocks_follow_mirrored_ghost_states() -> None:
+    """镜像 ghost（``wall_no_slip`` / ``symmetry``）同样要进线性化。
+
+    与 ``test_boundary_blocks_follow_real_ghost_states`` 互补：固定 ghost 只需
+    ``∂q_ghost/∂q_owner = 0``，而镜像 ghost 的 ``∂q_ghost/∂q_owner`` **非零**，
+    要真的把链式项 ``J_R · ∂q_ghost/∂q_owner`` 带上。
+    """
+    n_cells = 6
+    faces, volume = chain(n_cells)
+    state = _state(n_cells, volume)
+    gamma = GAMMA
+    owner_b = faces.owner[faces.n_interior :]
+
+    def mirrored(conserved: Conserved) -> torch.Tensor:
+        """法向速度取反、密度与压力拷贝 —— ``symmetry`` 的最小形式。"""
+        s = _state_like(conserved.q[owner_b], gamma)
+        rho, vel, p = s
+        flipped = (
+            vel
+            - 2.0
+            * (vel * faces.normal[faces.n_interior :]).sum(dim=-1, keepdim=True)
+            * faces.normal[faces.n_interior :]
+        )
+        return _pack_conserved(rho, flipped, p, gamma)
+
+    face_states = FaceStates(ghost=mirrored)
+    # 故意走默认 zero_gradient：这条就是钉住「镜像 ghost 未支持」的缺口。
+    jac = build(state, faces, gamma=gamma)
+
+    def residual_flat(qflat: torch.Tensor) -> torch.Tensor:
+        inner = Conserved(q=qflat.reshape(n_cells, 5), volume=volume)
+        return assemble(inner, faces, gamma=gamma, face_states=face_states).dudt.reshape(-1)
+
+    dense = torch.func.jacrev(residual_flat)(state.q.reshape(-1))
+
+    torch.manual_seed(17)
+    for _ in range(3):
+        delta = torch.randn(n_cells, 5, dtype=volume.dtype)
+        got = apply(jac, delta, faces, volume).reshape(-1)
+        want = dense @ delta.reshape(-1)
+        torch.testing.assert_close(got, want, rtol=1e-8, atol=1e-12)
+
+
+def _state_like(q: torch.Tensor, gamma: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """守恒量 → ``(rho, vel(3), p)``。测试里用，避免依赖 solver 内部命名。"""
+    rho = q[:, 0]
+    vel = q[:, 1:4] / rho.unsqueeze(1)
+    energy = q[:, 4]
+    p = (gamma - 1.0) * (energy - 0.5 * rho * (vel * vel).sum(dim=1))
+    return rho, vel, p
+
+
+def _pack_conserved(
+    rho: torch.Tensor, vel: torch.Tensor, p: torch.Tensor, gamma: float
+) -> torch.Tensor:
+    """``(rho, vel, p)`` → 守恒量。"""
+    kinetic = 0.5 * rho * (vel * vel).sum(dim=1)
+    energy = p / (gamma - 1.0) + kinetic
+    return torch.cat([rho.unsqueeze(1), rho.unsqueeze(1) * vel, energy.unsqueeze(1)], dim=1)

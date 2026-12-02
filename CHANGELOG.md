@@ -7,6 +7,40 @@
 
 ## [Unreleased]
 
+### Fixed（边界面 Jacobian 按**真 ghost** 线性化）
+
+`jacobian.build` 原先对所有边界面硬编码 `q_L = q_R = q_owner`（零梯度），而
+`assemble` 在有 `face_states.ghost` 时**用的是真 ghost**。两者不是同一个线性化点，
+于是 LHS 与 RHS 是两个不同的 Jacobian —— modified Newton，**收敛变慢而不报错**。
+
+定量对账（6 单元链，`apply(jac, δ)` vs 真实残差的 `jacrev`）：
+
+| ghost | 相对误差 |
+|---|---|
+| 零梯度（旧测试默认） | `2.854e-16` |
+| 固定 ghost（等价 `inlet`） | `1.819e-01` |
+
+为什么 CI 没拦住：`test_jacobian.py` 的验收断言调用的是
+`assemble(inner, faces, gamma=GAMMA)`（**不传** `face_states`），两侧都走零梯度，
+所以永远相等。
+
+本次改动：
+
+- `build(...)` 新增 `ghost_states`（边界面外部状态）与 `boundary_linearization`
+  （`"zero_gradient"` 默认 / `"fixed"`）。`"fixed"` 时 `∂q_ghost/∂q_owner = 0`，
+  边界面贡献只剩 `J_L`。注意**线性化点**也要用真 ghost —— 只改链式项而 `q_R` 仍取
+  owner 拷贝，求出的偏导仍在错误的点上算。
+- 默认 `"zero_gradient"` 保持行为逐位不变（原有 6 条测试全绿）。
+- 新增 `test_boundary_blocks_follow_real_ghost_states`（转绿）。
+- 新增 `test_boundary_blocks_follow_mirrored_ghost_states` 并标 `xfail(strict=True)`
+  —— 镜像 ghost（`wall_no_slip` / `symmetry` / `pair`）的 `∂q_ghost/∂q_owner`
+  **非零**，需要逐面求导接口（`ghost_fn` 是整块的，直接 `jacrev` 会得到
+  `(n_bnd·5, n_cells·5)` 稠密矩阵，399k 单元不可行）。这条钉住缺口，修好后会自动变红。
+
+**未接线**：`cli.py` 尚未把 `make_ghost_states_fn` 的产物传给 `build`，所以算例运行
+仍走零梯度。接线需要按 BC 类型给每条边界面分组（`inlet` → fixed，其余 → 待定），
+是下一步。
+
 ### Added（隐式推进的两处稳定化：`omega` 隐式耗散 + Δτ 不再计粘性）
 
 平板细网格上隐式 CFL 一直卡在 ~2（`cfl=5` 在前缘单元负压中止）。读 Blazek
