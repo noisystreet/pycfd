@@ -65,6 +65,8 @@ def _decay(
         scheme=scheme,
         viscous=_viscous(_RE) if viscous else None,
         omega=omega,
+        # 量的是固定 CFL 下的收敛步数，关掉爬坡（默认 0.01→10/1000 会让对比失真）。
+        cfl_ramp_steps=0,
     )
     final, report = integrate(
         conserved, mesh.faces, options, mesh=mesh, boundary_regions=_shear_regions(mesh)

@@ -78,6 +78,9 @@ _TIME_KEYS = frozenset(
         "local_stepping",
         "omega",
         "jacobian_every",
+        "cfl_ramp_start",
+        "cfl_ramp_end",
+        "cfl_ramp_steps",
     }
 )
 _NUMERICS_KEYS = frozenset({"flux", "reconstruction", "limiter", "gradient", "compile"})
@@ -574,6 +577,24 @@ def _parse_time(raw: dict[str, Any], source: Path) -> TimeConfig:
     if jacobian_every is not None and jacobian_every <= 0:
         _fail(source, where, f"jacobian_every 必须 > 0，收到 {jacobian_every}")
 
+    # CFL 爬坡（仅隐式伪时间）。默认 0.01 → 10 / 1000 步；cfl_ramp_steps = 0 关闭。
+    ramp_start = _positive(
+        _get_float(raw, "cfl_ramp_start", where, source, 0.01), "cfl_ramp_start", where, source
+    )
+    ramp_end = _positive(
+        _get_float(raw, "cfl_ramp_end", where, source, 10.0), "cfl_ramp_end", where, source
+    )
+    ramp_steps = _get_int(raw, "cfl_ramp_steps", where, source, 1000)
+    if ramp_steps < 0:
+        _fail(source, where, f"cfl_ramp_steps 必须 >= 0，收到 {ramp_steps}")
+    if ramp_end < ramp_start:
+        _fail(
+            source,
+            where,
+            f"cfl_ramp_end ({ramp_end}) 不该小于 cfl_ramp_start ({ramp_start})；"
+            "要固定 CFL 请设 cfl_ramp_steps = 0",
+        )
+
     return TimeConfig(
         scheme=scheme,
         cfl=cfl,
@@ -586,6 +607,9 @@ def _parse_time(raw: dict[str, Any], source: Path) -> TimeConfig:
         local_stepping=_get_bool(raw, "local_stepping", where, source, False),
         omega=omega,
         jacobian_every=jacobian_every if jacobian_every is not None else 1,
+        cfl_ramp_start=ramp_start,
+        cfl_ramp_end=ramp_end,
+        cfl_ramp_steps=ramp_steps,
     )
 
 

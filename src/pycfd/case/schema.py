@@ -165,6 +165,12 @@ class TimeConfig:
     #:
     #: 1 = 每步重建（最稳、最慢）；20 实测精度不降而墙钟降 3.3%。显式格式不用它。
     jacobian_every: int = 1
+    #: CFL 爬坡（**仅隐式伪时间**）：从 ``cfl_ramp_start`` 几何增长到 ``cfl_ramp_end``，
+    #: 用 ``cfl_ramp_steps`` 步走完，之后固定在上限。默认 ``0.01 → 10`` / 1000 步。
+    #: ``cfl_ramp_steps <= 0`` 关闭，退回 :attr:`cfl` 定值。
+    cfl_ramp_start: float = 0.01
+    cfl_ramp_end: float = 10.0
+    cfl_ramp_steps: int = 1000
 
     def __post_init__(self) -> None:
         if self.t_end is None and self.max_steps is None:
@@ -173,6 +179,12 @@ class TimeConfig:
             raise ValueError(f"omega 必须在 [1, 2) 内，收到 {self.omega}")
         if self.jacobian_every <= 0:
             raise ValueError(f"jacobian_every 必须 > 0，收到 {self.jacobian_every}")
+        if self.cfl_ramp_start <= 0.0 or self.cfl_ramp_end <= 0.0:
+            raise ValueError(
+                f"cfl_ramp 的起止值必须 > 0，收到 {self.cfl_ramp_start} → {self.cfl_ramp_end}"
+            )
+        if self.cfl_ramp_steps < 0:
+            raise ValueError(f"cfl_ramp_steps 必须 >= 0，收到 {self.cfl_ramp_steps}")
 
 
 @dataclass(frozen=True, slots=True)

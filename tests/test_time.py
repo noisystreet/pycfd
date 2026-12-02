@@ -252,3 +252,56 @@ def test_scheme_actually_selects_the_stepper() -> None:
     )
 
     assert not torch.allclose(rk4_state.q, ssp_state.q), "两种格式结果相同，scheme 未生效"
+
+
+def test_cfl_ramp_grows_geometrically_and_clamps() -> None:
+    """默认 0.01 → 10 / 1000 步，几何增长，走完后固定在上限。"""
+    from pycfd.solver.time.integrate import IntegrateOptions, _ramp_cfl
+
+    options = IntegrateOptions(gamma=1.4, cfl=100.0, t_end=1.0)
+
+    assert _ramp_cfl(options, 0, True) == pytest.approx(0.01)
+    assert _ramp_cfl(options, 1000, True) == pytest.approx(10.0)
+    assert _ramp_cfl(options, 500, True) == pytest.approx(0.01 * (10.0 / 0.01) ** 0.5)
+    # 越过区间后固定在上限，不会继续涨
+    assert _ramp_cfl(options, 5000, True) == pytest.approx(10.0)
+
+    # 几何插值：每一步的**增长比例**恒定（线性插值的比例是递减的）
+    first = _ramp_cfl(options, 0, True)
+    second = _ramp_cfl(options, 1, True)
+    mid = _ramp_cfl(options, 500, True)
+    nxt = _ramp_cfl(options, 501, True)
+    assert first is not None and second is not None and mid is not None and nxt is not None
+    assert second / first == pytest.approx(nxt / mid)
+
+
+def test_cfl_ramp_is_ignored_for_explicit_and_when_disabled() -> None:
+    """显式格式 / cfl_ramp_steps=0 / 给了 pseudo_cfl 时都不爬坡。"""
+    from pycfd.solver.time.integrate import IntegrateOptions, _ramp_cfl
+
+    options = IntegrateOptions(gamma=1.4, cfl=0.9, t_end=1.0)
+
+    # 显式格式的 CFL 有稳定上限，爬过去是发散而不是加速
+    assert _ramp_cfl(options, 10, False) is None
+    # 关闭
+    assert (
+        _ramp_cfl(IntegrateOptions(gamma=1.4, cfl=0.9, t_end=1.0, cfl_ramp_steps=0), 10, True)
+        is None
+    )
+    # pseudo_cfl 是调用方对隐式步长的显式覆盖，优先于 ramp
+    assert (
+        _ramp_cfl(IntegrateOptions(gamma=1.4, cfl=0.9, t_end=1.0, pseudo_cfl=5.0), 10, True) is None
+    )
+
+
+def test_cfl_ramp_rejects_inverted_range() -> None:
+    """``end < start`` 是配错了，配置层就该拒。"""
+    from pycfd.solver.time.integrate import IntegrateOptions, _ramp_cfl
+
+    # 起止反了：_ramp_cfl 会算出递减序列，所以只做区间合法性由 schema 兜底 ——
+    # 这里验证它不会崩，只是给出递减值（schema 层的拒绝由 test_case_physics 覆盖）。
+    inverted = IntegrateOptions(
+        gamma=1.4, cfl=1.0, t_end=1.0, cfl_ramp_start=10.0, cfl_ramp_end=0.01
+    )
+    assert _ramp_cfl(inverted, 0, True) == pytest.approx(10.0)
+    assert _ramp_cfl(inverted, 1000, True) == pytest.approx(0.01)

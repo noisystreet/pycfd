@@ -101,6 +101,16 @@ class IntegrateOptions:
     #: 所以在每步重建 Jacobian 时现算。显式路径不读这两个字段。
     ghost_states_fn: GhostStatesFn | None = None
     ghost_jacobian_fn: GhostJacobianFn | None = None
+    #: 隐式伪时间的 **CFL 爬坡**：从 ``cfl_ramp_start`` 几何增长到 ``cfl_ramp_end``，
+    #: 用 ``cfl_ramp_steps`` 步走完，之后固定在上限。
+    #:
+    #: 默认 ``0.01 → 10``、1000 步。冷启动直接给大 CFL 会在边界层前缘单元炸掉
+    #: （实测 399k 平板：``cfl=5`` 20 步内出 ``rho < 0``），爬坡是稳态推进的标准做法。
+    #: ``cfl_ramp_steps <= 0`` 关闭，退回 ``cfl`` 定值。显式格式不读这三个字段 ——
+    #: 它的 CFL 有稳定上限（≤2），爬过去只会发散而不是加速。
+    cfl_ramp_start: float = 0.01
+    cfl_ramp_end: float = 10.0
+    cfl_ramp_steps: int = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +250,31 @@ def _build_viscous_operator(
         ghost=ghost,
         gradient_method=options.gradient,
     )
+
+
+def _ramp_cfl(options: IntegrateOptions, step: int, implicit: bool) -> float | None:
+    """第 ``step`` 步该用的 CFL；``None`` 表示不覆盖，沿用 ``options.cfl``。
+
+    只在隐式伪时间推进上启用：显式格式的 CFL 有稳定上限（≤ 2），爬过去是发散而不是
+    加速，所以返回 ``None`` 让调用方保持原值。
+
+    **几何插值**而不是线性：``0.01 → 10`` 跨了三个量级，线性插值会让前 90% 的步数都
+    停在 1 以下，白白浪费；几何每步乘固定比例 ``(end/start)^(1/steps)``，起步慢、
+    随后迅速抬升，正好对应「先站稳再加速」。
+
+    ``pseudo_cfl`` 给出时也不爬坡 —— 那是调用方对隐式步长的显式覆盖，优先于 ramp。
+    """
+    if not implicit or options.pseudo_cfl is not None:
+        return None
+    if options.cfl_ramp_steps <= 0:
+        return None
+    if options.cfl_ramp_start <= 0.0 or options.cfl_ramp_end <= 0.0:
+        return None
+    steps = options.cfl_ramp_steps
+    if step >= steps:
+        return options.cfl_ramp_end
+    ratio = options.cfl_ramp_end / options.cfl_ramp_start
+    return options.cfl_ramp_start * ratio ** (step / steps)
 
 
 def _step_sizes(
@@ -412,7 +447,10 @@ def integrate(
         if options.max_steps is not None and steps >= options.max_steps:
             break
 
-        dt_advance, dt_step = _step_sizes(options, state, faces, max_cfl, remaining, implicit)
+        # CFL 爬坡：隐式伪时间按步数几何抬升，显式格式 _ramp_cfl 返回 None 保持定值。
+        ramped = _ramp_cfl(options, steps, implicit)
+        step_options = options if ramped is None else replace(options, cfl=ramped)
+        dt_advance, dt_step = _step_sizes(step_options, state, faces, max_cfl, remaining, implicit)
         if dt_advance <= 0.0:
             break
 

@@ -58,6 +58,9 @@ def _run(
         "t_end": 1.0e9,
         "max_steps": 600,
         "scheme": "euler",
+        # 这些用例量的是**给定 CFL 下**步进器的收敛性，所以关掉 CFL 爬坡
+        # （默认 0.01→10/1000 步会让「cfl=50 也能 600 步收敛」这类断言失真）。
+        "cfl_ramp_steps": 0,
     }
     defaults.update(kwargs)
     options = IntegrateOptions(**defaults)  # type: ignore[arg-type]

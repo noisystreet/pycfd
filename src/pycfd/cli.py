@@ -383,15 +383,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         flux=case.numerics.flux,
         # 粘性模型同时决定残差里的粘性通量与显式扩散的步长上限；两者由 integrate 一并接管。
         viscous=build_viscous_model(case),
-        # 局部时间步长：**必须在这里传递**。此前 case/parse 解析并校验了它、
-        # IntegrateOptions 也有该字段，但这一行缺失使 TOML 里的
-        # ``local_stepping = true`` 被静默忽略（跑出来是全局步长），
-        # 而所有测试都在 integrate 层直接构造 options，所以全绿也拦不住。
+        # 局部时间步长：漏传会让 TOML 的 local_stepping 被静默忽略（跑成全局步长），
+        # 而测试都在 integrate 层构造 options，全绿也拦不住。
         local_stepping=case.time.local_stepping,
-        # 隐式（scheme = "euler"）的两个旋钮。同 local_stepping 一样：解析了、容器也有，
-        # 漏这一行 TOML 就被静默忽略 —— 而测试都在 integrate 层直接构造 options。
+        # 隐式（scheme = "euler"）的旋钮；同上，漏传即静默忽略。
         omega=case.time.omega,
         jacobian_every=case.time.jacobian_every,
+        cfl_ramp_start=case.time.cfl_ramp_start,
+        cfl_ramp_end=case.time.cfl_ramp_end,
+        cfl_ramp_steps=case.time.cfl_ramp_steps,
     )
     # 格式与网格类型不匹配时**在推进前**报错：跑完几千步才发现写不出场太浪费。
     _resolve_output_format(case, mesh)
