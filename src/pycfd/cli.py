@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,8 +23,13 @@ from pycfd.mesh.unstructured import UnstructuredMesh
 
 if TYPE_CHECKING:
     from pycfd.case.schema import Case
+    from pycfd.postprocess.residual import ResidualLog
     from pycfd.solver.state import Conserved
     from pycfd.solver.time.integrate import IntegrationReport, StepCallback
+
+    #: 残差画图函数（``postprocess.plot_residual``）；单独起名是为了在
+    #: ``_plot_quietly`` 里当参数传，避免每步重复 import。
+    PlotFn = Callable[..., Path]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -135,21 +140,35 @@ class _Frame:
 
 
 def _make_step_callback(
-    case: Case, mesh: UnstructuredMesh, every: int, frames: list[_Frame]
+    case: Case,
+    mesh: UnstructuredMesh | None,
+    every: int | None,
+    frames: list[_Frame],
+    log: ResidualLog | None,
+    plot_every: int,
 ) -> StepCallback:
-    """构造「每 N 步写一个 ``.vtu``」的回调，并把写出的帧记入 ``frames``。
+    """构造每步的输出回调：残差增量写盘 + 周期性出图 + 每 N 步写 ``.vtu``。
 
     写盘逻辑只能由 cli 注入 —— ``solver/`` 不认识 `postprocess/`（AGENTS §2.1），
     ``integrate`` 只提供 ``on_step`` 这个挂载点。
+
+    Args:
+        every: 每多少步落一帧流场；``None`` 表示不落帧（只记残差）。
+        plot_every: 每多少步刷新一次残差图。与 ``every`` 分开是因为没有逐帧输出时
+            仍然要能看到残差曲线。
     """
-    from pycfd.postprocess import FieldSelection, write_vtu
+    from pycfd.postprocess import FieldSelection, plot_residual, write_vtu
     from pycfd.solver.eos import IdealGas
 
     eos = IdealGas(gamma=case.physics.gamma)
     selection = FieldSelection(names=case.output.fields, gamma=case.physics.gamma)
 
-    def dump(step: int, t: float, state: Conserved, _residual_rms: float) -> None:
-        if step % every:
+    def dump(step: int, t: float, state: Conserved, residual_rms: float) -> None:
+        if log is not None:
+            log.append(step, t, residual_rms)
+            if step % plot_every == 0:
+                _plot_quietly(case, log, plot_residual)
+        if every is None or mesh is None or step % every:
             return
         path = write_vtu(
             case.output.dir / f"{case.name}_{step:06d}.vtu",
@@ -161,6 +180,34 @@ def _make_step_callback(
         frames.append(_Frame(step=step, time=t, path=path))
 
     return dump
+
+
+def _plot_quietly(case: Case, log: ResidualLog, plot: PlotFn) -> None:
+    """刷新残差图；**失败不许中断推进**。
+
+    matplotlib 是可选依赖，缺了算例也该继续算 —— 不能因为画不出图就把几十分钟的
+    推进扔掉。第一次失败时警告一次，之后静默（避免每 500 步刷一屏）。
+    """
+    if getattr(_plot_quietly, "_warned", False):
+        return
+    try:
+        plot(case.output.dir / "residual.png", log.steps, title=case.name)
+    except Exception as exc:
+        _plot_quietly._warned = True  # type: ignore[attr-defined]
+        print(f"警告        残差图未生成（{type(exc).__name__}: {exc}），算例继续")
+
+
+def _finish_residual_log(case: Case, log: ResidualLog) -> None:
+    """收尾残差日志并把产出路径报给用户。
+
+    CSV 是**每步增量写**的，所以这里只关闭句柄 —— 再拿 ``report.history`` 回灌一遍
+    等于把运行期间已经写好的文件整个重写，既浪费又可能因中途被 kill 而丢掉已有内容。
+    """
+    csv_path = log.close()
+    print(f"残差曲线    {csv_path}（{len(log.steps)} 步，增量写）")
+    png = case.output.dir / "residual.png"
+    if png.exists():
+        print(f"残差图片    {png}")
 
 
 def _with_progress(on_step: StepCallback | None, max_steps: int | None) -> StepCallback | None:
@@ -253,27 +300,35 @@ def _resolve_every(case: Case) -> int | None:
 
 def _prepare_frame_output(
     case: Case, mesh: StructuredMesh | UnstructuredMesh
-) -> tuple[StepCallback | None, list[_Frame]]:
-    """按「每 N 步输出一帧」的配置准备回调与帧列表。
+) -> tuple[StepCallback, list[_Frame], ResidualLog | None]:
+    """准备每步输出：残差日志（始终）+ 逐帧流场（按配置）。
 
     把这段从 ``_cmd_run`` 里抽出来，一是让主流程保持「解析 → 构建 → 推进 → 写出」的
     可读长度，二是让这条与网格类型耦合的报错逻辑只有一个出口。
 
+    Returns:
+        ``(回调, 帧列表, 残差日志)``。日志在没配 ``residual_csv`` 时是 ``None``。
+
     Raises:
         CaseError: 配了逐帧输出但网格是结构化的（逐帧 ``.vts`` 未实现）。
     """
+    from pycfd.postprocess import ResidualLog
+
     every = _resolve_every(case)
     frames: list[_Frame] = []
-    if every is None:
-        return None, frames
-    if not isinstance(mesh, UnstructuredMesh):
+    log = ResidualLog(case.output.dir / "residual.csv") if case.output.residual_csv else None
+    if every is not None and not isinstance(mesh, UnstructuredMesh):
         raise CaseError(
             f"{case.source}: 每 {every} 步输出一帧（[output] every 或 "
             "[time] output_interval）但网格是结构化的："
             "逐帧 .vts 输出尚未实现（见 docs/CASE_FORMAT.md §10）。"
             "去掉该键只用末态 .vts，或改用非结构网格"
         )
-    return _make_step_callback(case, mesh, every, frames), frames
+    # 没有逐帧输出时也要能看残差趋势，于是另给一个画图间隔：按总步数分 10 档。
+    plot_every = every if every is not None else max(1, (case.time.max_steps or 1000) // 10)
+    frames_mesh = mesh if isinstance(mesh, UnstructuredMesh) else None
+    callback = _make_step_callback(case, frames_mesh, every, frames, log, plot_every)
+    return callback, frames, log
 
 
 def _write_outputs(
@@ -350,7 +405,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     from pycfd.core.runtime import Runtime
     from pycfd.mesh.structured import StructuredMesh
-    from pycfd.postprocess import write_residual_csv
     from pycfd.solver.time.integrate import IntegrateOptions, integrate
 
     case = load_case(args.case)
@@ -378,15 +432,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         reconstruction=case.numerics.reconstruction,
         limiter=case.numerics.limiter,
         gradient=case.numerics.gradient,
-        # 无粘通量：必须在**这里**接线。与 local_stepping 同一类坑 —— 配置解析了、
-        # 容器声明了、文档写了，但构造 options 时漏传，于是 TOML 里的 flux 被静默忽略。
+        # 以下每个字段都必须**在这里**接线：解析了、容器有、但漏传即静默忽略，
+        # 而测试都在 integrate 层直接构造 options，全绿也拦不住。详见 CHANGELOG。
         flux=case.numerics.flux,
-        # 粘性模型同时决定残差里的粘性通量与显式扩散的步长上限；两者由 integrate 一并接管。
+        # 粘性模型同时决定残差里的粘性通量与显式扩散的步长上限。
         viscous=build_viscous_model(case),
-        # 局部时间步长：漏传会让 TOML 的 local_stepping 被静默忽略（跑成全局步长），
-        # 而测试都在 integrate 层构造 options，全绿也拦不住。
         local_stepping=case.time.local_stepping,
-        # 隐式（scheme = "euler"）的旋钮；同上，漏传即静默忽略。
         omega=case.time.omega,
         jacobian_every=case.time.jacobian_every,
         cfl_ramp_start=case.time.cfl_ramp_start,
@@ -396,8 +447,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # 格式与网格类型不匹配时**在推进前**报错：跑完几千步才发现写不出场太浪费。
     _resolve_output_format(case, mesh)
 
-    # 每 N 步输出一次场快照（写盘逻辑由 _make_step_callback 注入）。
-    on_step, frames = _prepare_frame_output(case, mesh)
+    # 每 N 步输出一次场快照 + 残差日志（写盘逻辑由 _make_step_callback 注入）。
+    on_step, frames, residual_log = _prepare_frame_output(case, mesh)
     on_step = _with_progress(on_step, max_steps)
 
     final, report = integrate(
@@ -428,9 +479,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print(f"收敛判据    {reached} residual_tol={case.time.residual_tol:g}")
     print(f"场          {field_line}")
 
-    if case.output.residual_csv:
-        csv_path = write_residual_csv(case.output.dir / "residual.csv", report.history)
-        print(f"残差曲线    {csv_path}")
+    if residual_log is not None:
+        _finish_residual_log(case, residual_log)
     return 0
 
 

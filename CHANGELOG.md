@@ -7,6 +7,28 @@
 
 ## [Unreleased]
 
+### Added（残差增量写盘 + 周期性出图）
+
+`write_residual_csv` 是「跑完一次写」的：6000 步要跑十几分钟，**这十几分钟里输出
+目录是空的**，`tail -f` 看不到任何东西，只能在结束时才知道趋势。新增：
+
+- `postprocess.ResidualLog`：每写一行就 `flush`，运行中 `tail -f residual.csv`
+  立刻能看见趋势。结束时不再拿 `report.history` 回灌重写 —— 那样会把已有内容整个
+  重写，中途被 kill 反而丢数据。
+- `postprocess.plot_residual`：半对数残差曲线，强制 `Agg` 后端（无显示环境可用）。
+  matplotlib 走函数内 import + `MissingOptionalDependency`（AGENTS §2.5）。
+- **横轴用 `step` 而不是伪时间 `t`**：`local_stepping` 下 `t` 按最慢单元推进，既不是
+  物理时间，也和「每 N 步一帧」对不上。`_with_progress` 的 docstring 早就写了这条，
+  图里却用错了 —— 已改。
+- 画图失败**只警告一次、不中断推进**：不能因为没装 matplotlib 就把几十分钟的算例
+  扔掉。
+
+接线：`[output] every = N` 时每 N 步刷新一次图；没有逐帧输出时按 `max_steps // 10`
+分档（`plot_every` 与 `every` 分开，正是为了这种情况）。
+
+实测 plate_m3（399k 单元、6000 步）：12 帧 vtu + 6000 行 CSV（增量）+ 每 500 步
+刷新一次的 PNG。
+
 ### Added（隐式伪时间的 CFL 爬坡）
 
 `[time]` 新增三个字段，默认 `0.01 → 10`、1000 步：
