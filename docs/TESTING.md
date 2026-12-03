@@ -52,10 +52,15 @@ tests/
 **现状与上图不同**：测试目前是**平铺**的 —— `sod_exact.py` 加 41 个 `test_*.py` 直接在
 `tests/` 下，`conftest.py` 与 `unit/` / `numeric/` / `solver/` / `backend/` 分层都尚未落地。
 
-`tests/data/` 已存在，放**被测试直接读取的输入夹具**（现有 `sod.toml`，被
-`test_sod_e2e.py` 与 `test_gradient.py` 使用）。夹具放这里而不是 `cases/`：夹具跟随测试走，
-`cases/` 只留人工算例，删改测试时不会有人去 `cases/` 里找它。注意 `[output].dir` 相对
-**算例文件所在目录**解析（CASE_FORMAT §4.2），所以夹具里写的是 `../../output/sod`。
+`tests/data/` 放**被测试直接读取的输入夹具**：现有 `sod.toml`（被 `test_sod_e2e.py` 与
+`test_gradient.py` 使用）与 `couette_decay.toml`（被 `test_fixture_cases.py` 使用）。
+仓库里**没有** `cases/` 目录 —— 算例输入一律放这里，随测试一起走。
+
+注意 `[output].dir` 相对**算例文件所在目录**解析（CASE_FORMAT §4.2），所以夹具里写的是
+`../../output/...`：产物落仓库根，不会往 `tests/` 里写。
+
+**下文示例里的 case 文件名是规划占位**（`diffusion1d` / `closed_box` / `channel2d` 等当前
+没有对应文件），它们只说明测试该怎么写，不代表这些夹具已经存在。
 
 **pytest 标记**（在 `pyproject.toml` 注册）：
 
@@ -89,7 +94,7 @@ def test_scalar_diffusion_second_order(n, tmp_path):
     errors = {}
 
     for nx in [50, 100, 200, 400]:
-        case = load_case("cases/diffusion1d.toml")
+        case = load_case("tests/data/diffusion1d.toml")
         case = case.with_mesh(nx=nx)
         result = run(case, runtime=Runtime(torch.float64, torch.device("cpu")))
 
@@ -121,7 +126,7 @@ def test_scalar_diffusion_second_order(n, tmp_path):
 # tests/numeric/test_conservation.py
 def test_closed_domain_conserves_mass():
     """封闭方形域，全壁面，推进 200 步，总质量相对漂移 < 1e-12（f64）。"""
-    case = load_case("cases/closed_box.toml")     # 四壁 wall，初场非均匀
+    case = load_case("tests/data/closed_box.toml")     # 四壁 wall，初场非均匀
     result = run(case, runtime=Runtime(torch.float64, torch.device("cpu")))
 
     mass_0 = (result.conserved.q[:, 0] * result.conserved.volume).sum()
@@ -270,7 +275,7 @@ just ci              # 同 check 但**不跑 fmt**（只读，CI 调用这个）
 
 ## 11. 性能测试（M4）
 
-- 基线场景：`cases/channel2d.toml`，固定 `max_steps=500`，记录 wall time 与每步 ms。
+- 基线场景：`tests/data/channel2d.toml`，固定 `max_steps=500`，记录 wall time 与每步 ms。
 - 记录维度：`device`、`dtype`、`n_cells`、`n_faces`、torch 版本。
 - 回归门槛：主干相对基线 **> 1.3× 变慢** 即失败。
 - **禁止**只报「变快了」；必须附上述维度，否则结论不成立（AGENTS.md §7）。

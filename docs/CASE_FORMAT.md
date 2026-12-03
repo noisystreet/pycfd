@@ -468,10 +468,10 @@ Green–Gauss（正交网格上 GG 已经精确，不受影响）。
 ### 12.1 `tests/data/sod.toml` —— 1D 激波管（测试夹具）
 
 > **位置**：该文件实际位于 `tests/data/`，是 `tests/test_sod_e2e.py` 与
-> `tests/test_gradient.py` 的**测试夹具**，改动会直接影响 CI。`cases/` 只放人工算例。
-> 由于 `[output].dir` 相对算例文件所在目录解析（§4.2），文件里的 `dir` 写作
-> `../../output/sod`（指回仓库根的 `output/`）。下面按「放在 `cases/` 时」的写法给出，
-> 便于直接复制成新算例；权威内容以文件本身为准。
+> `tests/test_gradient.py` 的**测试夹具**，改动会直接影响 CI。仓库里没有 `cases/` 目录：
+> 算例输入一律与测试放在一起。由于 `[output].dir` 相对算例文件所在目录解析（§4.2），
+> 文件里的 `dir` 写作 `../../output/sod`（指回仓库根的 `output/`）。下面的内嵌示例按
+> 「文件放在仓库根附近」的写法给出，便于复制成新夹具；权威内容以文件本身为准。
 
 ```toml
 schema_version = 1
@@ -533,7 +533,7 @@ format = "vts"
 fields = ["rho", "u", "p", "Mach"]
 ```
 
-### 12.2 `cases/channel2d.toml` —— 2D 结构化（M2）
+### 12.2 2D 结构化通道（M2 示例，文件尚未提供）
 
 ```toml
 schema_version = 1

@@ -7,6 +7,27 @@
 
 ## [Unreleased]
 
+### Removed（删除 `cases/` 目录）
+
+仓库不再有 `cases/`：它的两个 toml 在前两个提交里已经分别删除（`plate_m3.toml`）与移入
+`tests/data/`（`couette_decay.toml`），删目录时剩下的只是**未跟踪**的运行产物
+（`cases/output/plate_m3/`，104 MB，12 帧 VTU + `residual.csv`），随目录一并删除。
+
+删的理由：`cases/` 从来没当过「给人复制的模板库」——两个文件一个 CI 跑不了、一个是被测试
+直接驱动的夹具。留着它只会让「算例放哪」有两个答案。
+
+**git 层面这条没有文件变更**（`git ls-files cases` 早已为 0），提交内容是随之修正的文档 ——
+它们都指向了已不存在的路径：
+
+- `README.md`：目录树去掉 `cases/`，`tests/` 注明夹具在 `tests/data/`；`pycfd run` 示例
+  改指 `tests/data/`（原来那条 `cases/couette_decay.toml` 已失效）。
+- `docs/TESTING.md` §2：写明仓库没有 `cases/`、算例输入一律放 `tests/data/`；并声明
+  「下文示例里的 case 文件名是规划占位」（`diffusion1d` / `closed_box` / `channel2d`
+  从来没有对应文件）。三处示例路径改指 `tests/data/`。
+- `docs/CASE_FORMAT.md`：§12.1 的位置说明、§12.2 标题
+  （`cases/channel2d.toml` →「2D 结构化通道（M2 示例，文件尚未提供）」）。
+- `tests/data/sod.toml` 的头注释不再引用 `cases/`。
+
 ### Changed（`cases/` 清空：删 `plate_m3.toml`，`couette_decay.toml` 移入 `tests/data/` 并补门禁）
 
 `cases/` 里剩下的两个文件都不是「给人复制的模板」：

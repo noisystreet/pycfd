@@ -8,7 +8,7 @@
 `mesh/` 的容器与几何度量、七条几何自检、CGNS 读取（HDF5 与 ADF、结构化与非结构、混合单元）。
 
 未实现：`solver/`、`case/`、`postprocess/` 全部，以及 `cli.py` 的 `run` / `check-mesh` 子命令；
-`cases/`、`testdata/`、`benches/` 三个目录尚未创建。
+`testdata/`、`benches/` 两个目录尚未创建。
 
 逐模块状态见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7，演进顺序见 §8。
 **当前还不能运行任何算例** —— `pycfd` 只支持 `--version`。
@@ -42,9 +42,9 @@
 uv pip install --python "$(python -c 'import sys; print(sys.executable)')" -e ".[dev,post]"
 
 just check                 # fmt + lint + type + test
-pycfd run tests/data/sod.toml   # 1D 激波管（测试夹具，CI 依赖）
-pycfd run cases/couette_decay.toml   # 2D 粘性算例
-pycfd mesh check grid.cgns     # 网格几何自检
+pycfd run tests/data/sod.toml            # 1D 激波管（测试夹具，CI 依赖）
+pycfd run tests/data/couette_decay.toml  # 2D 粘性算例（测试夹具）
+pycfd mesh check grid.cgns               # 网格几何自检
 ```
 
 `torch` 与 `numpy` 是必需依赖；`pyvista` 与 `matplotlib` 属 `post` 额外依赖，只在后处理与可视化时需要。
@@ -61,9 +61,8 @@ pycfd/
 │   ├── case/          # 算例 TOML 解析与校验
 │   └── cli.py         # 命令行入口
 ├── docs/              # 架构、数据模型、算例格式、测试策略、理论手册、ADR
-├── tests/             # 单元 / 数值 / 架构 / 后端矩阵
+├── tests/             # 单元 / 数值 / 架构 / 后端矩阵；tests/data/ 放夹具算例
 ├── .github/workflows/ # CI：check / matrix / slow / gpu / audit
-├── cases/             # 算例 TOML（待创建）
 ├── testdata/          # golden 数据与网格 fixtures（待创建）
 └── benches/           # 性能基线（待创建）
 ```
