@@ -156,7 +156,7 @@ case/
 
 ```
 ① cli.py
-   argparse → --case cases/sod.toml --device cpu --dtype float64
+   argparse → --case tests/data/sod.toml --device cpu --dtype float64
    ↓
 ② case.load_case(path) -> CaseSpec
    tomllib 解析 → validate（未知键/枚举/区间）→ 构建 MeshSpec + SolverConfig

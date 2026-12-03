@@ -4,7 +4,7 @@
 或直接： ``PYTHONPATH=src python scripts/compare_sod.py``
 
 这是**验证 / 诊断脚本**，不是库能力：
-- 它绑定在 ``cases/sod.toml`` 与 Toro 解析解上，换算例就失效；
+- 它绑定在 ``tests/data/sod.toml``（测试夹具）与 Toro 解析解上，换算例就失效；
 - 解析解在 ``tests/sod_exact.py``（仅对那一组初值成立），因此本脚本位于
   ``scripts/`` 而非 ``src/pycfd/`` —— 包内代码依赖测试资产是方向倒挂。
 
@@ -32,7 +32,7 @@ from pycfd.solver.eos import IdealGas  # noqa: E402
 from pycfd.solver.time.integrate import IntegrateOptions, integrate  # noqa: E402
 from sod_exact import sod_exact  # noqa: E402
 
-CASE_PATH = REPO / "cases" / "sod.toml"
+CASE_PATH = REPO / "tests" / "data" / "sod.toml"
 OUT_PATH = REPO / "output" / "sod_comparison.png"
 
 
@@ -44,7 +44,7 @@ def main() -> int:
     conserved = build_initial(case, mesh, runtime)
 
     t_end = case.time.t_end
-    assert t_end is not None, "cases/sod.toml 必须提供 t_end"
+    assert t_end is not None, "tests/data/sod.toml 必须提供 t_end"
 
     options = IntegrateOptions(
         gamma=case.physics.gamma,

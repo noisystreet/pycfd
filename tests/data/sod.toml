@@ -1,6 +1,11 @@
 schema_version = 1
 name = "sod"
 
+# **测试夹具**，不是人工算例：`tests/test_sod_e2e.py` 与 `tests/test_gradient.py`
+# 直接读本文件驱动断言，改动会影响 CI。人工对比图用 `scripts/compare_sod.py`
+# （同一份输入）。之所以放在 `tests/data/` 而不是 `cases/`：夹具跟随测试走，
+# `cases/` 只留人工算例，删改测试时不会有人去 `cases/` 里找它。
+
 [compute]
 device = "cpu"
 dtype  = "float64"
@@ -58,6 +63,9 @@ reconstruction = "muscl"
 limiter = "minmod"
 
 [output]
-dir    = "output/sod"
+# 相对**本算例文件所在目录**解析（CASE_FORMAT §4.2）。本文件在 `tests/data/`，
+# 故 `../../` 指回仓库根，产物落在仓库根的 `output/sod`（已被 .gitignore 覆盖），
+# 不会往 `tests/` 里写东西。
+dir    = "../../output/sod"
 format = "vts"
 fields = ["rho", "u", "p", "Mach"]

@@ -42,8 +42,9 @@
 uv pip install --python "$(python -c 'import sys; print(sys.executable)')" -e ".[dev,post]"
 
 just check                 # fmt + lint + type + test
-pycfd run cases/sod.toml   # 运行 1D 激波管算例
-pycfd check-mesh cases/channel2d.toml
+pycfd run tests/data/sod.toml   # 1D 激波管（测试夹具，CI 依赖）
+pycfd run cases/couette_decay.toml   # 2D 粘性算例
+pycfd mesh check grid.cgns     # 网格几何自检
 ```
 
 `torch` 与 `numpy` 是必需依赖；`pyvista` 与 `matplotlib` 属 `post` 额外依赖，只在后处理与可视化时需要。

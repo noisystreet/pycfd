@@ -27,8 +27,8 @@ from pycfd.solver.eos import IdealGas
 from pycfd.solver.time.integrate import IntegrateOptions, integrate
 from sod_exact import sod_exact
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SOD_TOML = REPO_ROOT / "cases" / "sod.toml"
+# 测试夹具跟随测试走（见 tests/data/sod.toml 的文件头注释）
+SOD_TOML = Path(__file__).resolve().parent / "data" / "sod.toml"
 
 
 def _run_sod(flux: str = "hllc") -> tuple[torch.Tensor, torch.Tensor, int]:
@@ -41,7 +41,7 @@ def _run_sod(flux: str = "hllc") -> tuple[torch.Tensor, torch.Tensor, int]:
     conserved = build_initial(case, mesh, runtime)
 
     t_end = case.time.t_end
-    assert t_end is not None, "cases/sod.toml 必须提供 t_end"
+    assert t_end is not None, "tests/data/sod.toml 必须提供 t_end"
 
     options = IntegrateOptions(
         gamma=case.physics.gamma,
@@ -108,7 +108,7 @@ def test_sod_solution_stays_physical() -> None:
     conserved = build_initial(case, mesh, runtime)
 
     t_end = case.time.t_end
-    assert t_end is not None, "cases/sod.toml 必须提供 t_end"
+    assert t_end is not None, "tests/data/sod.toml 必须提供 t_end"
     options = IntegrateOptions(
         gamma=case.physics.gamma,
         cfl=case.time.cfl,

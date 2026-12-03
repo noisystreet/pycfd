@@ -26,27 +26,36 @@
 
 ```
 tests/
-├── conftest.py                  # Runtime fixture、临时目录、标记注册
+├── data/                        # 测试夹具（已存在）：sod.toml 等被测试直接读取的输入
+├── conftest.py                  # （规划）Runtime fixture、临时目录、标记注册
 ├── test_architecture.py         # import 图约束（不依赖数值代码）
-├── unit/                        # 纯函数：通量、限制器、度量
+├── unit/                        # （规划）纯函数：通量、限制器、度量
 │   ├── test_flux_hllc.py
 │   ├── test_flux_roe.py
 │   ├── test_limiters.py
 │   ├── test_metrics.py
 │   └── test_case_validate.py
-├── numeric/                     # 需要完整求解流程
+├── numeric/                     # （规划）需要完整求解流程
 │   ├── test_convergence_order.py
 │   ├── test_conservation.py
 │   ├── test_sod_profile.py
 │   └── test_face_orientation.py
-├── solver/                      # 隐式与线代（M3）
+├── solver/                      # （规划）隐式与线代（M3）
 │   ├── test_jacobian_autograd.py
 │   ├── test_lusgs.py
 │   └── test_gmres.py
-└── backend/                     # 后端矩阵
+└── backend/                     # （规划）后端矩阵
     ├── test_dtype_parity.py
     └── test_device_parity.py
 ```
+
+**现状与上图不同**：测试目前是**平铺**的 —— `sod_exact.py` 加 41 个 `test_*.py` 直接在
+`tests/` 下，`conftest.py` 与 `unit/` / `numeric/` / `solver/` / `backend/` 分层都尚未落地。
+
+`tests/data/` 已存在，放**被测试直接读取的输入夹具**（现有 `sod.toml`，被
+`test_sod_e2e.py` 与 `test_gradient.py` 使用）。夹具放这里而不是 `cases/`：夹具跟随测试走，
+`cases/` 只留人工算例，删改测试时不会有人去 `cases/` 里找它。注意 `[output].dir` 相对
+**算例文件所在目录**解析（CASE_FORMAT §4.2），所以夹具里写的是 `../../output/sod`。
 
 **pytest 标记**（在 `pyproject.toml` 注册）：
 

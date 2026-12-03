@@ -277,7 +277,7 @@ temperature = 280.0    # K（有 [freestream] 时）；不给则绝热
 两点必须注意：
 
 - **`outlet` 的 `p` 会真的生效**。它必须与当地初始压力一致，否则会在边界凭空造出
-  压力阶跃、波反射回计算域。`cases/sod.toml` 曾把右端写成 `p = 1.0`（实际是 0.1），
+  压力阶跃、波反射回计算域。`tests/data/sod.toml` 曾把右端写成 `p = 1.0`（实际是 0.1），
   在零梯度路径下这个错误不显形，接通 ghost 后 L1 立刻从 0.0025 涨到 0.1077。
 - `farfield` 的入流/出流判断是简化的：严格做法要按 1D Riemann 不变量区分声波方向，
   亚声速出口在强逆压梯度下会与严格解有偏差。
@@ -465,7 +465,13 @@ Green–Gauss（正交网格上 GG 已经精确，不受影响）。
 
 ## 12. 完整示例
 
-### 12.1 `cases/sod.toml` —— 1D 激波管
+### 12.1 `tests/data/sod.toml` —— 1D 激波管（测试夹具）
+
+> **位置**：该文件实际位于 `tests/data/`，是 `tests/test_sod_e2e.py` 与
+> `tests/test_gradient.py` 的**测试夹具**，改动会直接影响 CI。`cases/` 只放人工算例。
+> 由于 `[output].dir` 相对算例文件所在目录解析（§4.2），文件里的 `dir` 写作
+> `../../output/sod`（指回仓库根的 `output/`）。下面按「放在 `cases/` 时」的写法给出，
+> 便于直接复制成新算例；权威内容以文件本身为准。
 
 ```toml
 schema_version = 1

@@ -421,7 +421,8 @@ def test_unstructured_muscl_improves_sod_accuracy() -> None:
 def _sod_toml() -> str:
     from pathlib import Path
 
-    return str(Path(__file__).resolve().parents[1] / "cases" / "sod.toml")
+    # 测试夹具在 tests/data/ 下，见该文件头注释
+    return str(Path(__file__).resolve().parent / "data" / "sod.toml")
 
 
 # ---------------------------------------------------------------------------

@@ -7,6 +7,32 @@
 
 ## [Unreleased]
 
+### Changed（测试夹具 `sod.toml` 移入 `tests/data/`）
+
+`cases/` 原来混了两类东西：被测试直接读取的**夹具**，和给人跑的人工算例。
+`cases/sod.toml` 属于前者 —— `tests/test_sod_e2e.py` 与 `tests/test_gradient.py` 直接读它
+驱动断言，改坏它 CI 就红，但它却和人工算例放在一起。现改为 `tests/data/sod.toml`，
+夹具跟随测试走；`cases/` 只剩 `couette_decay.toml`（粘性冒烟）与 `plate_m3.toml`
+（文献验证）。
+
+`[output].dir` 相对**算例文件所在目录**解析（CASE_FORMAT §4.2），所以夹具里的 `dir`
+从 `output/sod` 改成 `../../output/sod` —— 产物仍落仓库根的 `output/sod`，不会往
+`tests/` 里写东西（已实测）。
+
+同步改动：
+
+- `tests/test_sod_e2e.py` / `tests/test_gradient.py`：路径改为基于 `__file__` 的
+  `tests/data/sod.toml`，不再从 `REPO_ROOT / "cases"` 拼。
+- `scripts/compare_sod.py`：同一份输入，路径与注释、断言消息一并更新。
+- 文档：`docs/CASE_FORMAT.md` §12.1（标题 + 位置说明，内嵌示例仍按「放在 `cases/` 时」
+  的写法给出以便复制）、`docs/ARCHITECTURE.md` §数据流示例、`docs/TESTING.md` §2
+  （目录树补 `data/`，并说明其余子目录仍是规划态、实际平铺）、`README.md` 命令示例
+  （原来的 `cases/sod.toml` 与不存在的 `cases/channel2d.toml` 都会失败）。
+
+**验证**：`pytest tests/test_sod_e2e.py tests/test_gradient.py -q` → 29 passed；
+`pycfd run tests/data/sod.toml --max-steps 5` 的产物落在仓库根 `output/sod/`，
+`tests/data/` 下没有生成 `output/`。
+
 ### Changed（粘性梯度重构的边界面面值改用 ghost 中点，贴壁单元梯度不再减半）
 
 `gradient.face_values` 的边界面行固定取 owner 值（零梯度口径），而 `solver/bc.py`
