@@ -204,6 +204,56 @@ def test_gradient_of_boundary_cell_is_known_biased() -> None:
     assert float(grad[0, 0, 0]) == pytest.approx(1.0, abs=1e-12)
 
 
+def _linear_ghost_1d() -> torch.Tensor:
+    """``_nonuniform_1d`` 上 ``q = 2x`` 的 ghost：边界面镜像点处的线性延续。
+
+    边界面顺序同 ``faces.owner[n_interior:]``：左边界 owner=0（中心 0.25，面心 x=0）
+    镜像到 x=-0.25；右边界 owner=2（中心 1.6，面心 x=2.0）镜像到 x=2.4。
+    """
+    return _column([2.0 * (-0.25), 2.0 * 2.4])
+
+
+def test_boundary_face_value_uses_ghost_average() -> None:
+    """给出 ``ghost`` 时，边界面面值取 ``(owner + ghost)/2`` 而非 owner 值。
+
+    ghost 关于面心镜像，故中点正是 ``q = 2x`` 在面心上的解析值 —— 这条直接断言
+    面值本身，不等梯度间接反推。
+    """
+    faces, cells = _nonuniform_1d()
+    q = _column([2.0 * x for x in cells.center[:, 0].tolist()])
+
+    values = face_values(q, faces, cells, ghost=_linear_ghost_1d())
+
+    # 前两行是内部面，后两行是边界面
+    assert float(values[2, 0]) == pytest.approx(2.0 * 0.0, abs=1e-12)
+    assert float(values[3, 0]) == pytest.approx(2.0 * 2.0, abs=1e-12)
+
+
+def test_gradient_of_boundary_cell_is_exact_with_ghost() -> None:
+    """同一网格、同一线性场，给 ghost 后贴壁单元梯度**精确**（不给时只有一半）。
+
+    与 ``test_gradient_of_boundary_cell_is_known_biased`` 成对：两者只差一个
+    ``ghost`` 参数，任一侧口径被改动都会有一方失败。
+    """
+    faces, cells = _nonuniform_1d()
+    q = _column([2.0 * x for x in cells.center[:, 0].tolist()])
+
+    grad = cell_gradient(q, faces, cells, ghost=_linear_ghost_1d())
+
+    # 单元 0：(1.0-0.0)/0.5 = 2.0；单元 2：(-2.4+4.0)/0.8 = 2.0
+    assert float(grad[0, 0, 0]) == pytest.approx(2.0, abs=1e-12)
+    assert float(grad[2, 0, 0]) == pytest.approx(2.0, abs=1e-12)
+
+
+def test_ghost_shape_mismatch_is_rejected() -> None:
+    """ghost 的形状对不上直接报错 —— 静默广播会给出错位但「看起来合理」的梯度。"""
+    faces, cells = _nonuniform_1d()
+    q = _column([2.0 * x for x in cells.center[:, 0].tolist()])
+
+    with pytest.raises(ValueError, match="ghost 必须是"):
+        face_values(q, faces, cells, ghost=_column([0.0]))
+
+
 # ---------------------------------------------------------------------------
 # 非结构 MUSCL
 # ---------------------------------------------------------------------------

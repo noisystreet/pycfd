@@ -19,8 +19,28 @@
 
 正交均匀网格上 :math:`w = 1/2`，退化为两单元平均；非均匀网格上仍能精确恢复线性场。
 
-**边界面的面值取 owner 的值**（零梯度），与 `assemble` 里「边界外是内部状态的拷贝」
-的 ghost 约定一致。求解器对边界只有一种假设，梯度重构不该引入第二种。
+**边界面的面值有两种口径**：
+
+- 缺省（``ghost=None``）取 owner 的值（零梯度）。对线性场，贴壁单元的梯度会被压掉
+  一半且不随网格加密消失 —— `tests/test_gradient.py` 的 characterization 测试钉住了
+  这条已知局限，`docs/theory/unstructured_fvm.md` §2.1 记了推导。
+- 给出 ``ghost`` 时取 ``(owner + ghost) / 2``。**只对「关于面心镜像」的 ghost 有几何
+  依据**（``wall_no_slip`` / ``wall`` / ``symmetry``）：镜像点与 owner 中心以面心为
+  对称中心，中点就是该处线性分布的界面值。``inlet`` / ``farfield`` 的 ghost 是
+  「外部状态」而不是「某个位置上的状态」，中点等于把来流值稀释一半 —— 那里只是
+  可用的一阶外推，**不是**精确面值。
+- 公式与 :func:`pycfd.solver.viscous._average_boundary_with_ghost` 相同，但两者
+  消费的是不同的量：这里供**梯度重构**，那里供 ``τ·u_face`` 的面心速度。
+
+**这条口径会把 BC 的约束注入梯度重构**：no-slip 的 ghost 中点恒等于壁面速度 0，于是
+贴壁单元的梯度质量取决于当前场与 ghost 是否自洽。场不自洽时（例如初值还没发展出边界
+层）梯度会被**放大**，而不是像缺省口径那样被均匀压小一半 —— 这是刻意的：壁面速度确实
+就是 0，压小反而是对不自洽场的平滑掩盖。加移动壁或改初始条件时要记得这一条。
+
+这与 ``assemble`` 的**边界通量**不冲突，两者是不同的量：那里 HLLC 的左右状态仍是
+「owner 中心值 / ghost」，因为黎曼问题定义在两侧极限值上；换成中点会让壁面的
+``(q_L + q_R) / 2`` 不再反对称（无滑移壁的质量通量立刻不为零，见
+``test_bc.py::test_no_slip_mass_flux_is_zero``）。面值只供**梯度重构**使用。
 
 已知精度限制：Green–Gauss 在**歪斜**（skewed）网格上不是严格二阶，要真正二阶需
 最小二乘（LSQ）或梯度修正。当前先用 GG，因为它的数据依赖恰好是 `Faces` 已有的面
@@ -74,11 +94,32 @@ def interpolation_weight(faces: Faces, cells: Cells) -> torch.Tensor:
     return weight.clamp(0.0, 1.0)
 
 
-def face_values(q: torch.Tensor, faces: Faces, cells: Cells) -> torch.Tensor:
+def face_values(
+    q: torch.Tensor,
+    faces: Faces,
+    cells: Cells,
+    *,
+    ghost: torch.Tensor | None = None,
+) -> torch.Tensor:
     """面值 ``q_f``，形状 ``(n_faces, n_vars)``，顺序与 ``faces`` 一致。
 
-    内部面用投影比插值，边界面取 owner 值（零梯度）。这个函数独立出来是为了让
-    测试能直接检查「面值取对了没有」，而不必通过梯度间接推断。
+    内部面用投影比插值；边界面取 owner 值（零梯度），或在给出 ``ghost`` 时取
+    ``(owner + ghost) / 2``。这个函数独立出来是为了让测试能直接检查「面值取对了
+    没有」，而不必通过梯度间接推断。
+
+    Args:
+        q: 单元平均值，``(n_cells, n_vars)``。
+        faces: 面拓扑，须满足「内部面在前」（DATA_MODEL §4.1）。
+        cells: 单元几何，提供中心。
+        ghost: 边界面外侧的状态，``(n_boundary, n_vars)``，顺序同
+            ``faces.owner[n_interior:]`` —— 与
+            :func:`pycfd.solver.bc.make_ghost_states_fn` 的返回契约一致。中点等于
+            「ghost 关于面心镜像」时的线性重构值；``inlet`` / ``farfield`` 的 ghost
+            不代表某个位置上的状态，那里取中点只是一阶外推（详见模块文档）。
+
+    Raises:
+        ValueError: ``ghost`` 的形状与边界面数 / 变量数对不上。静默广播会给出
+            「看起来合理但错位」的梯度，比直接报错难查得多。
     """
     n_interior = faces.n_interior
     owner = faces.owner[:n_interior]
@@ -90,17 +131,35 @@ def face_values(q: torch.Tensor, faces: Faces, cells: Cells) -> torch.Tensor:
     else:
         interior = q[:0]
 
-    boundary = q[faces.owner[n_interior:]]
+    boundary_owner = faces.owner[n_interior:]
+    if ghost is None:
+        boundary = q[boundary_owner]
+    else:
+        expected = (int(boundary_owner.shape[0]), int(q.shape[1]))
+        if tuple(ghost.shape) != expected:
+            raise ValueError(
+                f"ghost 必须是 {expected}（边界面数 × 变量数，顺序同 faces.owner[n_interior:]），"
+                f"收到 {tuple(ghost.shape)}"
+            )
+        boundary = 0.5 * (q[boundary_owner] + ghost)
     return torch.cat([interior, boundary], dim=0)
 
 
-def green_gauss(q: torch.Tensor, faces: Faces, cells: Cells) -> torch.Tensor:
+def green_gauss(
+    q: torch.Tensor,
+    faces: Faces,
+    cells: Cells,
+    *,
+    ghost: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Green–Gauss 单元梯度，形状 ``(n_cells, 3, n_vars)``。
 
     Args:
         q: 单元平均值，``(n_cells, n_vars)``。
         faces: 面拓扑，须满足「内部面在前」（DATA_MODEL §4.1）。
         cells: 单元几何，提供体积。
+        ghost: 边界面的外侧状态，``(n_boundary, n_vars)``；给出时边界面面值取
+            ``(owner + ghost) / 2`` 而非 owner 值，见 :func:`face_values`。
 
     Returns:
         每个单元、每个变量、每个空间方向的梯度；与 ``q`` 同 dtype/device。
@@ -114,7 +173,7 @@ def green_gauss(q: torch.Tensor, faces: Faces, cells: Cells) -> torch.Tensor:
     n_cells = q.shape[0]
     n_vars = q.shape[1]
 
-    q_face = face_values(q, faces, cells)
+    q_face = face_values(q, faces, cells, ghost=ghost)
     # 面积向量 A_f n_f：每个面一次算好，避免在三个方向各乘一次。
     area_normal = faces.normal * faces.area.unsqueeze(1)
     contribution = area_normal.unsqueeze(2) * q_face.unsqueeze(1)
@@ -215,6 +274,7 @@ def cell_gradient(
     *,
     method: str = "green_gauss",
     exponent: float = 3.0,
+    ghost: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """按名字取梯度：``green_gauss`` 或 ``lsq``，返回 ``(n_cells, 3, n_vars)``。
 
@@ -223,13 +283,18 @@ def cell_gradient(
     （该方向上为 0 或由面值决定）。混用两种算子只发生在这些单元上，且这里是显式
     回退、有测试覆盖，不是「静默降级」。
 
+    ``ghost`` 只影响 Green–Gauss 那一半：给定时边界面面值取 ``(owner + ghost) / 2``
+    而非 owner 值（见 :func:`face_values`），于是贴壁单元对线性场的梯度不再被压掉
+    一半。``lsq`` 本身只取内部面、不需要边界信息，但它的秩亏回退会沿用同一份 ghost，
+    否则同一批单元会在两种口径之间跳。
+
     Raises:
         ValueError: 未知的 ``method``。
     """
     if method == "green_gauss":
-        return green_gauss(q, faces, cells)
+        return green_gauss(q, faces, cells, ghost=ghost)
     if method == "lsq":
-        fallback = green_gauss(q, faces, cells)
+        fallback = green_gauss(q, faces, cells, ghost=ghost)
         solution, resolved = lsq_gradient(q, faces, cells, exponent=exponent)
         return torch.where(resolved.view(-1, 1, 1), solution, fallback)
     raise ValueError(

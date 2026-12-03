@@ -47,30 +47,44 @@ $$
    线性场。$w$ 钳到 $[0,1]$：越界意味着面心跑到两中心连线之外，这种网格的 GG
    已经不可信，此时宁可退化为等权。
 
-### 2.1 边界面的处理与它的代价
+### 2.1 边界面的面值：一阶口径与 ghost 口径
 
-边界面没有邻单元，面值取 owner 值（零梯度）：
+边界面没有邻单元，面值有两种取法：
 
 $$
-\mathbf U_f = \mathbf U_i \quad (f \text{ 为边界面})
+\mathbf U_f = \mathbf U_i \quad\text{（缺省，零梯度）}
 $$
 
-这与 `assemble` 里「边界外是内部状态的拷贝」的 ghost 约定一致 —— 求解器对边界
-只有一种假设，梯度重构不该引入第二种。
+$$
+\mathbf U_f = \tfrac12\big(\mathbf U_i + \mathbf U_{\mathrm{ghost}}\big)
+\quad\text{（给出 ghost 时）}
+$$
 
-**代价是真实的**：对线性场，紧邻边界的单元梯度会系统性偏低。一维两单元算例
-（单元 0 占 $[0,h]$）给出
+ghost 由 `solver/bc.py` 构造、**关于面心镜像**，所以中点正是面心的线性重构值。
+给 ghost 时 `solver/viscous.py` 的梯度重构走第二种口径（
+`gradient.face_values(..., ghost=...)`），与它下面 `_average_boundary_with_ghost`
+对场量做面心平均用的是同一个口径。
+
+**这不影响 `assemble` 的边界通量**：那里 HLLC 的左右状态仍是
+「$\mathbf U_i$ / $\mathbf U_{\mathrm{ghost}}$」，因为黎曼问题定义在两侧极限值上。
+把中点塞进黎曼问题会让壁面 $(\mathbf U_L+\mathbf U_R)/2$ 不再反对称 —— 无滑移壁的
+质量通量立刻不为零（`tests/test_bc.py::test_no_slip_mass_flux_is_zero`）。
+
+**缺省口径的代价是真实的**：对线性场，紧邻边界的单元梯度会系统性偏低。一维两单元
+算例（单元 0 占 $[0,h]$）给出
 
 $$
 \nabla U_0 = \frac{1}{h}\big[U(h) - U(h/2)\big] = \frac{s}{2}
 \quad\text{而精确值应为}\quad s
 $$
 
-即**恒为精确值的一半，且不随网格加密消失**。它不是噪声，而是一个明确的精度局限：
-近边界处重构偏耗散。`tests/test_gradient.py::test_gradient_of_boundary_cell_is_known_biased`
-把这条行为钉住，改边界处理时会立刻看到差异。
+即**恒为精确值的一半，且不随网格加密消失**。它不是噪声，而是明确的精度局限：近边界
+处重构偏耗散。`test_gradient.py::test_gradient_of_boundary_cell_is_known_biased` 钉住
+缺省口径，`test_gradient_of_boundary_cell_is_exact_with_ghost` 钉住 ghost 口径 ——
+两条成对，改任一侧都会有一方失败。
 
-要修就需要梯度外推（用 $\nabla U$ 自身外推边界面值，迭代两次）或 LSQ —— 见 §6。
+要让**缺省**口径在边界也二阶，需要梯度外推（用 $\nabla U$ 自身外推边界面值，迭代
+两次）或 LSQ —— 见 §6。
 
 ## 3. 限幅：比例形式，复用同一组限制器
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+import pycfd.solver.viscous as viscous_module
 from pycfd.core.runtime import DEFAULT_RUNTIME
 from pycfd.mesh.cells import Cells
 from pycfd.mesh.loaders import build_structured
@@ -264,6 +265,46 @@ def test_without_ghost_wall_friction_is_missing() -> None:
     without = viscous_flux(prim, mesh.faces, mesh.cells, _model())
 
     assert torch.allclose(without, torch.zeros_like(without), atol=1e-14)
+
+
+def test_ghost_is_passed_into_gradient(monkeypatch: pytest.MonkeyPatch) -> None:
+    """接线回归：``ghost`` 必须传进 ``cell_gradient``，否则贴壁梯度退回半值口径。
+
+    白盒断言，只钉「传没传」，数值精度由 ``test_gradient.py`` 那两条成对测试负责。
+    没有这条，把 ``viscous_flux`` 里的 ``ghost=ghost_velocity`` 删掉**不会有任何测试
+    失败**：既有的粘性断言都用均匀场（内部面梯度本就为零）或靠法向差商（由 ghost 直接
+    给出），恰好绕开了「单元梯度的边界面值」这一处。
+    """
+    mesh = _mesh()
+    prim = _uniform_stream(mesh, 2.0)
+    ghost = _no_slip_ghost(mesh, prim)
+
+    seen: list[torch.Tensor | None] = []
+    real = viscous_module.cell_gradient
+
+    def spy(
+        q: torch.Tensor,
+        faces: Faces,
+        cells: Cells,
+        *,
+        method: str = "green_gauss",
+        exponent: float = 3.0,
+        ghost: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        seen.append(ghost)
+        return real(q, faces, cells, method=method, exponent=exponent, ghost=ghost)
+
+    monkeypatch.setattr(viscous_module, "cell_gradient", spy)
+
+    viscous_flux(prim, mesh.faces, mesh.cells, _model(), ghost=ghost)
+
+    # 速度一次、温度一次；两份 ghost 都不能是 None
+    assert len(seen) == 2
+    velocity_ghost, temperature_ghost = seen
+    assert velocity_ghost is not None
+    assert temperature_ghost is not None
+    assert velocity_ghost.shape == ghost.vel.shape
+    assert temperature_ghost.shape == (ghost.vel.shape[0], 1)
 
 
 def _skewed_pair() -> tuple[Faces, Cells]:

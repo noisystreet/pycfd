@@ -339,6 +339,11 @@ def muscl_face_states_unstructured(
         edge = q[faces.owner]
         return edge, edge
 
+    # TODO(边界梯度): 这里没有 ghost 可传 —— ``_reconstruct`` 只收到 mesh/faces，边界
+    # 语义在 `bc.py`。于是贴壁单元仍走 ``face_values`` 的缺省（零梯度）口径，梯度约为
+    # 精确值的一半，近壁重构因此偏耗散。粘性路径（`viscous.py`）已经接通
+    # ``cell_gradient(..., ghost=...)``，MUSCL 这条还差把 ghost 传进
+    # ``integrate._build_face_states`` → ``_reconstruct``。见 `docs/TODO.md`。
     grad = cell_gradient(q, faces, mesh.cells, method=gradient)
     owner = faces.owner[:n_interior]
     neighbor = faces.neighbor[:n_interior]

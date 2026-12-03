@@ -193,9 +193,20 @@ def viscous_flux(
         置零（无摩擦）；给了 ``ghost`` 则改用 ghost 与 owner 之间的差商，壁面摩擦恢复。
         ghost 单元中心按面镜像取，故法向距离是「面心到 owner 中心」的两倍。
     """
-    grad_vel = cell_gradient(prim.vel, faces, cells, method=gradient_method)
+    # ghost 在这里就解开：梯度重构与下面的面心平均必须用**同一份** ghost，
+    # 否则贴壁单元会拿到「面值按 ghost 平均、梯度按零梯度」两套口径。
+    ghost_velocity = None if ghost is None else ghost.vel
+    ghost_temperature = None if ghost is None else ghost.T.unsqueeze(1)
+    # 边界面面值取 (owner + ghost)/2（见 `gradient.face_values`）：不给 ghost 时贴壁单元
+    # 的 Green–Gauss 梯度会被系统性压掉一半，而那半个梯度正是非正交修正项里
+    # ``∇̄φ`` 的切向部分要用的东西。
+    grad_vel = cell_gradient(prim.vel, faces, cells, method=gradient_method, ghost=ghost_velocity)
     grad_temperature = cell_gradient(
-        prim.T.unsqueeze(1), faces, cells, method=gradient_method
+        prim.T.unsqueeze(1),
+        faces,
+        cells,
+        method=gradient_method,
+        ghost=ghost_temperature,
     ).squeeze(-1)
 
     # 搬到面中心：与梯度模块同一份投影比权重。
@@ -211,12 +222,10 @@ def viscous_flux(
 
     # 关键一步：把面梯度的**法向分量**换成面法向差商。
     #
-    # 只用插值梯度会在边界单元上退化：GG 在端部单元看到的两个边界面都取 owner 值，
-    # 闭合面积分只积到一半，线性场的梯度被压成 1/2（实测 1.76 → 0.88）。这个误差会
-    # 经插值污染**相邻内部面**的应力，而内部面才是主体。法向差商 (u_R-u_L)/(Δ·n)
-    # 对线性场是精确的，替换后 Couette 应力处处解析可对。
-    ghost_velocity = None if ghost is None else ghost.vel
-    ghost_temperature = None if ghost is None else ghost.T.unsqueeze(1)
+    # 差商 (φ_R-φ_L)/(Δ·n) 对线性场精确，也是壁面摩擦与壁面热流的唯一来源。上面已把
+    # 边界面面值换成 (owner+ghost)/2，贴壁单元的 GG 梯度不再被压掉一半；这里的替换仍然
+    # 必要 —— 它逐面保证「面梯度的法向分量」与 ghost 差商一致，而插值出来的法向分量还
+    # 要再叠一层 GG 在歪斜网格上的误差（见 `gradient.py` 的已知精度限制）。
     grad_vel_face = _set_normal_derivative(
         grad_vel_face,
         _face_normal_gradient(

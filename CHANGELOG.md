@@ -7,6 +7,57 @@
 
 ## [Unreleased]
 
+### Changed（粘性梯度重构的边界面面值改用 ghost 中点，贴壁单元梯度不再减半）
+
+`gradient.face_values` 的边界面行固定取 owner 值（零梯度口径），而 `solver/bc.py`
+落地后 `wall_no_slip` / `inlet` / `outlet` / `farfield` 都已有**真实** ghost。两个口径
+并存的结果是：贴壁单元对线性场的 Green–Gauss 梯度只有精确值的一半
+（`docs/theory/unstructured_fvm.md` §2.1 的推导），而那半个梯度正是
+`viscous._face_normal_gradient` 的非正交修正项要用的 ``∇̄φ`` 切向部分。
+
+`face_values` / `green_gauss` / `cell_gradient` 新增 keyword-only ``ghost`` 参数：给出时
+边界面面值取 ``(owner + ghost) / 2`` —— ghost 关于面心镜像，中点即面心的线性重构值，
+与 `viscous._average_boundary_with_ghost` 同一口径。`viscous_flux` 现在把 ghost
+一路传下去。
+
+**边界通量不动**：`assemble` 里 HLLC 的左右状态仍是「owner 中心值 / ghost」。黎曼问题
+定义在两侧极限值上，换成中点会让壁面 ``(q_L+q_R)/2`` 不再反对称，无滑移壁的质量通量
+立刻不为零（`test_bc.py::test_no_slip_mass_flux_is_zero` 会抓到）。面值只供梯度重构。
+
+缺省 ``ghost=None`` 逐位保持旧行为：Euler 的 MUSCL 路径（`reconstruct.py`）与无 ghost
+的粘性调用都不受影响，`test_gradient_of_boundary_cell_is_known_biased` 仍是缺省口径的
+characterization。
+
+**收益**（正交 32 单元网格、float64、Sutherland、Re=100、Pr=0.72，取与 no-slip 自洽的
+``u = sin(πy)``）：
+
+| 量 | 精确 | 缺省口径 | 给定 ghost |
+|---|---|---|---|
+| ∂u_x/∂y @ y=0.0625 | 3.0812 | 1.4419（−53.2%） | 3.0026（−2.6%） |
+| `viscous_flux` 内部面 max\|Δ\| | — | — | 6.5e-3（通量量级 1.3e-2） |
+
+贴壁单元梯度从「误差过半」回到近二阶，近壁内部面通量随之变化约半个量级 —— 即这条
+改动**不是** no-op，只是既有断言恰好都绕开了它（均匀场或无 ghost）。
+
+**已知限制**：中点只对「关于面心镜像」的 ghost 有几何依据（`wall_no_slip` / `wall` /
+`symmetry`）；`inlet` / `farfield` 的 ghost 是外部状态而不是某个位置上的状态，那里取
+中点只是一阶外推，见 `gradient.py` 模块文档。MUSCL 路径尚未接 ghost，记在
+`docs/TODO.md`。
+
+**验证**（venv 内的 `python3`，torch 2.12.1）：
+
+- 新增 `test_boundary_face_value_uses_ghost_average`、
+  `test_gradient_of_boundary_cell_is_exact_with_ghost`、
+  `test_ghost_shape_mismatch_is_rejected` 三条（`tests/test_gradient.py`）全绿；
+  既有的 `test_gradient_of_boundary_cell_is_known_biased` 同时保持通过 —— 两条成对。
+- `test_viscous.py::test_ghost_is_passed_into_gradient` 钉住**接线本身**：把
+  `ghost=ghost_velocity` 改成 `ghost=None` 后该测试立刻失败（已实测），还原后通过 ——
+  没有它，删掉接线不会有任何测试变红。
+- `just ci` 全绿：**456 passed, 2 deselected**（128 s），含
+  `test_viscous_analytic.py` / `test_viscous_integration.py` 的端到端断言；另含
+  ruff check / format --check、basedpyright（0 errors）、lizard（Warning cnt 0）、
+  detect-secrets、Markdown 行宽。
+
 ### Fixed（粘性通量在边界面的面心值没用 ghost，导致能量凭空流失）
 
 `viscous_flux` 里 `vel_face = _to_faces(prim.vel, faces, cells)`：`_to_faces` 靠

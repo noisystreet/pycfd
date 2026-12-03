@@ -127,6 +127,28 @@ ghost 温度取 `T_ghost = 2 T_wall - T_owner`，使面心温度恰为 `T_wall`�
 上的选项：`[numerics].gradient` 在结构化网格被禁用（正交网格上 GG 已足够），所以那边固定
 GG。若将来有强歪斜的结构化网格需求，要么放开该键，要么给 GG 加梯度修正。
 
+## 待办：MUSCL 路径的边界梯度还没接 ghost
+
+`solver/viscous.py` 的梯度重构已经能拿到 ghost（`cell_gradient(..., ghost=...)`，边界面
+面值取 `(owner+ghost)/2`，贴壁单元梯度对线性场精确）。两个 MUSCL 实现仍没有 ghost
+可用 —— `_reconstruct` 只收到 mesh/faces，边界语义在 `bc.py`，于是贴壁单元继续走缺省
+口径（零梯度），近壁重构偏耗散。推导见
+[theory/unstructured_fvm.md](theory/unstructured_fvm.md) §2.1。
+
+**要接通**：`integrate._build_face_states` 里 ghost 已经在手（`make_ghost_states_fn`），
+把它传给 `_reconstruct` → `muscl_face_states{,_unstructured}` → `cell_gradient`。
+
+**两个必须先定的点**，否则会踩已经排除过的坑：
+
+1. **限制器不能把 ghost 当邻单元值**。`r_f = (q_d − q_c)/(∇q_c·(x_f − x_c))` 的前提是
+   `q_d` 是真实邻单元；代进镜像 ghost（`−q_c`）会让 r 与场的形状脱钩，贴壁整层被压成
+   一阶。边界面不参与 `_limited_psi` 的最小化，只有**面值**用 ghost。
+2. **边界面的两侧状态不要改成中点**。那是 `assemble` 的黎曼输入，改了会让无滑移壁的
+   质量通量不为零（`test_bc.py::test_no_slip_mass_flux_is_zero`）。
+
+**验收判据**：贴壁单元相邻内部面的重构面值对线性场精确；`test_gradient.py` 的
+characterization 与 ghost 两条各自仍通过；全量 `pytest -q` 全绿。
+
 ## 已知不做（明确排除，避免被当成遗漏）
 
 - **面粘度迭代**：现在取面温度上的 `mu_hat`，严格做法要迭代。空气的 `mu_hat` 变化温和，
