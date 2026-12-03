@@ -170,14 +170,24 @@ def _cell_spacing(conserved: Conserved, faces: Faces) -> torch.Tensor:
     2D 同理。后果是粘性步长被高估，等到真正发散才发现，而不是在这里保守。
 
     ``V/max_A`` 在立方体上等于边长、在 1D 上精确、在薄片上等于厚度 —— 三种常见形状都对。
+
+    **内部面必须同时按 owner 与 neighbor 聚合**。一个单元完全可能一条面都不做 owner
+    （它所有的面都把邻居当 owner）—— 这在拓扑上合法，CGNS 的面-单元方向不保证每个单元
+    都出现在 ``owner`` 侧。只聚合 ``owner`` 时这类单元的 ``max_area`` 保持 0，下面的兜底
+    会把它换成 1.0（单位 m²），于是 ``Δx = V`` 本身：粘性步长按 ``V²`` 算，比真实值小
+    若干量级。实测（272,232 单元的双椭球网格里恰好有 1 个这种单元）全局 dt 被压低约
+    24 倍、逐单元 dt 跨度达 1.9e6 —— 整个算例被一个单元绑架，且症状只是"推进莫名很慢"。
     """
     owner = faces.owner
+    n_interior = faces.n_interior
     max_area = torch.zeros_like(conserved.volume)
     # ``index_reduce_`` 带一条 "in beta" 的 UserWarning。功能正确（amax 已稳定多年），但
     # 本函数**每步都调**，不静默的话 CLI 会把警告刷满屏，反而掩盖真正的告警。
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="index_reduce.*in beta", category=UserWarning)
         max_area.index_reduce_(0, owner, faces.area, "amax")
+        if n_interior:
+            max_area.index_reduce_(0, faces.neighbor[:n_interior], faces.area[:n_interior], "amax")
     safe_area = torch.where(max_area > 0.0, max_area, torch.ones_like(max_area))
     return conserved.volume / safe_area
 

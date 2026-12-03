@@ -7,6 +7,33 @@
 
 ## [Unreleased]
 
+### Fixed（`_cell_spacing` 漏算 neighbor 侧，粘性步长被单个单元绑架）
+
+`solver/time/cfl.py` 的 `_cell_spacing`（`Δx = V / max_f A_f`）只按 `owner` 聚合
+`max_area`。CGNS 的面-单元方向**不保证**每个单元都出现在 `owner` 侧 —— 一个单元完全可能
+所有面都把邻居当 owner，这在拓扑上完全合法，不是畸形网格。这类单元 `max_area` 保持 0，
+下面的兜底把它换成 1.0（单位 m²），于是 `Δx = V` 本身，粘性步长按 `V²` 算。
+
+后果是**整个算例被一个单元绑架**。实测（272,232 单元的双椭球网格，`dual_ellipsoid_m10`）
+里恰好有 1 个这样的单元：
+
+| | 修复前 | 修复后 |
+|---|---|---|
+| `Δx` min | 1.393e-9 m（兜底值） | 2.883e-6 m（真实最薄层） |
+| `dt` min（CFL=0.01） | 5.678e-13 | 1.393e-11（**提升 24.5×**） |
+| 逐单元 dt 的 median/min | 1.9e6 | 7.7e4 |
+
+症状只是「推进莫名很慢」，不报错、不崩溃，极难定位。
+
+修复：内部面同时按 `neighbor` 侧聚合。回归测试
+`tests/test_time.py::test_cell_spacing_handles_cell_never_on_owner_side` 手搓
+「两个单元、一张面、owner=0 / neighbor=1」的拓扑，断言 `Δx = V/A` 而非 `V/1`；
+**变异检验**：关掉 neighbor 聚合，该测试立刻失败（Obtained 1.0 / Expected 4.0）。
+
+**同一模式还有一处未改**：`cfl_dt_per_cell` 里 `total` 只 `index_add` 到 `owner`，漏了
+`neighbor` 侧 —— 那会让每个单元的谱半径和少算一半，即 `dt` 偏大（不够保守）。它影响
+**全部**算例的步长，得单独评估并配套更新 dt 相关断言，不在本次改动内。
+
 ### Changed（写出的场量默认**有量纲**）
 
 之前 `.vtu` / `.vts` 里写的是求解器内部的**无量纲**值：`[freestream]` 给 p∞=457.819 Pa、

@@ -13,12 +13,15 @@ import pytest
 import torch
 
 from pycfd.core.runtime import DEFAULT_RUNTIME
+from pycfd.mesh.cells import Cells
 from pycfd.mesh.loaders import build_structured
 from pycfd.mesh.structured import StructuredMesh
+from pycfd.mesh.topology import Faces
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.operator import ExplicitOperator
 from pycfd.solver.state import Conserved, Primitive
 from pycfd.solver.time import MAX_CFL, cfl_dt, rk4_step, ssp_rk3_step
+from pycfd.solver.time.cfl import _cell_spacing
 from pycfd.solver.time.integrate import IntegrateOptions, integrate
 
 _GAMMA = 1.4
@@ -155,6 +158,39 @@ def test_cfl_dt_uses_max_of_both_sides() -> None:
         return cfl_dt(conserved, mesh.faces, gamma=_GAMMA, cfl=0.5)
 
     assert dt_for(3.0) < dt_for(0.0), "右侧更快时步长应变小"
+
+
+def test_cell_spacing_handles_cell_never_on_owner_side() -> None:
+    """单元从不出现在 ``owner`` 侧时，``Δx`` 不能退化成 ``V`` 本身。
+
+    ``_cell_spacing`` 一度只按 ``owner`` 聚合 ``max_area``：这类单元 ``max_area`` 保持 0，
+    兜底把它换成 1.0（单位 m²）⇒ ``Δx = V``，粘性步长按 ``V²`` 算、比真实值小若干量级。
+
+    CGNS 的面-单元方向**不保证**每个单元都出现在 ``owner`` 侧，所以这是合法拓扑下的真实
+    缺陷，不是畸形网格：272,232 单元的双椭球网格里恰好有 1 个这样的单元，它把全局 dt
+    压低约 24 倍、逐单元 dt 跨度拉到 1.9e6，症状只是「推进莫名很慢」。
+    """
+    dtype = DEFAULT_RUNTIME.tensor([0.0]).dtype
+    # 两个单元 + 一张内部面：owner = 0、neighbor = 1 ⇒ 单元 1 从不出现在 owner 侧
+    faces = Faces(
+        owner=torch.tensor([0]),
+        neighbor=torch.tensor([1]),
+        area=torch.tensor([0.25], dtype=dtype),
+        normal=torch.tensor([[1.0, 0.0, 0.0]], dtype=dtype),
+        center=torch.tensor([[0.5, 0.0, 0.0]], dtype=dtype),
+        is_boundary=torch.tensor([False]),
+    )
+    cells = Cells(
+        volume=torch.tensor([1.0, 1.0], dtype=dtype),
+        center=torch.tensor([[0.25, 0.0, 0.0], [0.75, 0.0, 0.0]], dtype=dtype),
+    )
+    conserved = Conserved(q=torch.zeros((2, 5), dtype=dtype), volume=cells.volume)
+
+    spacing = _cell_spacing(conserved, faces)
+
+    # 两个单元的最大面面积都是 0.25 ⇒ Δx = 1.0 / 0.25 = 4.0
+    assert float(spacing[0]) == pytest.approx(4.0)
+    assert float(spacing[1]) == pytest.approx(4.0), "只按 owner 聚合会让这里退化成 V/1.0 = 1.0"
 
 
 @pytest.mark.parametrize("cfl", [0.0, -0.1, MAX_CFL + 0.1])
