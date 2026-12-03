@@ -7,6 +7,30 @@
 
 ## [Unreleased]
 
+### Changed（`cases/` 清空：删 `plate_m3.toml`，`couette_decay.toml` 移入 `tests/data/` 并补门禁）
+
+`cases/` 里剩下的两个文件都不是「给人复制的模板」：
+
+- `plate_m3.toml` —— 399k 单元、依赖 `agent_space/plate/project1_hdf.cgns`（外部 CGNS，
+  CI 不可能跑）。删除；它的验证结论（6000 步剖面 vs CESE / 实验，以及梯度修正前后的
+  `T_wall` 从 2.366 → 2.607）留在 CHANGELOG 与 `agent_space/plate/` 的分析脚本里。
+- `couette_decay.toml` —— 实质是夹具，移到 `tests/data/`；`[output].dir` 改
+  `../../output/couette_decay`（与 `sod.toml` 同口径：相对算例文件所在目录解析）。
+
+**新增门禁** `tests/test_fixture_cases.py`（4 条用例，约 0.9 s）：
+
+1. `tests/data/` 非空 —— 为空时参数化会静默变成 0 个用例，等于没有测试；
+2. 参数化覆盖每个夹具：解析 → 建网格 → 建边界 → 建初场，并核对
+   `build_boundary_regions` 覆盖了**全部**边界面（漏一个要到推进期才炸）；
+3. `couette_decay` 按夹具自己的 `t_end` / `max_steps` 真跑完，断言贴壁均值 < 0.9、
+   中心均值 > 0.99、状态有限。
+
+**踩到的坑**：最初写的断言是「全局最大速度 < 1」，实测 `1.0000000087` 直接失败 ——
+这块算例只跑 400 步，扰动只穿透三层，中心本来就该停在 1.0。改成按 y 坐标分层判
+「壁面减速 / 中心不动」。这正是「只断言方向、不断言形状」的边界。
+
+`cases/` 目录随之变空（工作区里的 `cases/output/` 是未跟踪的运行产物，不入库）。
+
 ### Changed（测试夹具 `sod.toml` 移入 `tests/data/`）
 
 `cases/` 原来混了两类东西：被测试直接读取的**夹具**，和给人跑的人工算例。

@@ -79,7 +79,7 @@
 - `test_large_reynolds_returns_convective_dt`：Re=1e12 时与对流值**完全相等**。
 - `test_viscous_dt_is_smaller_than_convective`：Re=1 时确实更紧。
 
-## 端到端验证（`cases/couette_decay.toml`）
+## 端到端验证（`tests/data/couette_decay.toml`）
 
 两块静止无滑移平板夹住初始均匀流（M≈0.85、Re=200）。t=0.05 后 `u_x` 剖面：
 
@@ -89,6 +89,10 @@
 
 壁面减速、中心不动、剖面**对称**，影响深度约 3 层（`sqrt(νt) ≈ 0.016`）—— 与
 Rayleigh/Stokes 第一类问题的边界层增长量级一致。无粘时这个剖面**完全不会出现**。
+
+这个算例现在**有门禁**：`tests/test_fixture_cases.py::test_couette_decay_fixture_decays_and_shears`
+按该文件自己的 `t_end` / `max_steps` 跑完，断言「贴壁均值 < 0.9、中心均值 > 0.99、状态有限」。
+在此之前它只是文档里的一句话，任何人都可以把字段改坏而没人发现。
 
 ## 已完成补充（原「已知不做」里的等温壁）
 

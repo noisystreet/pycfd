@@ -1,12 +1,11 @@
 schema_version = 1
 name = "couette_decay"
 
+# **测试夹具**：`tests/test_fixture_cases.py` 会按本文件自己的 t_end / max_steps 真的跑完
+# 一遍，并检查「速度衰减 / 剖面出现剪切 / 无 nan」三条定性判据。字段改动会被 CI 立刻抓到。
+#
 # 粘性链路的最小可用算例：两块静止的无滑移平板夹住初始均匀流动（u = 1、M ≈ 0.85）。
-# 物理上没有解析解（这是 Stokes 第一类问题的双向版），但**定性判据明确**：
-#   - 速度必须衰减（无粘时不会）
-#   - 剖面必须出现剪切（贴着壁面慢、中间快）
-#   - 不能出 nan
-# 这三条已被 tests/test_viscous_integration.py 钉住；本算例用来验证 CLI 端到端能跑通。
+# 物理上没有解析解（这是 Stokes 第一类问题的双向版），所以判据只到定性。
 #
 # 注意 [initial] 里写的是**无量纲值**：case/ 的 [freestream] 归一化尚未实现
 # （见 docs/CASE_FORMAT.md §5.2 的告警），所以这里的 rho/p 必须已经是归一化后的数。
@@ -76,5 +75,8 @@ flux           = "hllc"
 reconstruction = "first_order"
 
 [output]
-dir     = "output/couette_decay"
+# 相对**本算例文件所在目录**解析（CASE_FORMAT §4.2）。本文件在 `tests/data/`，
+# 故 `../../` 指回仓库根，产物落在仓库根的 `output/couette_decay`（已被 .gitignore
+# 覆盖），不会往 `tests/` 里写东西。
+dir     = "../../output/couette_decay"
 format  = "vts"
