@@ -23,6 +23,8 @@ from pycfd.solver.state import Conserved, Primitive
 from pycfd.solver.time import MAX_CFL, cfl_dt, rk4_step, ssp_rk3_step
 from pycfd.solver.time.cfl import _cell_spacing
 from pycfd.solver.time.integrate import IntegrateOptions, integrate
+from pycfd.solver.viscosity import SUTHERLAND_AIR, Sutherland
+from pycfd.solver.viscous import ViscousModel
 
 _GAMMA = 1.4
 
@@ -191,6 +193,36 @@ def test_cell_spacing_handles_cell_never_on_owner_side() -> None:
     # 两个单元的最大面面积都是 0.25 ⇒ Δx = 1.0 / 0.25 = 4.0
     assert float(spacing[0]) == pytest.approx(4.0)
     assert float(spacing[1]) == pytest.approx(4.0), "只按 owner 聚合会让这里退化成 V/1.0 = 1.0"
+
+
+def test_viscous_dt_also_scales_with_cfl() -> None:
+    """粘性步长限制也必须随 ``cfl`` 缩放，不能只让对流项乘。
+
+    对照 SU2 的 ``SetTime_Step``::
+
+        dt_visc = LocalCFL * K_v * Vol*Vol / Max_Lambda_Visc
+        Local_Delta_Time = min(Local_Delta_Time, dt_visc)
+
+    CFL 乘在**整个分式**上，对流与粘性共用同一个 CFL。曾经只给对流项乘 ``cfl``，
+    粘性项不乘 —— 于是调 ``cfl`` 时粘性限制纹丝不动，等效于把粘性那一路的 CFL 硬编码成 1,
+    用户以为自己在收緊步长，实际只收紧了一半。
+
+    用 ``Re = 1``（ν 很大）让粘性主导，这样断言直接反映粘性项的缩放。
+    """
+    mesh = build_structured((4,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved = _uniform(len(mesh.cells), mesh.cells.volume)
+    model = ViscousModel(
+        reynolds=1.0,
+        prandtl=0.72,
+        gamma=_GAMMA,
+        sutherland=Sutherland.from_dimensions(SUTHERLAND_AIR, 300.0),
+    )
+
+    low = cfl_dt(conserved, mesh.faces, gamma=_GAMMA, cfl=0.1, viscous=model)
+    high = cfl_dt(conserved, mesh.faces, gamma=_GAMMA, cfl=0.5, viscous=model)
+
+    # Re = 1 时粘性限制远紧于对流限制，所以 dt 应当**完全**由它决定 ⇒ 严格成正比
+    assert high == pytest.approx(low * 5.0, rel=1e-12)
 
 
 @pytest.mark.parametrize("cfl", [0.0, -0.1, MAX_CFL + 0.1])

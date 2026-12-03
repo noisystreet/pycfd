@@ -7,6 +7,34 @@
 
 ## [Unreleased]
 
+### Fixed（粘性步长限制没乘 CFL，调 `cfl` 只收紧了一半）
+
+`cfl.cfl_dt_per_cell` 里 `dt_conv` 乘了 `cfl`，但 `_viscous_dt_per_cell` 的返回值**没乘**。
+于是用户调 `cfl` 时粘性限制纹丝不动，等效于把粘性那一路的 CFL 硬编码成 1：以为自己在收紧
+步长，实际只收紧了对流那一半。
+
+对照 SU2 `SetTime_Step`（`CFVMFlowSolverBase.hpp`）：
+
+```cpp
+Local_Delta_Time = LocalCFL * Vol / Max_Lambda_Inv;              // 对流
+if (viscous) {
+  dt_visc = LocalCFL * K_v * Vol*Vol / Max_Lambda_Visc;          // K_v = 0.25
+  Local_Delta_Time = min(Local_Delta_Time, dt_visc);
+}
+```
+
+CFL 乘在**整个分式**上，对流与粘性共用同一个 CFL。顺带记下口径差别：SU2 的 `K_v = 0.25`
+相当于 Blazek 中心格式的 `C = 4` 取倒数，而本仓的 `VISCOUS_SAFETY = 0.5` 是独立口径
+（两者都属"更保守"的一侧，未做统一）。
+
+**影响面**：只有**显式**粘性路径会变 —— 隐式路径本就不传 `viscous`（`_step_sizes` 里
+`limit_viscous = None if implicit`，依据 Blazek §6.2.4）。显式粘性算例在 `cfl < 1` 时
+`dt` 按比例变小（更保守、更慢）。
+
+回归测试 `tests/test_time.py::test_viscous_dt_also_scales_with_cfl`：用 `Re = 1` 让粘性主导，
+断言 `dt` 与 `cfl` 严格成正比（5 倍 CFL → 5 倍 dt）；**变异检验**（去掉乘子）立刻失败
+（`Expected 0.0352, got 0.01…`）。
+
 ### Fixed（`_cell_spacing` 漏算 neighbor 侧，粘性步长被单个单元绑架）
 
 `solver/time/cfl.py` 的 `_cell_spacing`（`Δx = V / max_f A_f`）只按 `owner` 聚合

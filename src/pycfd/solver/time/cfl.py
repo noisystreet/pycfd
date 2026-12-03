@@ -167,7 +167,9 @@ def cfl_dt_per_cell(
     dt_conv = cfl * (conserved.volume / safe_total)
     if viscous is None:
         return dt_conv
-    return torch.minimum(dt_conv, _viscous_dt_per_cell(conserved, faces, prim, viscous))
+    # 粘性限制也要乘 cfl —— SU2 的写法是 dt_visc = LocalCFL*K_v*Vol²/Max_Lambda_Visc，
+    # CFL 乘在整个分式上（对流与粘性共用同一个 CFL），不是只乘对流那一项。
+    return torch.minimum(dt_conv, cfl * _viscous_dt_per_cell(conserved, faces, prim, viscous))
 
 
 def _cell_spacing(conserved: Conserved, faces: Faces) -> torch.Tensor:
