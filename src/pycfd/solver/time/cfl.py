@@ -155,6 +155,14 @@ def cfl_dt_per_cell(
 
     total = torch.zeros_like(conserved.volume)
     total.index_add_(0, owner, spectral)
+    # **内部面两侧都要累加**。Blazek 3rd ed §6.1.4 Eq. (6.20)/(6.21)：
+    #   (Λ̂_c)_I = Σ_{J=1}^{N_F} (|v·n| + c) ΔS，其中 J 遍历「该控制体的**所有**面」
+    # —— 与该面把本单元记成 owner 还是 neighbor 无关。只加到 owner 侧会让每个单元的
+    # 谱半径和少算约一半，dt 偏大约 2 倍（不够保守）；更严重的是，某个从不出现在 owner
+    # 侧的单元会得到 total = 0，被下面的兜底换成 1.0，dt 反而塌缩若干量级。
+    # spectral[:n_interior] 已是 max(左, 右)，两侧共用同一个值（通量雅可比谱半径对称）。
+    if n_interior:
+        total.index_add_(0, faces.neighbor[:n_interior], spectral[:n_interior])
     safe_total = torch.where(total > 0.0, total, torch.ones_like(total))
     dt_conv = cfl * (conserved.volume / safe_total)
     if viscous is None:

@@ -30,9 +30,24 @@
 「两个单元、一张面、owner=0 / neighbor=1」的拓扑，断言 `Δx = V/A` 而非 `V/1`；
 **变异检验**：关掉 neighbor 聚合，该测试立刻失败（Obtained 1.0 / Expected 4.0）。
 
-**同一模式还有一处未改**：`cfl_dt_per_cell` 里 `total` 只 `index_add` 到 `owner`，漏了
-`neighbor` 侧 —— 那会让每个单元的谱半径和少算一半，即 `dt` 偏大（不够保守）。它影响
-**全部**算例的步长，得单独评估并配套更新 dt 相关断言，不在本次改动内。
+**同一模式还有两处，一并修了**（都是「只累加 owner 侧」，Blazek 3rd ed §6.1.4
+Eq. (6.20)/(6.21) 明确是「该控制体的**所有**面」）：
+
+- `cfl_dt_per_cell` 的 `total`（对流谱半径和）：漏 `neighbor` 侧 ⇒ 每个单元少算约一半，
+  `dt` 偏大约 2 倍（**不够保守**）。修正后本算例（隐式路径，CFL=0.01）`dt` min 从
+  1.393e-11 升到 **2.077e-9（+149×）**，逐单元 dt 跨度 1.9e6 → **263**。
+- `jacobian._convective_stiffness`（LU-SGS 对角的对流阻尼 σ）：同样漏 `neighbor` 侧 ⇒
+  隐式耗散只有应有一半，大 CFL 下对角占优不足。这处是
+  `test_jacobian::test_convective_stiffness_matches_cfl_time_step` 这条**既有交叉断言**
+  当场抓出来的（它断的是 `σ == cfl/Δτ`，修了 cfl 后立刻报 50.1% 偏差）——该断言的
+  docstring 原本就写着「两者必须一致」。修完两者一致到 **1.9e-16**。
+
+三处同源，都源于「谱半径是整个单元面积分，与 owner/neighbor 标记无关」这一点被写成了
+`index_add_(0, owner, ...)` 就收工。
+
+**影响面**：`dt`（对流部分）与隐式 σ 对所有算例都减半/翻倍，属**行为变更**。三个算例回归：
+`test_time` / `test_local_stepping` / `test_euler_implicit` / `test_lusgs*` / `test_jacobian`
+共 53 条全过（无断言需要改）。
 
 ### Changed（写出的场量默认**有量纲**）
 

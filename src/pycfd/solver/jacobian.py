@@ -238,6 +238,12 @@ def _convective_stiffness(
         spectral = torch.cat([torch.maximum(spectral[:n_interior], other), spectral[n_interior:]])
     total = torch.zeros_like(state.volume)
     total.index_add_(0, owner, spectral)
+    # 内部面**两侧都要累加** —— 与 cfl.cfl_dt_per_cell 同一口径（Blazek §6.1.4
+    # Eq. 6.20/6.21：谱半径的求和遍历「该控制体的所有面」，与 owner/neighbor 标记无关）。
+    # 只加 owner 侧会让 σ_i 少算约一半，即隐式耗散只有应有的一半，LU-SGS 在大 CFL 下
+    # 对角占优不足。这条与步长估计的一致性由 test_jacobian 的交叉断言守着。
+    if n_interior:
+        total.index_add_(0, faces.neighbor[:n_interior], spectral[:n_interior])
     return total / state.volume
 
 
