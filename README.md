@@ -4,14 +4,22 @@
 
 ## 状态
 
-**M0 — 工程骨架与契约阶段。** 已实现：设计文档与数据契约、`core/`（`Runtime` / 错误层级 / 计时）、
-`mesh/` 的容器与几何度量、七条几何自检、CGNS 读取（HDF5 与 ADF、结构化与非结构、混合单元）。
+**求解链路已经打通**：1D 可压 Euler 与 2D/3D 粘性 Navier–Stokes 都能从算例 TOML 一路跑到
+出结果，显式与隐式推进都在。逐模块状态与「未实现」清单**以
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7 为唯一准绳**，此处只给概览：
 
-未实现：`solver/`、`case/`、`postprocess/` 全部，以及 `cli.py` 的 `run` / `check-mesh` 子命令；
-`testdata/`、`benches/` 两个目录尚未创建。
+- `core/` —— `Runtime(dtype, device)`、错误层级、计时
+- `mesh/` —— 容器与几何度量、七条几何自检、CGNS 读取（HDF5 / ADF、结构化 / 非结构、
+  BC patch）、结构化网格生成、非结构混合单元
+- `solver/` —— HLLC / Roe 面通量；MUSCL（结构化逐轴差分，非结构 GG/LSQ + 三档限幅）；
+  显式 RK4 / SSP-RK3；隐式后向 Euler + 块 LU-SGS；八种边界条件；粘性通量
+  （Sutherland / 常数粘度、`wall_no_slip` 含等温壁）
+- `case/` —— TOML 解析 + 校验 + 网格 / 初场构建
+- `postprocess/` —— `.vts` / `.vtu` / `series.pvd`、残差 CSV
+- `cli.py` —— `run` / `mesh check` / `mesh info`
 
-逐模块状态见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7，演进顺序见 §8。
-**当前还不能运行任何算例** —— `pycfd` 只支持 `--version`。
+**明确不做**（当前阶段，见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §2.2）：GUI、云服务、
+MPI 分布式并行、三维可压 NS 的生产级交付、混合精度自动调度。
 
 ## 定位
 
@@ -24,18 +32,7 @@
 | **契约优先** | 模块间只传冻结的张量容器，数组布局、单位、不变量集中定义 | Python 没有编译期的内存布局约束，张量契约就是这里的类型系统 |
 | **可验证** | 收敛阶、守恒性、Jacobian 自校验构成主测试面 | 覆盖率不等于正确性；数值程序的价值在误差阶与不变量 |
 
-## 能力规划
-
-| 阶段 | 能力 |
-|------|------|
-| M1 | 1D 可压 Euler；Roe / HLLC / Hanel–Van Leer；一阶 + MUSCL 重构；壁面 / 远场 / 入口出口边界；VTS 输出；残差曲线 |
-| M2 | 非结构 2D 混合单元；面几何与度量；VTU / PVD 时序输出；探针与守恒统计 |
-| M3 | 隐式推进；autograd 单元 Jacobian；LU-SGS 双扫；GMRES + 预条件；dual-time（BDF1/BDF2） |
-| M4 | GPU f32 加速档；`torch.compile`；性能基线与回归门槛 |
-
-**明确不做**（当前阶段，见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §2.2）：GUI、云服务、MPI 分布式并行、三维可压 NS 的生产级交付、混合精度自动调度。
-
-## 快速开始（骨架落地后可用）
+## 快速开始
 
 ```bash
 # 复用环境中已有的 torch，避免重复下载数 GB 的 wheel

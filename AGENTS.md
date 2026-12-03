@@ -10,9 +10,10 @@
 
 - **是什么**：基于 PyTorch 的有限体积 CFD 求解器，`mesh` / `solver` / `postprocess` 三模块主干。
 - **不是什么**：不是 GUI 应用、不是深度学习训练框架、不是通用 PDE 库。
-- **当前阶段**：M0（工程骨架与契约）。`core/`、`mesh/` 已实现；`solver/`、`case/`、`postprocess/`
-  与 `cli.py` 的子命令未实现。**逐模块状态以 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7 为唯一准绳**，
-  本文件不复制该表。任何「已实现」的表述都必须能被 `just ci` 或实际运行证实。
+- **当前阶段**：M1 / M2 的求解链路已打通；M3（隐式 LU-SGS）有可用实现，线性求解与 Jacobian
+  仍在推进；M4 的 `cuda` + `float32` 已提前可用。**逐模块状态与未实现清单以
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §7 为唯一准绳**，本文件不复制该表。
+  任何「已实现」的表述都必须能被 `just ci` 或实际运行证实。
 
 ## 2. 硬约束（违反即视为缺陷）
 
@@ -117,6 +118,7 @@ just ci         # 同 check 但不跑 fmt —— CI 与其它只读场景用这�
 - 无法验证时，明确写「未验证」及原因，不要用「应该可以」表述。
 - 性能结论必须附测量方式与规模（单元数、步数、设备、dtype）；不接受「感觉变快了」。
 - 数值结论必须附误差度量（L2 / L∞）与网格分辨率，否则不构成收敛性证据。
-- 主干 CI 全绿（`.github/workflows/ci.yml` 的 6 个 job）是「主干可用」的前提。`audit` 阻塞：
+- 主干 CI 全绿（`.github/workflows/ci.yml` 的 5 个 job：`check` / `matrix` / `slow` / `gpu` /
+  `audit`）是「主干可用」的前提。`audit` 阻塞：
   遇到 CVE 应升级依赖，或确认无影响后加 `--ignore-vuln` **并写明理由与复查日期**，
   不得改成 `continue-on-error` 了事。
