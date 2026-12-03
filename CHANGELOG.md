@@ -7,6 +7,40 @@
 
 ## [Unreleased]
 
+### Changed（写出的场量默认**有量纲**）
+
+之前 `.vtu` / `.vts` 里写的是求解器内部的**无量纲**值：`[freestream]` 给 p∞=457.819 Pa、
+T∞=57.242 K 的算例，ParaView 里读到的 `p` 是 `0.7143`（= 1/γ）、`T` 是 `1.0`。数值不算错，
+但没人能直接用，还得手边放一张参考量表去乘。
+
+改动：
+
+- `postprocess.FieldSelection` 新增 `scales: ReferenceScales | None`。给出时按各自的参考量
+  还原（`rho × rho_ref`、`u/v/w × U_ref`、`p × p_ref = γp∞`、`T × T_ref`、`E × p_ref`），
+  `Mach` 是无量纲比值、换算前后一致。
+- `cli` 的两处写盘（逐帧 `on_step` 与末态）都传 `scales=case.scales`，**这是默认口径**。
+- `postprocess` 因此 import `core.scaling` —— `core` 被所有层依赖（ARCHITECTURE §2.1），
+  依赖方向不变。
+
+**降级路径**：算例没有 `[freestream]` 时（纯无量纲，如 1D 激波管）参考量无从推导，
+`case.scales` 为 `None`，输出保持内部无量纲值。这是唯一会看到无量纲场的路径。
+
+**兼容性**：`write_vts` / `write_vtu` 的 `scales` 默认 `None`，不传时逐位保持旧行为 ——
+既有的 postprocess 测试与 `test_cli.py`（其 `_TINY_CASE` 没有 `[freestream]`）全部零改动。
+
+**实测**（`agent_space/dual_ellipsoid` 的 Ma=10.16 算例，跑 1 步后读回 `.vtu`）：
+
+| 量 | 输出值 | 来流物理值（ma10.16.json） |
+|---|---|---|
+| `p` min | 457.816 Pa | 457.819 |
+| `rho` mean | 0.0278712 kg/m³ | 0.0278674 |
+| `u` max | 1541.37 m/s | 1541.372 |
+
+即输出现已直接回到物理量；`p` max = 808.9 Pa 是第 1 步弓形激波处的初始瞬态。
+
+**未改动**：`residual.csv` 仍是无量纲残差（`residual_scales` 已存在但未接）。要它也有量纲
+是另一件事 —— 残差曲线看的是收敛趋势，量纲对判读帮助不大。
+
 ### Changed（更新过时的状态描述：README 状态段重写，「能力规划」节删除）
 
 `README.md` 的状态段还停在「M0 — 工程骨架与契约阶段 …… 当前还不能运行任何算例」，而实际上

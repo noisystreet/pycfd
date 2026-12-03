@@ -161,7 +161,12 @@ def _make_step_callback(
     from pycfd.solver.eos import IdealGas
 
     eos = IdealGas(gamma=case.physics.gamma)
-    selection = FieldSelection(names=case.output.fields, gamma=case.physics.gamma)
+    # 默认输出**有量纲**量（Pa / K / m·s⁻¹）：求解器内部一律无量纲（ADR 0003），
+    # 但用户打开 ParaView 时看到的是物理量。算例没给 [freestream] 时 case.scales
+    # 为 None（参考量无从推导，如纯无量纲的 Sod），自动退回内部无量纲值。
+    selection = FieldSelection(
+        names=case.output.fields, gamma=case.physics.gamma, scales=case.scales
+    )
 
     def dump(step: int, t: float, state: Conserved, residual_rms: float) -> None:
         if log is not None:
@@ -350,7 +355,12 @@ def _write_outputs(
     from pycfd.solver.eos import IdealGas
 
     primitive = IdealGas(gamma=case.physics.gamma).primitive(final)
-    selection = FieldSelection(names=case.output.fields, gamma=case.physics.gamma)
+    # 默认输出**有量纲**量（Pa / K / m·s⁻¹）：求解器内部一律无量纲（ADR 0003），
+    # 但用户打开 ParaView 时看到的是物理量。算例没给 [freestream] 时 case.scales
+    # 为 None（参考量无从推导，如纯无量纲的 Sod），自动退回内部无量纲值。
+    selection = FieldSelection(
+        names=case.output.fields, gamma=case.physics.gamma, scales=case.scales
+    )
 
     if isinstance(mesh, StructuredMesh):
         return str(

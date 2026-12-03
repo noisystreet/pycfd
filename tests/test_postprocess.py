@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from pycfd.core.runtime import DEFAULT_RUNTIME
+from pycfd.core.scaling import ReferenceScales
 from pycfd.mesh.cells import Cells
 from pycfd.mesh.loaders import build_structured
 from pycfd.mesh.topology import Faces
@@ -129,6 +130,56 @@ def test_write_vts_mach_requires_no_solver_import(tmp_path: Path) -> None:
     # u=0 处 Mach 必为 0；单元 1 的 rho=1.1（_fields 的线性分布），故 a=sqrt(1.4/1.1)
     assert grid.cell_data["Mach"][0] == pytest.approx(0.0)
     assert grid.cell_data["Mach"][1] == pytest.approx(0.5 / (1.4 / 1.1) ** 0.5, rel=1e-12)
+
+
+def test_fields_are_dimensional_when_scales_given(tmp_path: Path) -> None:
+    """给出 ``scales`` 时输出**有量纲**量：每个量乘自己的参考量，``Mach`` 不变。
+
+    这是 ``cli`` 的默认口径 —— 求解器内部一律无量纲（ADR 0003），但用户打开
+    ParaView 时看到的应该是 Pa / K / m·s⁻¹。不给 ``scales`` 时仍是内部无量纲值，
+    用于没有 ``[freestream]`` 的纯无量纲算例（如 Sod）。
+    """
+    pv = pytest.importorskip("pyvista")
+
+    mesh = build_structured((3,), ((0.0, 1.0),), DEFAULT_RUNTIME)
+    conserved, prim = _fields(len(mesh.cells), mesh.cells.volume)
+    scales = ReferenceScales.from_freestream(
+        pressure=1000.0, temperature=250.0, gamma=_GAMMA, gas_constant=287.0
+    )
+    names = ("rho", "u", "p", "T", "E", "Mach")
+
+    dim_path = write_vts(
+        tmp_path / "dim.vts",
+        mesh,
+        conserved,
+        prim,
+        FieldSelection(names=names, gamma=_GAMMA, scales=scales),
+    )
+    raw_path = write_vts(
+        tmp_path / "raw.vts",
+        mesh,
+        conserved,
+        prim,
+        FieldSelection(names=names, gamma=_GAMMA),
+    )
+
+    dim = pv.read(str(dim_path)).cell_data
+    raw = pv.read(str(raw_path)).cell_data
+
+    # 逐量乘**自己的**参考量：能量密度与压力同尺度，速度与密度各不同
+    assert dim["rho"][0] == pytest.approx(1.0 * scales.density)
+    assert dim["u"][1] == pytest.approx(0.5 * scales.velocity, rel=1e-12)
+    assert dim["p"][0] == pytest.approx(1.0 * scales.pressure)
+    assert dim["T"][0] == pytest.approx(1.0 * scales.temperature)
+    assert dim["E"][0] == pytest.approx(float(raw["E"][0]) * scales.energy_density, rel=1e-12)
+
+    # Mach 是无量纲比值：换算前后必须逐位相同
+    assert np.array_equal(dim["Mach"], raw["Mach"])
+
+    # 不给 scales ⇒ 逐位保持旧的无量纲行为
+    assert raw["rho"][0] == pytest.approx(1.0)
+    assert raw["u"][1] == pytest.approx(0.5)
+    assert raw["p"][0] == pytest.approx(1.0)
 
 
 def test_write_vts_2d_mesh(tmp_path: Path) -> None:

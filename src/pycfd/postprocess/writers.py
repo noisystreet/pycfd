@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from pycfd.core.errors import MissingOptionalDependency
+from pycfd.core.scaling import ReferenceScales
 from pycfd.mesh.structured import StructuredMesh
 from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.state import Conserved, Primitive
@@ -35,10 +36,31 @@ class FieldSelection:
 
     ``gamma`` 只有 ``Mach`` 需要（``a = sqrt(gamma * p / rho)``）。它由调用方显式
     给出，而不是从 `solver` 里取——见模块文档对依赖边界的说明。
+
+    Attributes:
+        names: 要写出的字段名，合法项见 ``_SUPPORTED``。
+        gamma: 比热比，仅 ``Mach`` 用。
+        scales: 无量纲化参考量（:class:`pycfd.core.scaling.ReferenceScales`）。
+            **给出时输出有量纲量**，这是 ``cli`` 的默认口径：求解器内部一律无量纲
+            （ADR 0003），但用户打开 ParaView 时看到的应该是 Pa / K / m·s⁻¹。
+            ``None`` 表示直接写内部无量纲值 —— 只在算例没有 ``[freestream]``
+            （参考量无从推导，如纯无量纲的 Sod 激波管）时才会发生。
+
+    各字段在给出 ``scales`` 后的单位：
+
+    ========== ==========================================
+    ``rho``    kg/m³      （``× rho_ref``）
+    ``u/v/w``  m/s        （``× U_ref``）
+    ``p``      Pa         （``× p_ref = γ p∞``）
+    ``T``      K          （``× T_ref``）
+    ``E``      J/m³       （能量密度，``× p_ref``）
+    ``Mach``   无量纲     （比值，换算前后相同）
+    ========== ==========================================
     """
 
     names: tuple[str, ...] = ("rho", "u", "p")
     gamma: float = 1.4
+    scales: ReferenceScales | None = None
 
     def __post_init__(self) -> None:
         unknown = [name for name in self.names if name not in _SUPPORTED]
@@ -98,19 +120,38 @@ def _xfastest_order(mesh: StructuredMesh) -> np.ndarray:
 def _field_arrays(
     conserved: Conserved, primitive: Primitive, selection: FieldSelection
 ) -> dict[str, np.ndarray]:
-    """按选择构造 ``名字 -> 数组``；只算被选中的，避免无谓的 sqrt。"""
+    """按选择构造 ``名字 -> 数组``；只算被选中的，避免无谓的 sqrt。
+
+    ``selection.scales`` 给出时按各自的参考量还原成有量纲（单位见
+    :class:`FieldSelection` 的表）。``Mach`` 是无量纲比值，用还原前的量算即可 ——
+    换算前后一致，因为 ``p_ref / rho_ref`` 恰为 ``U_ref²``。
+    """
     velocity = _to_numpy(primitive.vel)
     rho = _to_numpy(primitive.rho)
     pressure = _to_numpy(primitive.p)
+    temperature = _to_numpy(primitive.T)
+    energy = _to_numpy(conserved.q[:, 4])
+    # 先算 Mach：只有它不受还原影响
+    mach = np.sqrt((velocity**2).sum(axis=1)) / np.sqrt(selection.gamma * pressure / rho)
+
+    scales = selection.scales
+    if scales is not None:
+        # 逐量乘**自己的**参考量：能量与压力的尺度相同但速度不同，不能统一乘一个数
+        rho = rho * scales.density
+        velocity = velocity * scales.velocity
+        pressure = pressure * scales.pressure
+        temperature = temperature * scales.temperature
+        energy = energy * scales.energy_density
+
     available: dict[str, np.ndarray] = {
         "rho": rho,
         "u": velocity[:, 0],
         "v": velocity[:, 1],
         "w": velocity[:, 2],
         "p": pressure,
-        "T": _to_numpy(primitive.T),
-        "E": _to_numpy(conserved.q[:, 4]),
-        "Mach": np.sqrt((velocity**2).sum(axis=1)) / np.sqrt(selection.gamma * pressure / rho),
+        "T": temperature,
+        "E": energy,
+        "Mach": mach,
     }
     return {name: available[name] for name in selection.names}
 
