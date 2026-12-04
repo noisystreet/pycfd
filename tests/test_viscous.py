@@ -409,3 +409,80 @@ def test_viscous_flux_supports_lsq_gradient() -> None:
     by_lsq = viscous_flux(prim, mesh.faces, mesh.cells, model, gradient_method="lsq")
 
     assert torch.allclose(by_lsq, by_green_gauss, rtol=1e-9, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 薄片单元（大长宽比）—— 边界层第一层的形状
+# ---------------------------------------------------------------------------
+
+
+def _thin_slab(aspect: float) -> tuple[Faces, Cells]:
+    """一对**极扁**的相邻单元：厚 ``h = 1/aspect``、宽 ``L = 1``，内部面在 ``y = h``。
+
+    与 :func:`_skewed_pair` 互补：那个测「歪」（中心连线与法向不平行），这个测「扁」
+    （长宽比大）。``dual_ellipsoid`` 边界层第一层是 2.9 µm 厚、长宽比 118，正是这种形状，
+    而既有的粘性测试要么用均匀立方单元，要么用歪斜对，都覆盖不到它。
+    """
+    dtype = DEFAULT_RUNTIME.tensor([0.0]).dtype
+    h = 1.0 / aspect
+    width = 1.0
+    faces = Faces(
+        owner=torch.tensor([0]),
+        neighbor=torch.tensor([1]),
+        area=torch.tensor([width], dtype=dtype),
+        normal=torch.tensor([[0.0, 1.0, 0.0]], dtype=dtype),
+        center=torch.tensor([[0.0, h, 0.0]], dtype=dtype),
+        is_boundary=torch.tensor([False]),
+    )
+    cells = Cells(
+        volume=torch.tensor([width * h, width * h], dtype=dtype),
+        center=torch.tensor([[0.0, 0.5 * h, 0.0], [0.0, 1.5 * h, 0.0]], dtype=dtype),
+    )
+    return faces, cells
+
+
+@pytest.mark.parametrize("aspect", [1.0, 1.0e2, 1.0e3, 1.0e4])
+def test_thin_slab_face_gradient_is_exact_for_linear_field(aspect: float) -> None:
+    """薄片上线性场的法向梯度必须精确，且**与长宽比无关**。
+
+    线性场 ⇒ Green–Gauss 在任意网格上都精确（散度定理），差商也精确。若薄片上出现
+    ``1/h`` 量级的漂移，说明体积/面积口径或梯度装配在薄片形状上出了问题。
+    """
+    slope = 2.5
+    faces, cells = _thin_slab(aspect)
+    h = 1.0 / aspect
+    field = torch.tensor([[slope * 0.5 * h], [slope * 1.5 * h]], dtype=torch.float64)
+    grad_face = torch.tensor([[0.0, slope, 0.0]], dtype=torch.float64)
+
+    got = _face_normal_gradient(field, faces, cells, grad_face=grad_face)
+
+    assert float(got[0, 0]) == pytest.approx(slope, rel=1e-12)
+
+
+@pytest.mark.parametrize("aspect", [1.0, 1.0e2, 1.0e3, 1.0e4])
+def test_thin_slab_couette_flux_is_independent_of_aspect_ratio(aspect: float) -> None:
+    """薄片上的 Couette 剪应力通量只由 ``μ·S`` 决定，**不随长宽比变化**。
+
+    ``u = (S·y, 0, 0)``（切向），面法向 ``(0,1,0)`` ⇒ ``τ_xy = μ̂/Re · S``，动量 x 分量
+    ``-(τ·n)_x·A = -(S/Re)·L``。几何多扁都不该改变这个值 —— 若实现里混入了 ``V`` 或
+    ``1/h``，通量会随 ``aspect`` 漂移，这条会立刻报出来。
+    """
+    slope = 2.0
+    reynolds = 50.0
+    faces, cells = _thin_slab(aspect)
+    h = 1.0 / aspect
+    prim = Primitive(
+        rho=torch.tensor([1.0, 1.0], dtype=torch.float64),
+        vel=torch.tensor(
+            [[slope * 0.5 * h, 0.0, 0.0], [slope * 1.5 * h, 0.0, 0.0]], dtype=torch.float64
+        ),
+        p=torch.tensor([1.0, 1.0], dtype=torch.float64),
+        T=torch.tensor([1.0, 1.0], dtype=torch.float64),
+    )
+
+    flux = viscous_flux(prim, faces, cells, _model(reynolds))
+
+    # 面积 A = L = 1；μ̂(T*=1) = 1 ⇒ 动量 x 分量 = -(S/Re)
+    assert float(flux[0, 1]) == pytest.approx(-slope / reynolds, rel=1e-12)
+    # 动量 y 分量（法向）应为 0：u_y ≡ 0，且 div 项 -2/3 μ(∇·u) 也为 0
+    assert float(flux[0, 2]) == pytest.approx(0.0, abs=1e-15)
