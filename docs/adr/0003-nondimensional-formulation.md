@@ -109,8 +109,10 @@ $\hat p=1/\gamma$、$\hat t=0.2/t_{\text{ref}}$，算例文件失去与文献初
 - **每个容器都必须明确自己存的是无量纲量**。`DATA_MODEL` §5 的 `Conserved` / `Primitive` /
   `Residual` 改为无量纲口径，容器 docstring 必须写明。
 - 输出若需 SI，转换是显式一步；漏转会让用户拿到无量纲数却以为是 SI。
-- 算例必须给 `[freestream]`（mach/pressure/temperature），否则无法构造参考量。
-  这是新增的必填项 —— `CASE_FORMAT` §5 需相应更新。
+- 需要参考量的算例要给 `[freestream]`（mach/pressure/temperature）。它是**可选段**：
+  给了就按 SI 读入并归一化，没给就视为「数值本身已是无量纲」（§2.4）。只有
+  `model = "navier_stokes"` 时才是**必需**的 —— `S* = S/T_ref` 的 `T_ref` 只能取 `T_∞`。
+  见 `CASE_FORMAT` §5.2。
 - 参考量由物性推出，改动 `[freestream]` 会隐式改变所有无量纲参数的解释。
   因此 `case/` 必须在日志中打印完整参考量，供核对。
 

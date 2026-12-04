@@ -1,6 +1,7 @@
 # pycfd 架构设计
 
-> 版本：v0.1 设计基线 · 状态：M0（文档与契约，数值内核未实现）
+> 版本：v0.1 设计基线 · 状态：M1/M2 求解链路已打通，M3（隐式 LU-SGS）可用，
+> M4 的 `cuda` + `float32` 提前可用（逐模块见 §7）
 > 相关：[DATA_MODEL.md](DATA_MODEL.md)（张量契约）· [CASE_FORMAT.md](CASE_FORMAT.md)（算例格式）· [TESTING.md](TESTING.md)（测试策略）· [adr/](adr/)
 
 ---
@@ -99,7 +100,8 @@
 ```
 core/                            （★ = 已实现；未标 ★ 者为目标态，尚未创建）
   runtime.py      ★ Runtime(dtype, device)；唯一允许出现默认 dtype/device 的地方
-  errors.py       ★ PyCfdError 基类；CaseError / MeshError / SolverError / IoError / MissingOptionalDependency
+  errors.py       ★ PyCfdError 基类；CaseError / MeshError / SolverError / IoError / ...
+  scaling.py      ★ ReferenceScales：SI ↔ 无量纲换算（参考量由 [freestream] 推出）
   timing.py       ★ 段计时，供日志与性能基线使用
 
 mesh/                            （★ = 已实现）
@@ -111,31 +113,41 @@ mesh/                            （★ = 已实现）
   cgns_bc.py      ★ ZoneBC 读取（仅 h5py）；结构化顶点范围 → 局部面号 → 全局面号
   loaders.py      ★ 单元→面拓扑（build_faces）、均匀结构化网格生成（build_structured）、
                     CGNS 读取（HDF5 / ADF）；VTK 为可选依赖
+  transform.py    ★ scale_mesh：建模单位 → m（长度/面积/体积按维度缩放，法向不变）
   structured.py   ★ StructuredMesh：Faces/Cells/patches + shape + index(i,j,k)
   unstructured.py ★ UnstructuredMesh：Faces/Cells/patches
 
 solver/
-  state.py        ★ Conserved / Primitive / Residual（冻结容器）
+  state.py        ★ Conserved / Primitive / Residual / SolverState（冻结容器）
   eos.py          ★ IdealGas
-  flux/           ★ hllc.py（一阶 HLLC）；roe.py / hanel.py 未实现
+  flux/           ★ hllc.py · roe.py（FDS + Harten 熵修正）· _core.py；hanel.py 未实现
   reconstruct.py  ★ MUSCL 重构（结构化逐轴受限斜率 / 非结构 Green–Gauss + 比例限幅）
   gradient.py     ★ 单元格梯度（Green–Gauss / 逆距离加权最小二乘，面-单元散射）
   limiters.py     ★ minmod / van Leer / van Albada（向量化纯函数）
-  bc.py           ★ 边界 ghost：wall / symmetry / inlet / outlet / farfield
+  bc.py           ★ 边界 ghost：wall / wall_no_slip / symmetry / inlet / outlet /
+                    farfield / supersonic_outlet / periodic
   assemble.py     ★ assemble_residual：面通量 → index_add_ 散射（内部重构 + 边界 ghost）
+  operator.py     ★ 空间算子协议：显式与隐式共用的 dU/dt 入口
+  viscosity.py    ★ Sutherland / 常数粘度的无量纲 mu_hat(T_hat)
+  viscous.py      ★ 面粘性通量（应力 + 导热）与显式扩散步长限制
   jacobian.py     ★ 块 Jacobian（面级 5×5 块 + 块对角，一阶；ADR 0005）
-  time/           ★ rk4.py · ssp_rk3.py · cfl.py · integrate.py；euler.py / dual_time.py 未实现
+  time/           ★ rk4.py · ssp_rk3.py · euler.py（隐式伪时间）· cfl.py ·
+                    step_size.py · integrate.py；dual_time.py 未实现
   linalg/         ★ sparse.py · lusgs.py（块 LU-SGS，分层双扫）；gmres.py / precond.py 未实现
+  torch_compile.py ★ 可选：给热路径挂 torch.compile（[numerics] compile = "all"）
 
 postprocess/
-  writers.py      ★ write_vts（结构化网格 → .vts；pyvista 为可选依赖）
-  residual.py     ★ 残差 CSV
-  write_vtu.py / write_pvd.py / probe.py / conservation.py   未实现
+  writers.py      ★ write_vts（结构化）/ write_vtu（非结构）；pyvista 为可选依赖
+  pvd.py          ★ write_pvd：ParaView 时序索引 series.pvd（timestep 为物理秒）
+  residual.py     ★ 残差 CSV 与残差曲线
+  probe.py / conservation.py   未实现
 
 case/
   schema.py       ★ 配置容器（Case 及各段 frozen dataclass）
-  parse.py        ★ TOML 解析 + CASE_FORMAT §13 的 14 条校验
-  build.py        ★ 配置 → 张量（网格 / 初场 / patch 双向核对）
+  parse.py        ★ TOML 解析 + CASE_FORMAT §13 的校验，并把 SI 的 t_end 换算成 t*
+  build.py        ★ 配置 → 张量（网格 / 初场 / 边界）；SI 输入按参考量归一化
+
+cli.py            ★ argparse → load_case → build_* → integrate → write_*（只做串联与退出码）
 ```
 
 **边界说明**：`mesh/boundary.py` 放 `BoundaryKind` 与 patch 几何；**BC 的数值实现**（ghost 构造、入口/出口外推、壁面反射）归 `solver/`，因为它是离散格式的一部分，与通量、重构同层。
@@ -158,12 +170,13 @@ case/
 ① cli.py
    argparse → --case tests/data/sod.toml --device cpu --dtype float64
    ↓
-② case.load_case(path) -> CaseSpec
-   tomllib 解析 → validate（未知键/枚举/区间）→ 构建 MeshSpec + SolverConfig
+② case.load_case(path) -> Case
+   tomllib 解析 → 校验（未知键/枚举/区间）→ Case（各段 frozen dataclass + scales）
+   有 [freestream] 时：t_end 由秒换算成 t*（[initial] / [boundary.*] 留给 ④ 换算）
    ↓
-③ mesh 构建（由 MeshSpec 决定路径）
+③ case.build_mesh(case, runtime)（按 case.mesh.kind 分支）
    结构化：nx/ny + 区间 → StructuredMesh
-   文件：  loaders.load_vts/load_vtu → UnstructuredMesh
+   文件：  loaders.load_cgns → UnstructuredMesh，再按 [mesh].scale 换算单位
    产出：  Faces + Cells + BoundaryPatch 列表（已常驻目标 device，dtype 统一）
    ↓
 ④ solver 初始化
@@ -190,7 +203,7 @@ case/
 
 ## 7. 模块状态表（当前状态）
 
-> **最后核对**：commit `b20e1fe`。任何「已实现」的表述必须能被 `just check`
+> **最后核对**：`[freestream]` 输入归一化落地后的工作树。任何「已实现」的表述必须能被 `just check`
 > 或实际运行证实；与代码不符时以代码为准，并回来修正本表。
 
 | 模块 | 状态 | 说明 |
@@ -202,21 +215,24 @@ case/
 | `mesh/` 结构化网格生成 | **已实现（M1）** | `build_structured`：1D/2D/3D 均匀网格，内部展开成六面体 |
 | `mesh/` 非结构网格 | **已实现（M2）** | `UnstructuredMesh`：混合单元、面几何、度量；69412 单元实跑验证 |
 | `solver/` 残差装配 | **已实现（M1/M2）** | HLLC / Roe 面通量 → `index_add_` 散射；可选并入预计算的粘性面通量 |
-| `solver/` 通量 | 部分实现（M1） | HLLC、Roe（FDS + Harten 熵修正）；Hanel 未实现 |
+| `solver/` 通量 | 部分实现（M1） | HLLC、Roe（FDS + Harten 熵修正）已实现；Hanel 未实现 |
 | `solver/` 重构与限制器 | **已实现（M1/M2）** | 结构化逐轴差分；非结构 GG/LSQ 梯度 + 限幅（`muscl` 须配 SSP） |
-| `solver/` 时间推进（显式） | 部分实现（M1/M2） | RK4 / SSP-RK3 + CFL（含扩散限制）、局部步长；一次 Euler 未实现 |
+| `solver/` 时间推进（显式） | **已实现（M1/M2）** | RK4 / SSP-RK3 + CFL（含扩散限制）、局部步长 |
 | `solver/` 边界条件 | **已实现（M1/M2）** | 八种全实现（含 `periodic`、等温壁、`supersonic_outlet`） |
 | `solver/` 时间推进（隐式） | **已实现（M3）** | `scheme="euler"`：后向 Euler 伪时间 + 块 LU-SGS；`dual-time` 未实现 |
 | `solver/` 线性求解 | 部分（M3 起步） | `sparse.py` · `lusgs.py`（分层双扫 + 5×5 块求解）；`gmres`/`precond` 待做 |
 | `solver/` Jacobian | 部分（M3 起步） | 面级 5×5 块 + 块对角（一阶）；与稠密 `jacrev` 对账 `rtol=1e-8` 通过 |
 | `solver/` 粘性（NS） | **已实现（M2）** | Sutherland / 常数粘度、应力 + 导热通量、`wall_no_slip`、显式扩散步长 |
 | `postprocess/` | 部分实现（M1） | `.vts` / `.vtu` / `series.pvd`、残差 CSV；探针 / 守恒统计未实现 |
-| `case/` | **已实现（M1/M2）** | TOML 解析 + §13 校验 + 网格/初场构建；`[initial]` 三种 kind；`[restart]` 未实现 |
+| `case/` | **已实现（M1/M2）** | 解析 + 校验 + 网格/初场构建；SI 输入归一化（§5.2）；`[restart]` 未实现 |
 | `cli.py` | 部分实现（M1） | `run` / `mesh check` / `mesh info` / `--version`；逐帧 `.vts` 未实现 |
 | 加速 | 部分实现（M4 提前） | `cuda` + `float32` 可用并已用于 M2 算例；**无性能基线** |
 | 工程配置 | **已创建** | `pyproject.toml` / `justfile` / `pre-commit` / CI（含 `slow` 非阻塞 job） |
 
 > 本表随实现推进更新，是模块状态的**唯一准绳**（AGENTS §1）。
+>
+> `case/` 的 `[initial]` 支持 `uniform` / `piecewise` / `file`；给 `[freestream]` 时
+> 初场 / 边界状态 / `outlet.p` / 壁温 / `t_end` 都按 SI 读入并归一化（CASE_FORMAT §5.2）。
 
 ## 8. 演进路线
 
@@ -240,7 +256,7 @@ M0 严格不写数值算法——骨架的作用是让 M1 的迭代成本低，�
 | 新时间格式 | `solver/time/` 加一个实现 `TimeIntegrator` 协议的对象 | `assemble.py` |
 | 新线性求解器 | `solver/linalg/` 加实现，与 `gmres` 同签名 | `time/` 的调用点 |
 | 新输出格式 | `postprocess/` 加 writer | `solver/` 任何文件 |
-| 新算例字段 | `docs/CASE_FORMAT.md` → `case/spec.py` → `case/validate.py` | `solver/` 的数值代码 |
+| 新算例字段 | `docs/CASE_FORMAT.md` → `case/schema.py` → `case/parse.py` | `solver/` 的数值代码 |
 
 **共同约束**：新增张量必须先登记到 `docs/DATA_MODEL.md`（形状、dtype、单位、不变量），再写代码。
 

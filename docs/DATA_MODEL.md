@@ -203,18 +203,21 @@ class Conserved:
 class SolverState:
     conserved: Conserved
     step: int                    # 已完成的时间步数
-    time: float                  # 物理时间，s
+    time: float                  # 无量纲物理时间 t*（t = t*·t_ref 才回到秒）
     dt: float                    # 本步时间步长，s
     residual_norm: dict[str, float]  # {"rho": ..., "E": ...} L2 范数，仅用于日志/收敛
 ```
 
 `residual_norm` 是**纯标量诊断**，允许是 `dict`——它是日志输出而非数值路径。这是 §1 铁律 2 的唯一例外，且只允许出现在 `SolverState` 这一处。
 
-### 5.5 `SolverConfig` —— 数值配置
+### 5.5 数值配置 —— `TimeConfig` / `NumericsConfig` / `ComputeConfig`
 
-由 `case/` 构建，来自 TOML 的 `[time]` / `[numerics]` / `[compute]`。字段定义见 [CASE_FORMAT.md](CASE_FORMAT.md)。
+由 `case/` 构建，分别来自 TOML 的 `[time]` / `[numerics]` / `[compute]`（容器的权威定义在
+`case/schema.py`，字段语义见 [CASE_FORMAT.md](CASE_FORMAT.md)）。**没有**统一的 `SolverConfig`
+聚合容器：`cli.py` 把它们逐字段接进 `IntegrateOptions`，少接一个就是「配了不生效」。
 
 **配置对象必须在构造时完成校验**（`cfl > 0`、`gamma > 1`、枚举值合法），不允许在时间循环内部发现非法值。
+`TimeConfig.t_end` 在 `case/parse.py` 里已由秒换算成 `t*`，下游看到的一律是求解器口径。
 
 ### 5.6 单元格梯度 —— 中间量，不进模块边界
 

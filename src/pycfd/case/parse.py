@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -420,8 +421,10 @@ def _check_reference_scales(
     **挡住未来的改动**：谁把 ``T_ref`` 改成 ``T_suth``、或把 ``p_ref`` 改成
     ``rho U^2 / 2``，这里立刻炸，而不是等物理量静默错位几个量级才发现。
 
-    注意它校验的是「参考量内部自洽」，**不是**「算例输入已被换算」—— 后者（把算例里写的
-    有量纲 ``rho``/``p`` 除以参考量）尚未实现，见 CASE_FORMAT §5.2 的说明。
+    注意它校验的是「参考量内部自洽」，**不是**「算例输入换算得对」—— 后者由
+    :func:`pycfd.case.build._nondimensional_state` 与 ``_nondimensional_pressure``
+    在构建张量时完成（CASE_FORMAT §5.2），并由 ``tests/test_case_scaling.py``
+    用「SI 写法 ≡ 无量纲写法」逐位比对钉住。
     """
     rho_inf = freestream.pressure / (physics.gas_constant * freestream.temperature)
     expected_pressure = 1.0 / physics.gamma
@@ -724,6 +727,18 @@ def _parse_output(raw: dict[str, Any], name: str, source: Path) -> OutputConfig:
     )
 
 
+def _nondimensional_time(config: TimeConfig, scales: ReferenceScales | None) -> TimeConfig:
+    """把 ``[time].t_end``（SI 秒）换算成求解器口径 ``t* = t / t_ref``。
+
+    与 ``[initial]`` / ``[boundary.*]`` 同一口径（CASE_FORMAT §5.2）：给了
+    ``[freestream]`` 就按秒读入，没有则数值本身就是 ``t*``。``max_steps`` 不是时间，
+    原样透传。
+    """
+    if scales is None or config.t_end is None:
+        return config
+    return replace(config, t_end=scales.to_nondimensional_time(config.t_end))
+
+
 def load_case(path: str | Path) -> Case:
     """读取并校验算例文件。
 
@@ -795,6 +810,11 @@ def load_case(path: str | Path) -> Case:
 
     _check_viscous_fields(physics_config, section("physics"), freestream, source)
 
+    scales = _build_scales(freestream, physics_config, source)
+    # [time].t_end 与 [initial] / [boundary.*] 同一口径：给了 [freestream] 就按秒读入，
+    # 这里换算成 t*；没有 [freestream] 时数值本身就是 t*（CASE_FORMAT §5.2）。
+    time_config = _nondimensional_time(time_config, scales)
+
     return Case(
         name=name,
         source=source,
@@ -807,5 +827,5 @@ def load_case(path: str | Path) -> Case:
         numerics=numerics,
         output=_parse_output(section("output"), name, source),
         freestream=freestream,
-        scales=_build_scales(freestream, physics_config, source),
+        scales=scales,
     )

@@ -79,6 +79,10 @@ class PhysicsConfig:
 class StateSpec:
     """一个原始量状态：``rho, u, v, w, p``。
 
+    单位是 **SI**：密度 kg/m³、速度 m/s、静压 Pa（CASE_FORMAT §6）。给了
+    ``[freestream]`` 时由 :mod:`pycfd.case.build` 除以 ``rho_ref`` / ``U_ref`` /
+    ``p_ref``；没给时数值本身已是无量纲值。
+
     只接受原始量，不接受守恒量 —— 用户写错分量的概率远低于写错 ``rho*E``
     的换算（CASE_FORMAT §6）。
     """
@@ -106,7 +110,15 @@ class InitialConfig:
 class BoundarySpec:
     """一个 ``[boundary.<name>]`` 段。
 
+    三个传递数值的属性（``state`` / ``pressure`` / ``temperature``）口径一致：有
+    ``[freestream]`` 时按 **SI** 写（kg/m³、m/s、Pa、K），由
+    :func:`pycfd.case.build.build_boundary_regions` 用同一套参考量归一到求解器口径；
+    没有时按无量纲值读。
+
     Attributes:
+        state: ``inlet`` / ``farfield`` 的来流状态，SI 原始量 ``rho, u, v, w, p``。
+        pressure: ``outlet`` 的静压，Pa。**会真的生效** —— 必须与当地初始压力一致，
+            否则边界上凭空出现压力阶跃、波反射回计算域（CASE_FORMAT §7）。
         temperature: 壁面温度。``wall_no_slip`` 用：给出即**等温壁**，不给则绝热。
             口径与其它输入一致 —— 有 ``[freestream]`` 时是 K（由 ``case/`` 归一到
             ``T_ref = T_∞``），没有时按无量纲 ``T_hat`` 读。归一化在
@@ -231,9 +243,15 @@ class Case:
             ``R* = 1/gamma``），所以算例不单独声明参考量。
 
     Note:
-        ``scales`` 目前只用于（a）打印参考量摘要、（b）给 Sutherland 提供 ``T_ref``
-        （``S* = S/T_ref``）。**``build_initial`` 仍直接使用算例里写的数值** —— 即
-        「给了 ``[freestream]`` 也不做输入换算」，那一步尚未实现。
+        ``scales`` 有三处用途：（a）打印参考量摘要；（b）给 Sutherland 提供 ``T_ref``
+        （``S* = S/T_ref``）；（c）把算例里按 **SI** 写的输入（``[initial]`` 的状态、
+        ``[boundary.inlet/farfield].state``、``[boundary.outlet].p``、等温壁
+        ``temperature``、``[time].t_end``）除以参考量归一成求解器口径 —— 换算集中在
+        `pycfd.case.build`（``t_end`` 在 `pycfd.case.parse`，因为它是标量配置），
+        下游拿到的仍是无量纲量。
+
+        仍未换算的只有一类，见 CASE_FORMAT §5.2：``[initial] kind = "file"`` 的
+        ``.npz`` 守恒量（本身就是无量纲量）。
     """
 
     name: str

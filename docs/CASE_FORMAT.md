@@ -12,7 +12,7 @@
 | 项 | 规定 |
 |----|------|
 | 格式 | TOML，用标准库 `tomllib` 解析（无第三方依赖） |
-| 单位 | **有量纲 SI**：m / s / kg / Pa / K。不做隐式换算（见 DATA_MODEL §2） |
+| 单位 | **有量纲 SI**：m / s / kg / Pa / K；给了 `[freestream]` 时由 `case/` 归一化（§5.2），不用自己换算 |
 | 编码 | UTF-8 |
 | **未知键** | **报错**（`CaseError`），不静默忽略。拼错的键必须被拒绝，否则用户改了参数却没生效 |
 | 缺失键 | 无默认值的必填键缺失即报错；有默认值的在 §4 表中标注「默认」 |
@@ -76,7 +76,7 @@ dtype  = "float64"  # f32 为加速档，残差收敛性需自行确认
 |----|------|------|------|
 | `kind` | str | 必填 | `"file"` |
 | `path` | str | 必填 | 相对路径，相对算例文件所在目录 |
-| `format` | str | `"auto"` | `auto` / `vts` / `vtu` / `cgns` |
+| `format` | str | `"auto"` | `auto` / `cgns`（`vts` / `vtu` 合法但尚未接线，配了报错） |
 | `scale` | float | `1.0` | `> 0`，长度缩放因子 |
 
 `auto` 按扩展名推断。读取失败抛 `IoError` 并指明文件与所需可选依赖。
@@ -85,8 +85,10 @@ dtype  = "float64"  # f32 为加速档，残差收敛性需自行确认
 长度 ×s、面积 ×s²、体积 ×s³，法向不变（见 `mesh/transform.py`）。漏掉某一维不会报错，
 只会让 CFL 步长或体积静默算错，所以这一项有专门的单测逐维钉住比值。
 
-`cgns` 的**读取**已在 `mesh/loaders.py` 实现（HDF5 与 ADF 容器、结构化与非结构网格、
-hexahedron / tetra / wedge / pyramid 混合单元）；`case/` 侧的接线与校验尚未实现。
+`cgns` 的读取（`mesh/loaders.py`：HDF5 与 ADF 容器、结构化与非结构网格、hexahedron /
+tetra / wedge / pyramid 混合单元）与 `case/` 侧接线（`build_mesh` 走 `load_cgns` + `scale_mesh`）
+都已实现。**`vts` / `vtu` 仍未接线**：`parse` 的 `_IMPLEMENTED["mesh.format"]` 只放行
+`auto` / `cgns`，写这两个值会明确报「尚未实现」，不会静默退回 `auto`。
 
 ## 5. `[physics]` / `[freestream]` —— 物性与来流
 
@@ -141,18 +143,33 @@ Sutherland 又要求 `mu_ref = mu(T_∞)`。两者必须相等，因此**给 `Re
 
 - **给了 `[freestream]`**：`case/` 推出参考量（`L_ref = 1`、`U_ref = a_∞`、
   `p_ref = γ·p_∞`、`T_ref = T_∞`）存入 `case.scales`，日志打印完整参考量，并由
-  `T_ref` 供 Sutherland 计算 `S*`。
-- **没给 `[freestream]`**：`case.scales = None`，`case/` 不做任何缩放。以无量纲形式
-  定义的经典算例（Sod 激波管等）走这条分支。
+  `T_ref` 供 Sutherland 计算 `S*`。**同时把下列输入按 SI 读入并归一化**：
 
-> **⚠️ 输入换算尚未实现。** 上面「按 SI 有量纲读入并归一化」是**目标形态**，当前
-> `build_initial` / `build_boundary_regions` 仍**直接使用算例里写的数值**，不会除以参考量。
-> 也就是说，给了 `[freestream]` 的算例，`[initial]` / `[boundary.*]` 里的 `rho`/`u`/`p`
-> 仍必须写成**无量纲值**；参考量目前只用于日志摘要与 `T_ref`（Sutherland 用）。
-> 这一步的落地随粘性通量一起做，届时本节会去掉本告警。
->
-> `load_case` 已对参考量做**自洽性断言**（`T*_∞ = rho*_∞ = u*_∞ = 1`、
-> `p*_∞ = R* = 1/γ`），防的是参考量推导本身被改错，**不是**输入换算。
+  | 输入 | 单位 | 归一化 |
+  |------|------|--------|
+  | `[initial.*]` 的状态 | kg/m³、m/s、Pa | `÷ rho_ref` / `÷ U_ref` / `÷ p_ref` |
+  | `[boundary.*.state]`（inlet / farfield） | 同上 | 同上 |
+  | `[boundary.outlet].p` | Pa | `÷ p_ref` |
+  | 等温壁 `[boundary.*].temperature` | K | `÷ T_ref` |
+  | `[time].t_end` | s | `÷ t_ref`（`t_ref = 1/U_ref`） |
+
+- **没给 `[freestream]`**：`case.scales = None`，`case/` 不做任何缩放，写下的数值直接
+  就是求解器口径。以无量纲形式定义的经典算例（Sod 激波管等）走这条分支。
+
+换算只有一处实现：`case/build.py` 的 `_nondimensional_state`、`_nondimensional_pressure`
+与 `_nondimensional_wall_temperature`。`tests/test_case_scaling.py` 用「同一物理状态写成
+SI 与写成无量纲，`build_initial` 的 `q` 必须一致」把这套口径钉住。
+
+> **仍未换算的一处**（写在这里，免得被读成 bug）：`[initial] kind = "file"` 的 `.npz`
+> 里是**无量纲守恒量** `q`（`[rho, rho*u, rho*v, rho*w, E]`，分量分别按 `rho_ref`、
+> `rho_ref·U_ref`、`p_ref` 归一）。这条路径由脚本生成初场，量纲由调用方自己保证。
+
+**输出侧的时间同口径**：`residual.csv` 的 `time` 列与 `series.pvd` 的 `timestep`
+在有 `[freestream]` 时是**物理秒**（`t = t*·t_ref`），可以直接和 `[time].t_end` 对照；
+没有 `[freestream]` 时就是内部的 `t*`。
+
+`load_case` 还对参考量做**自洽性断言**（`T*_∞ = rho*_∞ = u*_∞ = 1`、`p*_∞ = R* = 1/γ`），
+挡的是参考量推导本身被改错 —— 它不负责输入换算。
 
 因此 `sod.toml` **不需要** `[freestream]`：它的 `rho=1.0 / p=1.0 / t_end=0.2` 本身就是
 标准无量纲初值；而 `channel2d.toml` 这类物理尺度明确的算例必须给。
@@ -175,6 +192,8 @@ Sutherland 又要求 `mu_ref = mu(T_∞)`。两者必须相等，因此**给 `Re
 | `w` | float | 默认 `0.0` | z 速度 |
 | `p` | float | `> 0` | 静压 Pa |
 
+> 下面是**无量纲算例**（没有 `[freestream]`）的写法，数值直接进求解器：
+
 ```toml
 [initial]
 kind  = "piecewise"
@@ -190,6 +209,26 @@ rho = 0.125
 u   = 0.0
 p   = 0.1
 ```
+
+有量纲算例写**物理值**（给了 `[freestream]`）：
+
+```toml
+[freestream]
+mach        = 3.0
+pressure    = 8616.0     # Pa
+temperature = 300.0      # K
+
+[initial]
+kind = "uniform"
+
+[initial.state]
+rho = 0.10007            # kg/m^3，= p∞/(R·T∞)
+u   = 1041.57            # m/s，= M·a∞
+p   = 8616.0             # Pa
+```
+
+`case/` 会除以 `rho_ref` / `U_ref` / `p_ref`，进求解器的仍是 `rho* = 1`、`u* = 3`、
+`p* = 1/γ`（§5.2）。`[boundary.inlet/farfield].state` 口径与这里完全一致。
 
 **只接受原始量输入**（`rho, u, v, w, p`），不接受守恒量。用户写错分量的概率远低于写错 `rho*E` 的换算。
 
@@ -209,7 +248,7 @@ p   = 0.1
 | `wall_no_slip` | 可选 `temperature`（等温壁；不给则绝热） |
 | `farfield` | `[boundary.<name>.state]`：`rho, u, v, w, p` |
 | `inlet` | `[boundary.<name>.state]`：同上 |
-| `outlet` | `p`（静压） |
+| `outlet` | `p`（静压，Pa；有 `[freestream]` 时归一化到 `p_ref`） |
 | `symmetry` | 无 |
 | `periodic` | `pair`（字符串，指向配对的另一个 patch 名） |
 
@@ -252,8 +291,8 @@ p    = 1.0
 
 **壁面热边界**：`wall_no_slip` 默认**绝热**（温度零梯度，壁面无热流）；给出
 `temperature` 即变成**等温壁**。口径与其它输入一致 —— 有 `[freestream]` 时填 K（`case/`
-除掉 `T_ref = T_∞`），没有时按无量纲 `T_hat` 读。换算只在 `build_boundary_regions`
-一处发生，求解器只看见 `T_hat`。
+除掉 `T_ref = T_∞`），没有时按无量纲 `T_hat` 读。**壁温**换算只在
+`build_boundary_regions` 一处发生，求解器只看见 `T_hat`（其余输入见 §5.2 的表）。
 
 ```toml
 [boundary.y_min]
@@ -279,6 +318,8 @@ temperature = 280.0    # K（有 [freestream] 时）；不给则绝热
 - **`outlet` 的 `p` 会真的生效**。它必须与当地初始压力一致，否则会在边界凭空造出
   压力阶跃、波反射回计算域。`tests/data/sod.toml` 曾把右端写成 `p = 1.0`（实际是 0.1），
   在零梯度路径下这个错误不显形，接通 ghost 后 L1 立刻从 0.0025 涨到 0.1077。
+  有 `[freestream]` 时这里写 **Pa**，`case/` 除以 `p_ref` 后与 `[initial]` 用的是同一套
+  参考量（§5.2）—— 两边都按 SI 填就不会出现「一个说 Pa、一个说无量纲」的错配。
 - `farfield` 的入流/出流判断是简化的：严格做法要按 1D Riemann 不变量区分声波方向，
   亚声速出口在强逆压梯度下会与严格解有偏差。
 
@@ -288,7 +329,7 @@ temperature = 280.0    # K（有 [freestream] 时）；不给则绝热
 |----|------|------|------|
 | `scheme` | str | 必填 | `rk4` / `ssp_rk3`（M1） / `euler`（M3，隐式伪时间） / `dual_time`（未实现） |
 | `cfl` | float | 必填 | `> 0`；`scheme="euler"` 时含义是**伪时间** CFL（不受显式稳定界约束，上限 `1e4`） |
-| `t_end` | float | 与 `max_steps` 二选一 | `> 0`，单位 s |
+| `t_end` | float | 与 `max_steps` 二选一 | `> 0`；有 `[freestream]` 时写**秒**，否则写 `t*`（§5.2） |
 | `max_steps` | int | 与 `t_end` 二选一 | `> 0` |
 | `residual_tol` | float | `1e-8` | `> 0`，L2 相对残差收敛判据 |
 | `output_interval` | int | 不设 | `> 0`，每 N 步输出一次；与 `[output] every` 等价（见 §10） |
@@ -390,8 +431,8 @@ Green–Gauss（正交网格上 GG 已经精确，不受影响）。
 （边界单元梯度误差低 2.6 倍），而不是稳健性。详见
 [theory/unstructured_fvm.md](theory/unstructured_fvm.md) §8。
 
-结论：**非结构二阶目前可用于 t ≲ 0.5 的算例**，`t_end = 1.0` 这类全程还没验证过；
-`gradient` 默认留在 `green_gauss`。
+结论：**非结构二阶目前可用于 `t* ≲ 0.5` 的算例**，`t* = 1.0`（一个穿越时间）这类全程
+还没验证过；`gradient` 默认留在 `green_gauss`。
 
 ### 9.2 `compile` —— `torch.compile` 加速
 
@@ -472,7 +513,8 @@ Green–Gauss（正交网格上 GG 已经精确，不受影响）。
   `<name>_000005.vtu`，`series.pvd` 里也只有一条记录。
 - **`pvd = true`（默认）** 时写 `series.pvd` 时序索引（仅非结构网格；结构化只有末态
   单帧，不写索引）。`timestep` 是**物理时间**而不是步号（文件名里的 `_000005` 容易被
-  误读成 `t = 5`）；`file` 是相对索引目录的路径，整个输出目录搬走仍能打开。
+  误读成 `t = 5`），有 `[freestream]` 时已按 `t_ref` 还原成秒（§5.2）；
+  `file` 是相对索引目录的路径，整个输出目录搬走仍能打开。
   非结构网格的单帧也写，至少一条记录。
 - **非结构网格必须带原始几何**（`points` / `cell_nodes` / `cell_types`）：只有
   CGNS 文件读入的网格有这三样，缺了写不出 `.vtu`，`run` 会在推进前报错。
@@ -529,7 +571,8 @@ rho = 0.125
 u   = 0.0
 p   = 0.1
 
-# M1 只实现零梯度边界（outlet / 退化方向的 symmetry）；wall（反射）待 solver/bc.py。
+# 八种边界都已实现（wall / wall_no_slip / symmetry / inlet / outlet / farfield /
+# supersonic_outlet / periodic，见 §7.1）；这里两端用 outlet 是为了让波自然流出。
 [boundary.x_min]
 kind = "outlet"
 p    = 1.0
@@ -622,7 +665,7 @@ format = "vts"
 
 ## 13. 校验规则（实现清单）
 
-`case/validate.py` 必须逐条实现，顺序即报错优先级：
+`case/parse.py` 必须逐条实现（表里的顺序即报错优先级）：
 
 | # | 规则 | 失败类型 |
 |---|------|----------|
@@ -641,7 +684,9 @@ format = "vts"
 | 13 | `[freestream]` 存在时 `mach` / `pressure` / `temperature` 三键齐全且均 `> 0` | `CaseError` |
 | 14 | 给了 `[freestream]` 时，参考量可正常导出（`gamma > 1`、`gas_constant > 0`） | `CaseError` |
 
-**错误信息要求**：必须包含 `文件:行号`（`tomllib` 提供行号）、键路径（如 `time.cfl`）、非法值与合法范围。**禁止**只报「配置无效」。
+**错误信息要求**：必须包含**键路径**（如 `time.cfl`）、非法值与合法范围；TOML **语法**错误
+另外带行号（`tomllib` 提供）。语义错误（未知键、越界、枚举非法）**没有**行号可用 —— 伪造一个
+比不给更糟，用户会去改一行无关的配置（见 `case/parse.py` 模块文档）。**禁止**只报「配置无效」。
 
 ## 14. 版本演进
 

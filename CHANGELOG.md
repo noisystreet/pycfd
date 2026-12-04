@@ -7,6 +7,52 @@
 
 ## [Unreleased]
 
+### Changed（给了 `[freestream]` 的算例改用有量纲 SI 输入，`case/` 负责归一化）
+
+ADR 0003 §2.4 写的是「给了 `[freestream]` 就按 SI 读入并归一化」，但
+`build_initial` / `build_boundary_regions` 一直**直接使用算例里写的数值**，
+于是所有给了 `[freestream]` 的算例都只能写无量纲值（`rho = 1`、`u = 3`、
+`p = 1/γ`）—— CASE_FORMAT §5.2 那句「输入换算尚未实现」的告警就是这件事。
+
+现在补上这一步。有 `[freestream]` 时：
+
+| 输入 | 单位 | 归一化 |
+|------|------|--------|
+| `[initial.*]` 的状态 | kg/m³、m/s、Pa | `÷ rho_ref` / `÷ U_ref` / `÷ p_ref` |
+| `[boundary.*.state]` | 同上 | 同上 |
+| `[boundary.outlet].p` | Pa | `÷ p_ref` |
+| `[time].t_end` | s | `÷ t_ref`（`t_ref = 1/U_ref`） |
+
+换算集中在 `case/build.py` 的 `_nondimensional_state` 与 `_nondimensional_pressure`、
+`case/parse.py` 的 `_nondimensional_time`（壁温的 `_nondimensional_wall_temperature`
+早就在），送进求解器的仍是无量纲量，AGENTS §2.2 的边界没有移动。没有 `[freestream]`
+的算例（Sod 等经典无量纲算例）行为完全不变。
+
+**输出侧的时间跟着同口径**：`residual.csv` 的 `time` 列与 `series.pvd` 的 `timestep`
+在有 `[freestream]` 时乘 `t_ref` 写成物理秒（`cli._make_step_callback` 一处换算），
+`run` 结束时同时打印 `t*` 与物理秒 —— 否则「算例里写 1.4e-4 s、日志里只有 0.05」
+对不上账。CLI 的 `--t-end` 也按秒解释（同样除以 `t_ref`）。
+
+**仍未换算的一处**：`[initial] kind = "file"` 的 `.npz` 守恒量（本身就是无量纲量），
+已写进 CASE_FORMAT §5.2。
+
+算例文件全部改成 SI 写法，**归一化后与旧值一致**，因此物理结果不变：
+`tests/data/couette_decay.toml`（CI 夹具）改动前后 `build_initial` 的 `q` 最大绝对
+偏差 `2.3e-12`（12 位有效数字写盘的舍入），`t_end` 与 `outlet.p` 归一后逐位相同；
+`agent_space/` 下 23 个算例同口径改写（该目录被 `.gitignore` 忽略，不进版本库）。
+
+回归测试 `tests/test_case_scaling.py`（7 个用例）：同一物理状态写成 SI 与写成无量纲
+时 `q` 必须一致、inlet state 归一成 `rho* = 1 / u* = M / p* = 1/γ`、`outlet.p`
+归一化、`t_end` 归一成 `t*`、无 `[freestream]` 时原样透传。
+
+顺带订正了与实现不符的旧表述：`CASE_FORMAT` 的 `case/validate.py`（实际是
+`case/parse.py`）、「错误信息必须带行号」（语义错误没有行号，与实现相反）、CGNS
+「`case/` 侧接线尚未实现」、内嵌示例的「M1 只实现零梯度边界」；`ARCHITECTURE` 的
+「状态：M0」与目录树里「Roe / Euler / write_vtu / write_pvd 未实现」、`MeshSpec` /
+`SolverConfig` 等旧模块名；`DATA_MODEL` 的 `SolverState.time` 单位（写的是「秒」，
+实际是 `t*`）与并不存在的 `SolverConfig` 容器；`adr/0003` 的「`[freestream]` 必填」
+（实际可选，只有 `navier_stokes` 必需）。
+
 ### Fixed（隐式下显式写 `local_stepping = false` 改为报错，不再静默忽略）
 
 `integrate._step_sizes` 的分支是

@@ -49,7 +49,7 @@ tests/
     └── test_device_parity.py
 ```
 
-**现状与上图不同**：测试目前是**平铺**的 —— `sod_exact.py` 加 41 个 `test_*.py` 直接在
+**现状与上图不同**：测试目前是**平铺**的 —— `sod_exact.py` 加 42 个 `test_*.py` 直接在
 `tests/` 下，`conftest.py` 与 `unit/` / `numeric/` / `solver/` / `backend/` 分层都尚未落地。
 
 `tests/data/` 放**被测试直接读取的输入夹具**：现有 `sod.toml`（被 `test_sod_e2e.py` 与

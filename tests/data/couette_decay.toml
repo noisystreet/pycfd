@@ -4,12 +4,12 @@ name = "couette_decay"
 # **测试夹具**：`tests/test_fixture_cases.py` 会按本文件自己的 t_end / max_steps 真的跑完
 # 一遍，并检查「速度衰减 / 剖面出现剪切 / 无 nan」三条定性判据。字段改动会被 CI 立刻抓到。
 #
-# 粘性链路的最小可用算例：两块静止的无滑移平板夹住初始均匀流动（u = 1、M ≈ 0.85）。
+# 粘性链路的最小可用算例：两块静止的无滑移平板夹住初始均匀流动（u* = 1，即 u = a∞）。
 # 物理上没有解析解（这是 Stokes 第一类问题的双向版），所以判据只到定性。
 #
-# 注意 [initial] 里写的是**无量纲值**：case/ 的 [freestream] 归一化尚未实现
-# （见 docs/CASE_FORMAT.md §5.2 的告警），所以这里的 rho/p 必须已经是归一化后的数。
-# 取来流 p_inf = 101325 Pa、T_inf = 300 K 时：rho* = 1、p* = 1/gamma ≈ 0.7143。
+# [initial] 与 [boundary.outlet].p 写的是**有量纲 SI**（kg/m^3、m/s、Pa）。有 [freestream]
+# 时 case/ 会除以参考量（rho_ref = p∞/(R T∞) = 1.1766 kg/m^3、U_ref = a∞ = 347.19 m/s、
+# p_ref = γ p∞ = 141855 Pa），归一化后仍是 rho* = 1、u* = 1、p* = 1/gamma。
 
 [compute]
 device = "cpu"
@@ -42,11 +42,11 @@ temperature = 300.0
 kind = "uniform"
 
 [initial.state]
-rho = 1.0
-u   = 1.0
+rho = 1.17682926829
+u   = 347.188709494
 v   = 0.0
 w   = 0.0
-p   = 0.7142857142857143
+p   = 101325
 
 # y 两端是无滑移壁（粘性算例**必须**用它，否则壁面摩擦整块丢失）；
 # x 两端是出口，让 u 能自由流出，避免把算例变成封闭腔。
@@ -58,16 +58,16 @@ kind = "wall_no_slip"
 
 [boundary.x_min]
 kind = "outlet"
-p    = 0.7142857142857143
+p    = 101325
 
 [boundary.x_max]
 kind = "outlet"
-p    = 0.7142857142857143
+p    = 101325
 
 [time]
 scheme   = "rk4"
 cfl      = 0.4
-t_end    = 0.05
+t_end    = 0.00014401389974
 max_steps = 400
 
 [numerics]

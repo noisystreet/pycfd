@@ -63,7 +63,13 @@ def build_parser() -> argparse.ArgumentParser:
     run = subcommands.add_parser("run", help="按算例文件推进并写出结果")
     run.add_argument("case", help="算例 TOML 路径")
     run.add_argument("--cfl", type=float, default=None, help="覆盖算例里的 CFL")
-    run.add_argument("--t-end", type=float, default=None, dest="t_end", help="覆盖算例里的 t_end")
+    run.add_argument(
+        "--t-end",
+        type=float,
+        default=None,
+        dest="t_end",
+        help="覆盖算例里的 t_end（单位 s；有 [freestream] 时按物理秒，内部除以 t_ref）",
+    )
     run.add_argument(
         "--max-steps", type=int, default=None, dest="max_steps", help="覆盖算例里的 max_steps"
     )
@@ -161,6 +167,10 @@ def _make_step_callback(
     from pycfd.solver.eos import IdealGas
 
     eos = IdealGas(gamma=case.physics.gamma)
+    # 写盘的时间一律是**物理秒**（有 [freestream] 时乘 t_ref = 1/U_ref），与算例里
+    # [time].t_end 的写法同口径：residual.csv 的 time 列与 series.pvd 的 timestep
+    # 都取自这里，别处不要再换算。
+    time_scale = case.scales.time if case.scales is not None else 1.0
     # 默认输出**有量纲**量（Pa / K / m·s⁻¹）：求解器内部一律无量纲（ADR 0003），
     # 但用户打开 ParaView 时看到的是物理量。算例没给 [freestream] 时 case.scales
     # 为 None（参考量无从推导，如纯无量纲的 Sod），自动退回内部无量纲值。
@@ -169,6 +179,7 @@ def _make_step_callback(
     )
 
     def dump(step: int, t: float, state: Conserved, residual_rms: float) -> None:
+        t = t * time_scale  # 求解器口径 t* → 物理秒
         if log is not None:
             log.append(step, t, residual_rms)
             if step % plot_every == 0:
@@ -355,6 +366,8 @@ def _write_outputs(
     from pycfd.solver.eos import IdealGas
 
     primitive = IdealGas(gamma=case.physics.gamma).primitive(final)
+    # 时间与时间列同一口径：有 [freestream] 时写物理秒（t = t* · t_ref）。
+    time_scale = case.scales.time if case.scales is not None else 1.0
     # 默认输出**有量纲**量（Pa / K / m·s⁻¹）：求解器内部一律无量纲（ADR 0003），
     # 但用户打开 ParaView 时看到的是物理量。算例没给 [freestream] 时 case.scales
     # 为 None（参考量无从推导，如纯无量纲的 Sod），自动退回内部无量纲值。
@@ -373,7 +386,7 @@ def _write_outputs(
         final_path = write_vtu(
             case.output.dir / f"{case.name}.vtu", mesh, final, primitive, selection
         )
-        frames.append(_Frame(step=report.steps, time=report.time, path=final_path))
+        frames.append(_Frame(step=report.steps, time=report.time * time_scale, path=final_path))
 
     if not case.output.pvd:
         return str(final_path)
@@ -395,6 +408,42 @@ def _install_compile(case: Case) -> None:
     compiled = install_torch_compile(case.numerics.compile)
     if compiled:
         print(f"torch.compile: 已编译 {len(compiled)} 个热路径函数（首次调用时生成 graph）")
+
+
+def _resolve_t_end(case: Case, override: float | None) -> float:
+    """解析推进时长，统一成求解器口径的 ``t*``。
+
+    ``--t-end`` 与算例文件同口径：写**秒**，有 ``[freestream]`` 时除以
+    ``t_ref = 1/U_ref``。``case.time.t_end`` 已经在 ``load_case`` 里换算过，这里只处理
+    命令行覆盖，避免「算例按秒、命令行按 t*」的错配。
+
+    Raises:
+        CaseError: 算例没给 ``t_end``，且命令行也没给 ``--t-end``。
+    """
+    if override is not None:
+        if case.scales is None:
+            return override
+        return case.scales.to_nondimensional_time(override)
+    if case.time.t_end is None:
+        raise CaseError(
+            f"{case.source}: [time] 没有 t_end；run 需要显式时长"
+            "（加 --t-end，或在算例里给出 t_end）"
+        )
+    return case.time.t_end
+
+
+def _time_summary(case: Case, report: IntegrationReport, t_end: float) -> str:
+    """推进时长那一行：有 ``[freestream]`` 时同时给出 ``t*`` 与物理秒。
+
+    算例里 ``t_end`` 写的是秒而求解器内部是 ``t*``，只打一个数会让人对不上
+    「我写的 1.4e-4 s 跑到哪了」。
+    """
+    text = f"t* = {report.time:.6g} / {t_end:.6g}"
+    if case.scales is None:
+        return text
+    start = case.scales.to_dimensional_time(report.time)
+    stop = case.scales.to_dimensional_time(t_end)
+    return f"{text}（物理 t = {start:.6g} s / {stop:.6g} s）"
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -424,12 +473,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     conserved = build_initial(case, mesh, runtime)
     _install_compile(case)
 
-    t_end = args.t_end if args.t_end is not None else case.time.t_end
-    if t_end is None:
-        raise CaseError(
-            f"{case.source}: [time] 没有 t_end；run 需要显式时长"
-            "（加 --t-end，或在算例里给出 t_end）"
-        )
+    t_end = _resolve_t_end(case, args.t_end)
 
     max_steps = args.max_steps if args.max_steps is not None else case.time.max_steps
     options = IntegrateOptions(
@@ -481,7 +525,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"            {case.scales.summary()}")
     shape_text = f"shape={mesh.shape} / " if isinstance(mesh, StructuredMesh) else ""
     print(f"网格        {shape_text}{len(mesh.cells)} 单元 / {len(mesh.faces)} 面")
-    print(f"推进        {report.steps} 步，t = {report.time:.6g} / {t_end:.6g}")
+    print(f"推进        {report.steps} 步，{_time_summary(case, report, t_end)}")
     print(f"残差 RMS    {report.residual_rms:.6e}（相对首步 {report.relative_residual:.3e}）")
     # 中性表述：瞬态算例（Sod 等）残差不趋于零是正常的，稳态算例才有收敛含义。
     # 这里只报「是否达到判据」，不替用户下「结果好坏」的结论。

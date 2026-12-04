@@ -63,8 +63,10 @@ class BoundaryRegion:
     Attributes:
         kind: 边界类型，须在 ``_IMPLEMENTED_KINDS`` 内。
         face_index: ``(n_patch_faces,)``，指向 ``Faces`` 的全局面号。
-        state: ``(rho, u, v, w, p)``；``inlet`` / ``farfield`` 必填。
-        pressure: 静压；``outlet`` 必填。
+        state: 无量纲 ``(rho, u, v, w, p)``；``inlet`` / ``farfield`` 必填。
+        pressure: 无量纲静压；``outlet`` 必填。这两项与 ``temperature`` 一样，
+            有量纲（Pa / kg·m⁻³ / m·s⁻¹）到无量纲的换算在 ``case/`` 完成 —— 求解器
+            只看见无量纲量（AGENTS §2.2）。
         temperature: 壁面**无量纲**温度 ``T_hat``；``wall_no_slip`` 用。给出即等温壁，
             不给则绝热（零梯度）。有量纲 → 无量纲的换算在 ``case/`` 完成。
         pair_owner: ``(n_patch_faces,)`` int64，``periodic`` 专用：本 patch 每个面对应的

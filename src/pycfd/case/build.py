@@ -86,6 +86,40 @@ def build_mesh(case: Case, runtime: Runtime) -> StructuredMesh | UnstructuredMes
     raise CaseError(f"{case.source}: [mesh] 未知的 kind = {case.mesh.kind!r}")
 
 
+def _nondimensional_state(case: Case, spec: StateSpec) -> StateSpec:
+    """把算例里写的**原始量** ``rho/u/v/w/p`` 归一到无量纲（CASE_FORMAT §6）。
+
+    给了 ``[freestream]`` 就按 SI 读入（kg/m³、m/s、Pa）并除以 ``rho_ref`` /
+    ``U_ref`` / ``p_ref``；**没给**则原样返回 —— 判定方式由算例文件显式决定，
+    不靠数值大小推断（ADR 0003 §2.4）。
+
+    Note:
+        归一化只在这里发生一次：求解器拿到的一律是 ``rho* = 1``、``u* = M``、
+        ``p* = 1/gamma`` 这类无量纲量，不会把 Pa 当 ``p*`` 用（AGENTS §2.2）。
+    """
+    scales = case.scales
+    if scales is None:
+        return spec
+    return StateSpec(
+        rho=scales.to_nondimensional_density(spec.rho),
+        u=scales.to_nondimensional_velocity(spec.u),
+        v=scales.to_nondimensional_velocity(spec.v),
+        w=scales.to_nondimensional_velocity(spec.w),
+        p=scales.to_nondimensional_pressure(spec.p),
+    )
+
+
+def _nondimensional_pressure(case: Case, value: float | None) -> float | None:
+    """``[boundary.<name>].p``（``outlet`` 的静压，Pa）归一化，口径同 state。
+
+    必须与 ``[initial]`` 用同一套参考量：``outlet`` 的 ``p`` 会真的生效，与当地
+    压力不一致就会在边界凭空造出压力阶跃（CASE_FORMAT §7）。
+    """
+    if value is None or case.scales is None:
+        return value
+    return case.scales.to_nondimensional_pressure(value)
+
+
 def _uniform_fields(
     spec: StateSpec, n_cells: int, runtime: Runtime
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -105,6 +139,9 @@ def _piecewise_fields(
     split = case.initial.split
     if left is None or right is None or split is None:
         raise CaseError(f"{case.source}: [initial] piecewise 缺少 left / right / split")
+    # 有 [freestream] 时两段状态按 SI 读入，归一化后才能进 Primitive（CASE_FORMAT §6）
+    left = _nondimensional_state(case, left)
+    right = _nondimensional_state(case, right)
 
     x = mesh.cells.center[:, 0]
     in_left = x < split
@@ -135,6 +172,11 @@ def build_initial(
         :class:`Conserved`，与 ``mesh.cells.volume`` 一致。
 
     Note:
+        ``uniform`` / ``piecewise`` 的状态按 **SI** 读入（kg/m³、m/s、Pa），有
+        ``[freestream]`` 时在这里归一化；没有 ``[freestream]`` 时数值本身已是无量纲值，
+        不做缩放（CASE_FORMAT §5.2）。``kind = "file"`` 是例外：``.npz`` 里存的就是
+        无量纲守恒量，见 :func:`_initial_from_file`。
+
         温度由 ``T = p / rho`` 导出：无量纲化后 ``R = 1``（ADR 0003），
         算例里的 ``gas_constant`` 只在 ``[freestream]`` 归一化时才有意义。
     """
@@ -144,7 +186,8 @@ def build_initial(
     if initial.kind == "uniform":
         if initial.uniform is None:
             raise CaseError(f"{case.source}: [initial] uniform 缺少 [initial.state]")
-        rho, vel, p = _uniform_fields(initial.uniform, n_cells, runtime)
+        state = _nondimensional_state(case, initial.uniform)
+        rho, vel, p = _uniform_fields(state, n_cells, runtime)
     elif initial.kind == "piecewise":
         rho, vel, p = _piecewise_fields(case, mesh, runtime)
     elif initial.kind == "file":
@@ -227,11 +270,10 @@ def build_boundary_regions(
 
     regions: list[BoundaryRegion] = []
     for spec in specs:
-        state = (
-            None
-            if spec.state is None
-            else (spec.state.rho, spec.state.u, spec.state.v, spec.state.w, spec.state.p)
-        )
+        # inlet / farfield 的 state 有 [freestream] 时是 SI，这里归一化一次；
+        # 求解器只看见无量纲元组（AGENTS §2.2）。
+        scaled = None if spec.state is None else _nondimensional_state(case, spec.state)
+        state = None if scaled is None else (scaled.rho, scaled.u, scaled.v, scaled.w, scaled.p)
         pair_owner = (
             _periodic_pair_owner(case, mesh, patches, spec, tolerance)
             if spec.kind is BoundaryKind.PERIODIC
@@ -242,7 +284,7 @@ def build_boundary_regions(
                 kind=spec.kind.value,
                 face_index=patches[spec.name].face_index,
                 state=state,
-                pressure=spec.pressure,
+                pressure=_nondimensional_pressure(case, spec.pressure),
                 temperature=_nondimensional_wall_temperature(case, spec),
                 pair_owner=pair_owner,
             )
