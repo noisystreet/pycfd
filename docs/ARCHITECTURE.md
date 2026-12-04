@@ -120,7 +120,8 @@ mesh/                            （★ = 已实现）
 solver/
   state.py        ★ Conserved / Primitive / Residual / SolverState（冻结容器）
   eos.py          ★ IdealGas
-  flux/           ★ hllc.py · roe.py（FDS + Harten 熵修正）· _core.py；hanel.py 未实现
+  flux/           ★ hllc.py · roe.py（FDS + Harten 熵修正）· van_leer.py（FVS）· _core.py；
+                    hanel.py 未实现
   reconstruct.py  ★ MUSCL 重构（结构化逐轴受限斜率 / 非结构 Green–Gauss + 比例限幅）
   gradient.py     ★ 单元格梯度（Green–Gauss / 逆距离加权最小二乘，面-单元散射）
   limiters.py     ★ minmod / van Leer / van Albada（向量化纯函数）
@@ -215,7 +216,7 @@ cli.py            ★ argparse → load_case → build_* → integrate → write
 | `mesh/` 结构化网格生成 | **已实现（M1）** | `build_structured`：1D/2D/3D 均匀网格，内部展开成六面体 |
 | `mesh/` 非结构网格 | **已实现（M2）** | `UnstructuredMesh`：混合单元、面几何、度量；69412 单元实跑验证 |
 | `solver/` 残差装配 | **已实现（M1/M2）** | HLLC / Roe 面通量 → `index_add_` 散射；可选并入预计算的粘性面通量 |
-| `solver/` 通量 | 部分实现（M1） | HLLC、Roe（FDS + Harten 熵修正）已实现；Hanel 未实现 |
+| `solver/` 通量 | 部分实现（M1） | HLLC、Roe（FDS + Harten 熵修正）、Van Leer（1982 FVS）已实现；Hanel 未实现 |
 | `solver/` 重构与限制器 | **已实现（M1/M2）** | 结构化逐轴差分；非结构 GG/LSQ 梯度 + 限幅（`muscl` 须配 SSP） |
 | `solver/` 时间推进（显式） | **已实现（M1/M2）** | RK4 / SSP-RK3 + CFL（含扩散限制）、局部步长 |
 | `solver/` 边界条件 | **已实现（M1/M2）** | 八种全实现（含 `periodic`、等温壁、`supersonic_outlet`） |

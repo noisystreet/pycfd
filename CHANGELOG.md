@@ -7,6 +7,32 @@
 
 ## [Unreleased]
 
+### Added（`flux = "van_leer"`：Van Leer 1982 通量向量分裂）
+
+`[numerics] flux` 新增一档 `van_leer`（实现在 `solver/flux/van_leer.py`）。它是文献
+所说的 *Van Leer/Hanel scheme* 家族里 **Van Leer (1982) 的标准 FVS**：质量/动量/能量
+三分量闭式，满足一致性 `f⁺(U) + f⁻(U) = F(U)`。
+
+`hanel` 仍然**未实现**：Hänel 对能量项/质量项的改进（Imperial 那篇论文的式 4.11）
+没有取到原文，照名字猜公式风险太高 —— 枚举值保留、配了照样报「尚未实现」。
+
+8 条单测（`tests/test_flux_van_leer.py`）钉住：亚声速分裂与物理通量逐面相等（随机非
+轴向法向）、`Mn = M⁺ + M⁻` 的分支判据、超声速面纯上风、两侧同状态退化为物理通量、
+面积线性、近真空到致密的有限性。
+
+**第一版把分支判据写错了，已按教科书修正**：当时用各侧自己的 `M` 判超声速，于是
+`M_L ≥ 1`、`M_R < 1` 时 `f⁻(U_R)` 仍走亚声速分支、不为零，**混进了下风贡献**
+（`M_L=2.54`、`M_R=0.17` 时通量是 `F(U_L)` 的 99.3% 而非 100% —— 当时还误把它当成
+FVS 的固有性质）。Blazek 3rd ed. 式 (4.62)/(4.68) 用的是**面**马赫数
+`Mn = M_L⁺ + M_R⁻`：同一对状态 `Mn = 2.37 ≥ 1`，通量严格等于 `F(U_L)`。测试
+`test_supersonic_face_takes_upwind_flux_only` 钉住这一条。
+
+实测（`dual_ellipsoid`，Ma=10，cuda+f32）：**31 步崩**，比 Roe 的 46 步**更早**，
+崩点 269662。修正面马赫数判据后重测，崩溃步数与崩点**均未改变**。结论：
+**耗散更大不等于更稳** —— 那个算例的问题在残差方向，不在耗散量。
+
+理论条目见 [`docs/theory/inviscid_flux.md`](docs/theory/inviscid_flux.md)。
+
 ### Changed（给了 `[freestream]` 的算例改用有量纲 SI 输入，`case/` 负责归一化）
 
 ADR 0003 §2.4 写的是「给了 `[freestream]` 就按 SI 读入并归一化」，但

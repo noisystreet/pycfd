@@ -94,7 +94,7 @@ _IMPLEMENTED = {
     "physics.model": ("euler", "navier_stokes"),
     "initial.kind": ("uniform", "piecewise", "file"),
     "time.scheme": ("rk4", "ssp_rk3", "euler"),
-    "numerics.flux": ("hllc", "roe"),
+    "numerics.flux": ("hllc", "roe", "van_leer"),
     "numerics.reconstruction": ("first_order", "muscl"),
 }
 
@@ -647,7 +647,7 @@ def _parse_numerics(raw: dict[str, Any], source: Path) -> NumericsConfig:
     _reject_unknown(raw, _NUMERICS_KEYS, where, source)
     flux = _choice(
         _get_str(raw, "flux", where, source, "hllc"),
-        ("roe", "hllc", "hanel"),
+        ("roe", "hllc", "hanel", "van_leer"),
         "flux",
         where,
         source,

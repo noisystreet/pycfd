@@ -365,7 +365,7 @@ local_stepping = true     # 只能用于求稳态
 
 | 键 | 类型 | 默认 | 合法值 |
 |----|------|------|--------|
-| `flux` | str | `"hllc"` | `hllc`（默认）/ `roe`（Roe FDS + Harten 熵修正）。`hanel` 尚未实现，配了直接报错 |
+| `flux` | str | `"hllc"` | `hllc`（默认）/ `roe`（+Harten 熵修正）/ `van_leer`（FVS）。`hanel` 未实现，配了报错 |
 | `reconstruction` | str | `"first_order"` | `first_order` / `muscl` |
 | `limiter` | str | `"minmod"` | `minmod` / `van_leer` / `van_albada`（仅 `muscl` 时生效） |
 | `gradient` | str | `"green_gauss"` | `green_gauss` / `lsq`（**仅非结构网格**） |

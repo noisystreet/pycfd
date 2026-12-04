@@ -20,6 +20,7 @@ import torch
 
 from pycfd.solver.flux.hllc import hllc_flux
 from pycfd.solver.flux.roe import roe_flux
+from pycfd.solver.flux.van_leer import van_leer_flux
 
 #: 通量函数签名：``(q_left, q_right, normal, area, *, gamma) -> (n_faces, 5)``。
 #:
@@ -33,6 +34,7 @@ FluxFn = Callable[..., torch.Tensor]
 FLUX_SCHEMES: dict[str, FluxFn] = {
     "hllc": hllc_flux,
     "roe": roe_flux,
+    "van_leer": van_leer_flux,
 }
 
 #: 默认通量。``assemble`` 的默认值与之一致，保证既有行为逐位不变。

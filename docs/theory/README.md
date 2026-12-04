@@ -83,7 +83,7 @@ $$
 |------|----------|----------|------|
 | `fvm_basics.md` | 有限体积基础、面-单元关系、守恒性来源 | M0 | 待写 |
 | `diffusion.md` | 标量扩散的离散、边界处理、二阶精度条件 | M0–M1 | 待写 |
-| `inviscid_flux.md` | Euler 通量、Roe / HLLC / Hanel–Van Leer 的构造与优劣 | M1 | 待写 |
+| `inviscid_flux.md` | Euler 通量、Roe / HLLC / Van Leer 的构造与优劣 | M1 | Van Leer 1982 已写；Roe/HLLC、Hänel 待补 |
 | `reconstruction.md` | MUSCL、限制器（minmod / van Leer / van Albada）、TVD 条件 | M1 | 待写 |
 | `boundary_conditions.md` | 壁面 / 远场 / 入口出口 / 对称 / 周期的 ghost 构造 | M1 | 待写 |
 | `time_integration.md` | Euler / RK4 稳定性域、CFL 与 dt 估计（谱半径） | M1 | 待写 |
