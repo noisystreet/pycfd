@@ -94,6 +94,47 @@ def _load(tmp_path: Path, *, physics: str = _EULER, extra: str = "") -> Case:
     return load_case(path)
 
 
+def _load_time(tmp_path: Path, *, scheme: str, stepping: str | None) -> Case:
+    """按指定 ``scheme`` / ``local_stepping`` 载入算例（``None`` 表示不写该键）。"""
+    text = _BASE.format(physics=_EULER, extra="").replace('scheme = "rk4"', f'scheme = "{scheme}"')
+    if stepping is not None:
+        text = text.replace("t_end = 0.02", f"t_end = 0.02\nlocal_stepping = {stepping}")
+    path = tmp_path / "case.toml"
+    path.write_text(text, encoding="utf-8")
+    return load_case(path)
+
+
+@pytest.mark.parametrize(
+    ("scheme", "stepping", "rejected"),
+    [
+        ("euler", "false", True),  # 隐式 + 显式 false：配了不生效 → 拒绝
+        ("euler", "true", False),  # 隐式 + true：冗余但无害
+        ("euler", None, False),  # 隐式 + 不写：默认 false，不算「显式要求」
+        ("rk4", "false", False),  # 显式 + false：有意义
+        ("rk4", "true", False),  # 显式 + true：局部时间步长
+    ],
+)
+def test_local_stepping_false_is_rejected_on_implicit(
+    tmp_path: Path, scheme: str, stepping: str | None, rejected: bool
+) -> None:
+    """隐式 LU-SGS 恒用逐单元伪时间步长，显式写 ``local_stepping = false`` 必须报错。
+
+    依据是 ``integrate._step_sizes`` 的 ``if implicit or options.local_stepping``：
+    ``implicit=True`` 时恒走逐单元分支，该开关只影响显式路径。用户写 ``false`` 是想关掉
+    局部步长拿时间精度，实际拿不到 —— 本仓一贯拒绝「配了不生效」，而不是静默忽略。
+
+    注意默认值本来就是 ``false``，所以只拦「显式写了 false」这一种；不写不算错。
+    """
+    if rejected:
+        with pytest.raises(CaseError, match="不会生效"):
+            _load_time(tmp_path, scheme=scheme, stepping=stepping)
+        return
+
+    case = _load_time(tmp_path, scheme=scheme, stepping=stepping)
+    expected = stepping == "true"
+    assert case.time.local_stepping is expected
+
+
 def test_scales_is_none_without_freestream(tmp_path: Path) -> None:
     """没给 ``[freestream]``（Sod 类）时 ``scales`` 必须为 ``None``，即不做任何缩放。"""
     case = _load(tmp_path)

@@ -292,7 +292,7 @@ temperature = 280.0    # K（有 [freestream] 时）；不给则绝热
 | `max_steps` | int | 与 `t_end` 二选一 | `> 0` |
 | `residual_tol` | float | `1e-8` | `> 0`，L2 相对残差收敛判据 |
 | `output_interval` | int | 不设 | `> 0`，每 N 步输出一次；与 `[output] every` 等价（见 §10） |
-| `local_stepping` | bool | `false` | **仅稳态**：每单元走自己的 `dt`；时间精度丢失 |
+| `local_stepping` | bool | `false` | **仅稳态**：每单元走自己的 `dt`；时间精度丢失。隐式下恒为逐单元（§8.1） |
 
 `t_end` 与 `max_steps` **至少给一个**；同时给出时以先到者为准。
 
@@ -313,6 +313,12 @@ local_stepping = true     # 只能用于求稳态
 
 适用：稳态问题（解与路径无关，可与文献的稳态结果对比）。**不适用**任何依赖瞬态的
 过程（激波传播、涡脱落）—— 那会得到一条不存在的「时间」轨迹。
+
+> **隐式（`scheme = "euler"`）下这个开关不起作用**：`integrate._step_sizes` 的分支是
+> `if implicit or options.local_stepping` —— LU-SGS 的块对角要按各单元自己的 Δτ 构造，
+> 所以隐式**恒**用逐单元步长。在该路径上显式写 `local_stepping = false`（想关掉局部
+> 步长）会**报错**而不是被静默忽略；写 `true` 冗余但无害，不写也没问题（默认就是 false）。
+> 要时间精度请改用显式 scheme（`rk4` / `ssp_rk3`）。
 
 ## 9. `[numerics]` —— 空间离散
 

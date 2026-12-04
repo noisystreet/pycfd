@@ -539,6 +539,30 @@ def _parse_boundaries(raw: dict[str, Any], source: Path) -> tuple[BoundarySpec, 
     return specs
 
 
+def _check_local_stepping(scheme: str, raw: dict[str, Any], where: str, source: Path) -> None:
+    """隐式下**显式写出** ``local_stepping = false`` 是「配了不生效」，拒绝。
+
+    ``integrate._step_sizes`` 的分支是 ``if implicit or options.local_stepping`` ——
+    LU-SGS 恒用逐单元伪时间步长（块对角要按各单元的 Δτ 构造），该开关只影响**显式**路径。
+    用户写 ``false`` 是想关掉局部步长、拿时间精度或全局同步步长，实际拿不到。
+
+    该键默认值本来就是 ``false``，所以只拦「显式写了 false」这一种；不写不算错，写 ``true``
+    （隐式下冗余但无害）照常接受。
+
+    抽成独立函数是因为内联进 :func:`_parse_time` 会把它的 CCN 顶过 lizard 的 15。
+    """
+    if scheme != "euler" or "local_stepping" not in raw:
+        return
+    if _get_bool(raw, "local_stepping", where, source, False):
+        return
+    _fail(
+        source,
+        where,
+        'scheme = "euler"（隐式 LU-SGS）恒用逐单元伪时间步长，'
+        "local_stepping = false 不会生效；要时间精度请改用显式 scheme（rk4 / ssp_rk3）",
+    )
+
+
 def _parse_time(raw: dict[str, Any], source: Path) -> TimeConfig:
     where = "time"
     _reject_unknown(raw, _TIME_KEYS, where, source)
@@ -594,6 +618,8 @@ def _parse_time(raw: dict[str, Any], source: Path) -> TimeConfig:
             f"cfl_ramp_end ({ramp_end}) 不该小于 cfl_ramp_start ({ramp_start})；"
             "要固定 CFL 请设 cfl_ramp_steps = 0",
         )
+
+    _check_local_stepping(scheme, raw, where, source)
 
     return TimeConfig(
         scheme=scheme,

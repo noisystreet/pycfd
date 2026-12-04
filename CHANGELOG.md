@@ -7,6 +7,29 @@
 
 ## [Unreleased]
 
+### Fixed（隐式下显式写 `local_stepping = false` 改为报错，不再静默忽略）
+
+`integrate._step_sizes` 的分支是
+
+```python
+if implicit or options.local_stepping:   # implicit=True 时恒走逐单元
+    dt_cell = cfl_dt_per_cell(...)       # 逐单元 Δτ
+```
+
+即 LU-SGS **恒用逐单元伪时间步长**（块对角要按各单元的 Δτ 构造），`local_stepping`
+只影响显式路径。于是用户在隐式算例里写 `local_stepping = false`（想关掉局部步长、要时间
+精度或全局同步步长）时，配置被**静默忽略** —— 实测残差曲线与 `t` 序列逐位相同。
+
+按本仓一贯做法（「配了不生效就拒绝」，参见 `euler` 下给 `reynolds`、结构化网格给
+`gradient` 两处），改为 `parse` 期报错并说明改法。
+
+因为该键**默认值本来就是 `false`**，只拦「显式写了 false」这一种；不写不算错。
+隐式下写 `true`（冗余但无害）照常接受。
+
+回归测试 `tests/test_case_physics.py::test_local_stepping_false_is_rejected_on_implicit`
+覆盖 5 种组合（`euler`/`rk4` × `false`/`true`/不写）；**有效性已验证**：把条件临时改成
+`scheme == "never"` 后 `[euler-false-True]` 用例立刻失败。
+
 ### Fixed（粘性步长限制没乘 CFL，调 `cfl` 只收紧了一半）
 
 `cfl.cfl_dt_per_cell` 里 `dt_conv` 乘了 `cfl`，但 `_viscous_dt_per_cell` 的返回值**没乘**。
