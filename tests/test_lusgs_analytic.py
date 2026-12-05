@@ -91,6 +91,7 @@ def test_implicit_preserves_exact_steady_state() -> None:
     )
 
 
+@pytest.mark.slow
 def test_implicit_converges_to_analytic_steady_state_and_beats_explicit_in_steps() -> None:
     """隐式必须收敛到解析稳态 ``u ≡ 0``，且步数少于显式。
 
@@ -119,6 +120,7 @@ def test_implicit_converges_to_analytic_steady_state_and_beats_explicit_in_steps
     )
 
 
+@pytest.mark.slow
 def test_large_pseudo_cfl_is_stable_and_saturates() -> None:
     """大伪时间 CFL 必须**稳定**且步数**饱和** —— 前提是配上 ``omega``。
 
@@ -160,6 +162,7 @@ def test_omega_preserves_the_exact_steady_state() -> None:
     )
 
 
+@pytest.mark.slow
 def test_omega_does_not_change_the_converged_state() -> None:
     """ω 改变**收敛路径**，但不改变**收敛到的解**（解析稳态 ``u ≡ 0``）。
 

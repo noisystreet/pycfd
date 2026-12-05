@@ -67,6 +67,7 @@ def _run(
     return integrate(state, mesh.faces, options, mesh=mesh)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("cfl", [1.0, 5.0, 20.0, 50.0])
 def test_implicit_converges_at_several_cfl(cfl: float) -> None:
     """各档伪时间 CFL 都必须把残差压到 1e-5 以下。
@@ -82,6 +83,7 @@ def test_implicit_converges_at_several_cfl(cfl: float) -> None:
     )
 
 
+@pytest.mark.slow
 def test_implicit_accepts_cfl_above_explicit_limit() -> None:
     """隐式不受显式稳定界约束：cfl=20 必须能跑，而显式 euler 上限仍是 1。"""
     mesh, state = _perturbed()
@@ -94,6 +96,7 @@ def test_implicit_accepts_cfl_above_explicit_limit() -> None:
     assert SCHEME_MAX_CFL["euler"] < IMPLICIT_MAX_CFL
 
 
+@pytest.mark.slow
 def test_pseudo_cfl_overrides_cfl() -> None:
     """``pseudo_cfl`` 给出时应取代 ``cfl``，而不是叠加。"""
     mesh, state = _perturbed()

@@ -374,6 +374,7 @@ def test_muscl_without_mesh_is_rejected() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_unstructured_muscl_improves_sod_accuracy() -> None:
     """同一套 1D 网格，非结构 MUSCL 必须比一阶明显更准（对精确解比 L1）。
 

@@ -73,9 +73,17 @@ def _write_case(tmp_path: Path, path_line: str) -> Case:
     return load_case(source)
 
 
-def _quiet_q(n_cells: int = 8) -> np.ndarray:
-    """静止均匀态：``ρ = 1``、``p = 1`` → ``E = p / (γ - 1)``，``u = 0``。"""
-    q = np.zeros((n_cells, 5))
+#: 算例是 ``nx = 8`` 个单元；格点型下网格是 ``4*(8+1) = 36`` 个节点
+#: （y/z 退化方向各 2 层）。初场文件按**节点**给，见 ``docs/CASE_FORMAT.md``。
+_N_NODES = 4 * (8 + 1)
+
+
+def _quiet_q(rows: int = _N_NODES) -> np.ndarray:
+    """静止均匀态：``ρ = 1``、``p = 1`` → ``E = p / (γ - 1)``，``u = 0``。
+
+    ``rows`` 是**节点数**，不是单元数 —— 求解器已切到格点型。
+    """
+    q = np.zeros((rows, 5))
     q[:, 0] = 1.0
     q[:, 4] = 1.0 / (1.4 - 1.0)
     return q
@@ -94,13 +102,13 @@ def test_initial_file_roundtrip(tmp_path: Path) -> None:
     mesh = build_mesh(case, _runtime())
     out = build_initial(case, mesh, _runtime())
 
-    assert tuple(out.q.shape) == (8, 5)
+    assert tuple(out.q.shape) == (_N_NODES, 5)
     assert torch.allclose(out.q, torch.tensor(q, dtype=torch.float64), rtol=0.0, atol=1e-15)
 
 
 def test_initial_file_shape_mismatch_rejected(tmp_path: Path) -> None:
     """行数与网格不一致必须报错 —— 否则会在时间步内静默错位。"""
-    np.savez(tmp_path / "q.npz", q=_quiet_q(n_cells=7))
+    np.savez(tmp_path / "q.npz", q=_quiet_q(rows=7))
 
     case = _write_case(tmp_path, 'path = "q.npz"')
     mesh = build_mesh(case, _runtime())

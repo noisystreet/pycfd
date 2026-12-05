@@ -180,6 +180,7 @@ def _error(tmp_path: Path, nx: int, recon: str, limiter: str | None) -> float:
     return _l1(x, rho)
 
 
+@pytest.mark.slow
 def test_muscl_beats_first_order(tmp_path: Path) -> None:
     """**阻塞门禁**：二阶重构的误差必须显著小于一阶。
 

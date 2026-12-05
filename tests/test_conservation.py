@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import torch
 
 from pycfd.case import load_case
@@ -191,6 +192,7 @@ def test_periodic_box_conserves_all_three(tmp_path: Path) -> None:
     assert _drift(energy0, energy1) < _TOL, f"总能量相对漂移 {_drift(energy0, energy1):.3e} 超限"
 
 
+@pytest.mark.slow
 def test_initial_field_is_nonuniform(tmp_path: Path) -> None:
     """守卫：初场必须非均匀，否则上面两条守恒测试会平凡通过。
 
