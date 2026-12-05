@@ -84,7 +84,9 @@ _TIME_KEYS = frozenset(
         "cfl_ramp_steps",
     }
 )
-_NUMERICS_KEYS = frozenset({"flux", "reconstruction", "limiter", "gradient", "compile"})
+_NUMERICS_KEYS = frozenset(
+    {"flux", "reconstruction", "limiter", "gradient", "compile", "max_update_fraction"}
+)
 _OUTPUT_KEYS = frozenset({"dir", "format", "fields", "residual_csv", "pvd", "every"})
 
 #: M1 已实现的枚举取值。不在此集合内的合法枚举值会被明确拒绝。
@@ -682,12 +684,25 @@ def _parse_numerics(raw: dict[str, Any], source: Path) -> NumericsConfig:
         where,
         source,
     )
+    # 方案 F：缺省不读（None = 关闭）；给了就必须是正数。
+    max_update = raw.get("max_update_fraction")
+    if max_update is not None:
+        if isinstance(max_update, bool) or not isinstance(max_update, (int, float)):
+            _fail(
+                source,
+                where,
+                f"max_update_fraction 必须是正数，收到 {max_update!r}",
+            )
+        max_update = float(max_update)
+        if not max_update > 0.0:
+            _fail(source, where, f"max_update_fraction 必须 > 0，收到 {max_update!r}")
     return NumericsConfig(
         flux=flux,
         reconstruction=reconstruction,
         limiter=limiter,
         gradient=gradient,
         compile=compile_mode,
+        max_update_fraction=max_update,
     )
 
 

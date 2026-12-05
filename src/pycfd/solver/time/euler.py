@@ -32,6 +32,10 @@ from pycfd.solver.linalg.lusgs import BlockLusgs
 from pycfd.solver.state import Conserved, Residual
 from pycfd.solver.viscous import ViscousOperator
 
+#: 方案 F 的最小缩放因子：低于它直接把该点的 ``ΔU`` 置零（本步不更新）。
+#: 与 SU2 ``if (underRelaxation < 1e-10) underRelaxation = 0`` 同口径。
+_MIN_UPDATE_FACTOR = 1e-10
+
 
 @dataclass(frozen=True, slots=True)
 class ImplicitOptions:
@@ -60,12 +64,18 @@ class ImplicitOptions:
     #: ``boundary_regions`` 装配后传进来）。给出时边界面块按**真 ghost** 线性化。
     ghost_states_fn: GhostStatesFn | None = None
     ghost_jacobian_fn: GhostJacobianFn | None = None
+    #: 方案 F（ADR 0006 §5 D5）：单步解增量的相对变化上限。``None`` = 关闭，逐位不变。
+    #: 给定时逐点缩放 ``ΔU``，使 ``max(|Δρ|/ρ, |Δe|/|e|) ≤ 该值``（SU2 默认 0.2）。
+    #: **通量与残差一个字节都没动**，所以面通量仍成对、不破坏守恒（ADR 0006 §3.2）。
+    max_update_fraction: float | None = None
 
     def __post_init__(self) -> None:
         if self.jacobian_every < 1:
             raise ValueError(f"jacobian_every 必须 >= 1，收到 {self.jacobian_every}")
         if self.omega is not None and not self.omega > 0.0:
             raise ValueError(f"omega 必须 > 0（经典范围 1 < ω < 2），收到 {self.omega!r}")
+        if self.max_update_fraction is not None and not self.max_update_fraction > 0.0:
+            raise ValueError(f"max_update_fraction 必须 > 0，收到 {self.max_update_fraction!r}")
 
 
 class ImplicitEuler:
@@ -85,7 +95,7 @@ class ImplicitEuler:
         82 ms，每步都重建会让隐式毫无收益（ADR 0005 §8.4）。
     """
 
-    __slots__ = ("_age", "_jacobian", "lusgs", "options")
+    __slots__ = ("_age", "_jacobian", "_limited_cells", "_min_factor", "lusgs", "options")
 
     lusgs: BlockLusgs
     options: ImplicitOptions
@@ -97,6 +107,8 @@ class ImplicitEuler:
         self.options = options
         self._jacobian = None
         self._age = 0
+        self._limited_cells = 0
+        self._min_factor = 1.0
 
     def step(
         self, state: Conserved, operator: object, *, dt: torch.Tensor | float
@@ -136,7 +148,54 @@ class ImplicitEuler:
                 ghost=ghost,
             )
         delta = self.lusgs.solve(self._jacobian, residual, tau, jacobian_sign=-1.0)
+        delta = self._limit_update(state, delta)
         return Conserved(q=state.q + delta, volume=state.volume), residual
+
+    def _limit_update(self, state: Conserved, delta: torch.Tensor) -> torch.Tensor:
+        """方案 F：按点缩放 ``ΔU``，返回缩放后的增量（ADR 0006 §5 D5）。
+
+        度量沿用 SU2 的 ``ComputeUnderRelaxationFactor``：取 ``ρ`` 与内能 ``e`` 的相对
+        变化最大值 ``ratio``，缩放因子 ``min(f / ratio, 1)``（``f`` 即
+        ``max_update_fraction``）；``ratio`` 大到因子低于 ``1e-10`` 时直接置 0
+        （该点本步不更新，与 SU2 同口径）。
+
+        只动 ``ΔU``，**不动通量与残差**：面通量仍成对，守恒性不受影响 —— 这正是它与
+        「夹值 / 冻结状态」那类后处理的本质区别（后两者会破坏通量成对性，ADR 0006 §4）。
+        """
+        fraction = self.options.max_update_fraction
+        if fraction is None:
+            return delta
+
+        q = state.q
+        tiny = torch.finfo(q.dtype).tiny
+        rho_old = q[:, 0]
+        momentum_old = q[:, 1:4]
+        energy_old = q[:, 4]
+        kinetic_old = 0.5 * (momentum_old * momentum_old).sum(dim=-1) / rho_old
+        e_old = energy_old - kinetic_old
+
+        # 新状态可能已是非正密度：先夹到最小正数再算动能，否则会出 inf/nan
+        rho_new = (rho_old + delta[:, 0]).clamp_min(tiny)
+        momentum_new = momentum_old + delta[:, 1:4]
+        kinetic_new = 0.5 * (momentum_new * momentum_new).sum(dim=-1) / rho_new
+        e_new = (energy_old + delta[:, 4]) - kinetic_new
+
+        rel_rho = delta[:, 0].abs() / rho_old.clamp_min(tiny)
+        rel_energy = (e_new - e_old).abs() / e_old.abs().clamp_min(tiny)
+        ratio = torch.maximum(rel_rho, rel_energy)
+        factor = (fraction / ratio.clamp_min(tiny)).clamp(max=1.0)
+        factor = torch.where(factor < _MIN_UPDATE_FACTOR, torch.zeros_like(factor), factor)
+
+        count = int((factor < 1.0).sum())
+        if count:
+            self._limited_cells += count
+            self._min_factor = min(self._min_factor, float(factor.min()))
+        return delta * factor.unsqueeze(-1)
+
+    @property
+    def update_stats(self) -> tuple[int, float]:
+        """``(累计被缩放的单元·步数, 全程最小缩放因子)`` —— 由 ``IntegrationReport`` 收口。"""
+        return self._limited_cells, self._min_factor
 
     def _as_tensor(self, dt: torch.Tensor | float) -> torch.Tensor:
         """把伪时间步长统一成 ``(n_cells,)`` 张量。

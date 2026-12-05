@@ -214,6 +214,10 @@ class NumericsConfig:
     #: 单独编某一项反而更慢，所以只暴露开关式的两档。代价是**不再逐位可复现**
     #: （见 `solver/torch_compile.py` 模块文档）。
     compile: str = "off"
+    #: 方案 F（ADR 0006 §5 D5）：隐式单步解增量的相对变化上限。``None`` = 关闭（默认）。
+    #: 给定时逐点缩放 ``ΔU``，使 ``max(|Δρ|/ρ, |e_new−e_old|/|e_old|) ≤ 该值``；
+    #: SU2 的默认值是 0.2。**只在隐式生效** —— 显式路径没有 ΔU 可缩放。
+    max_update_fraction: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

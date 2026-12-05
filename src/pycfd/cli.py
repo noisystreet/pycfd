@@ -497,6 +497,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         cfl_ramp_start=case.time.cfl_ramp_start,
         cfl_ramp_end=case.time.cfl_ramp_end,
         cfl_ramp_steps=case.time.cfl_ramp_steps,
+        # 方案 F（ADR 0006 §5 D5）：限制隐式单步解增量。None = 关闭，逐位不变。
+        max_update_fraction=case.numerics.max_update_fraction,
     )
     # 格式与网格类型不匹配时**在推进前**报错：跑完几千步才发现写不出场太浪费。
     _resolve_output_format(case, mesh)
@@ -531,6 +533,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # 这里只报「是否达到判据」，不替用户下「结果好坏」的结论。
     reached = "达到" if report.converged else "未达到"
     print(f"收敛判据    {reached} residual_tol={case.time.residual_tol:g}")
+    # 方案 F（ADR 0006 §5 D5）要求「不许静默」：开了限幅就必须把被压制的规模打出来，
+    # 否则「跑满步数」与「真的收敛」在输出上完全分不开。
+    if case.numerics.max_update_fraction is not None:
+        print(
+            f"解增量限幅  max_update_fraction={case.numerics.max_update_fraction:g}  "
+            f"被缩放 {report.limited_cells} 单元·步  最小因子 {report.min_update_factor:.3e}"
+        )
     print(f"场          {field_line}")
 
     if residual_log is not None:

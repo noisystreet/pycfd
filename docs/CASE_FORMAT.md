@@ -370,8 +370,32 @@ local_stepping = true     # 只能用于求稳态
 | `limiter` | str | `"minmod"` | `minmod` / `van_leer` / `van_albada`（仅 `muscl` 时生效） |
 | `gradient` | str | `"lsq"` | `green_gauss` / `lsq`（**仅非结构网格**） |
 | `compile` | str | `"off"` | `off` / `all` —— 是否用 `torch.compile` 编译热路径 |
+| `max_update_fraction` | float | 缺省关闭 | 正数；逐点限制隐式单步解增量（方案 F，见 §9.2） |
 
 `reconstruction = "first_order"` 时给 `limiter` 抛警告性质的日志（不报错）。
+
+### 9.2 `max_update_fraction` —— 限制隐式单步解增量（方案 F）
+
+**只对 `[time].scheme = "euler"`（隐式 LU-SGS）生效**：显式格式没有「一次解出来的 ΔU」
+可缩放。给出正数时，每个伪时间步在应用 ΔU 之前按点缩放它，使
+
+$$
+\max\left(\frac{|\Delta\rho|}{\rho},\ \frac{|e_{\text{new}}-e_{\text{old}}|}{|e_{\text{old}}|}\right)
+\le \texttt{max\_update\_fraction}
+$$
+
+其中 $e = E - \tfrac12 |\mathbf m|^2/\rho$ 是内能。**通量与残差一个字节都没动**，所以面通量
+仍然成对、不破坏守恒 —— 这与「夹值 / 冻结状态」那类后处理有本质区别（后者会破坏通量
+成对性）。机理与依据见 [ADR 0006](adr/0006-positivity-at-high-mach.md) §3.2/§5 D5，
+实现见 `solver/time/euler.py::ImplicitEuler._limit_update`。
+
+因为因子同时约束了内能的相对变化，$e_{\text{new}} \ge (1-f)e_{\text{old}} > 0$ 成立，
+所以**缩放之后 $p = (\gamma-1)e$ 必然为正**，这一步不依赖任何夹值。
+
+**缺省关闭**（不写即 `None`），关闭时结果与引入本机制前**逐位相同**。SU2 的默认值是
+`0.2`。代价必须知道：被压住的点推进变慢，收敛可能变差甚至出现残差平台 —— 所以运行时
+必须把这些统计打出来（`run` 会在输出里多一行「解增量限幅 … 被缩放 N 单元·步 最小因子」），
+**不许静默**。
 
 **`reconstruction = "muscl"` 必须配 `[time].scheme = "ssp_rk3"`**（由 `case/parse.py`
 在解析阶段校验）。MUSCL 的单调性保证只在 SSP 时间推进下成立：经典 RK4 非 SSP，会在

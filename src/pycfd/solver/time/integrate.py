@@ -111,6 +111,9 @@ class IntegrateOptions:
     cfl_ramp_start: float = 0.01
     cfl_ramp_end: float = 10.0
     cfl_ramp_steps: int = 1000
+    #: 方案 F（ADR 0006 §5 D5）：单步解增量的相对变化上限。``None`` = 关闭。
+    #: 只在隐式（``scheme="euler"``）生效 —— 显式路径没有 ``ΔU`` 可缩放。
+    max_update_fraction: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +134,10 @@ class IntegrationReport:
     #: 每步的 ``(t, 残差 RMS)``，供 `postprocess/` 画残差曲线。
     #: 用 tuple 而非 list：报告本身是 frozen 容器，内部不该留可变对象。
     history: tuple[tuple[float, float], ...] = ()
+    #: 方案 F（`max_update_fraction`）累计被缩放的单元·步数；关闭时为 0。
+    limited_cells: int = 0
+    #: 全程最小缩放因子；从未缩放为 1.0。比 1 小多少 = 限幅最狠的那一步压了多少。
+    min_update_factor: float = 1.0
 
 
 def _rms(tensor: torch.Tensor) -> float:
@@ -148,6 +155,24 @@ def _resolve_stepper(scheme: str) -> _Stepper:
         return steppers[scheme]
     except KeyError:
         raise ValueError(f"未知的时间格式 {scheme!r}；已实现：{sorted(steppers)}") from None
+
+
+def _update_stats(stepper: _Stepper) -> tuple[int, float]:
+    """方案 F 的统计：只有隐式 stepper 提供 ``update_stats``。
+
+    显式 stepper 是普通函数（``rk4_step`` / ``ssp_rk3_step``），没有可挂状态的属性，
+    所以这里用 ``getattr`` 探测，而不是给显式路径也塞一个恒零的实现。
+    """
+    stats = getattr(stepper, "update_stats", None)
+    return stats if stats is not None else (0, 1.0)
+
+
+def _notify(
+    on_step: StepCallback | None, step: int, t: float, state: Conserved, residual_rms: float
+) -> None:
+    """``on_step`` 是可选的每步回调：有就调、没有就跳过。"""
+    if on_step is not None:
+        on_step(step, t, state, residual_rms)
 
 
 def _reconstruct(
@@ -375,6 +400,7 @@ def _prepare_stepper(
             omega=options.omega,
             ghost_states_fn=options.ghost_states_fn,
             ghost_jacobian_fn=options.ghost_jacobian_fn,
+            max_update_fraction=options.max_update_fraction,
         ),
     )
     # 隐式不受显式稳定界约束，``cfl`` 在这里按**伪时间** CFL 解释。
@@ -460,8 +486,7 @@ def integrate(
         current_rms = _rms(residual.dudt)
         records.append((t, current_rms))
 
-        if on_step is not None:
-            on_step(steps, t, state, current_rms)
+        _notify(on_step, steps, t, state, current_rms)
 
         if first_rms is None:
             first_rms = current_rms
@@ -474,6 +499,7 @@ def integrate(
             break
 
     relative = 0.0 if not first_rms else current_rms / first_rms
+    limited_cells, min_factor = _update_stats(stepper)
     return state, IntegrationReport(
         steps=steps,
         time=t,
@@ -481,4 +507,6 @@ def integrate(
         relative_residual=relative,
         converged=converged,
         history=tuple(records),
+        limited_cells=limited_cells,
+        min_update_factor=min_factor,
     )
