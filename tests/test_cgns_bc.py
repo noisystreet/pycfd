@@ -45,7 +45,9 @@ def _box(nx: int, ny: int, nz: int) -> tuple[Faces, FaceIndex]:
     cell_nodes = _structured_cell_nodes(ni, nj, nk)
     kinds = np.full(cell_nodes.shape[0], "hexahedron", dtype="<U16")
     # 用私有实现是为了拿到 FaceIndex —— 公开的 build_faces 只返回容器
-    faces, _cells, index = _build_faces_with_map(points, cell_nodes, kinds, DEFAULT_RUNTIME)
+    faces, _cells, index, _topology = _build_faces_with_map(
+        points, cell_nodes, kinds, DEFAULT_RUNTIME
+    )
     return faces, index
 
 

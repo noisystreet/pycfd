@@ -17,14 +17,22 @@ r"""格点型（node-centered）对偶网格的测试。
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 
 from pycfd.core.runtime import DEFAULT_RUNTIME, Runtime
-from pycfd.mesh.dual import build_dual_mesh
-from pycfd.mesh.loaders import build_structured
+from pycfd.mesh.boundary import BoundaryKind, BoundaryPatch
+from pycfd.mesh.dual import build_dual_mesh, build_dual_mesh_unstructured
+from pycfd.mesh.loaders import (
+    _uniform_hex_grid,
+    build_faces_with_topology,
+    build_structured,
+)
 from pycfd.mesh.structured import StructuredMesh
+from pycfd.mesh.topology import Faces
 from pycfd.mesh.transform import scale_mesh
+from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.assemble import assemble
 from pycfd.solver.state import Conserved
 
@@ -393,3 +401,165 @@ def test_scale_mesh_scales_points_of_structured_mesh() -> None:
     dual = build_dual_mesh(scaled)
     total = float(scaled.cells.volume.sum())
     assert abs(float(dual.cells.volume.sum()) - total) < 1e-12 * total
+
+
+# ---------------------------------------------------------------------------
+# 非结构 median-dual
+# ---------------------------------------------------------------------------
+
+
+def _unstructured_hex(
+    shape: tuple[int, int], bounds: tuple[tuple[float, float], ...]
+) -> UnstructuredMesh:
+    """把规则六面体网格包成 ``UnstructuredMesh``（带面 → 顶点拓扑）。"""
+    points, cell_nodes = _uniform_hex_grid(
+        (shape[0], shape[1], 1), (bounds[0], bounds[1], (0.0, 1.0))
+    )
+    kinds = np.full(cell_nodes.shape[0], "hexahedron", dtype="<U16")
+    faces, cells, topo = build_faces_with_topology(points, cell_nodes, kinds, DEFAULT_RUNTIME)
+    return UnstructuredMesh(
+        faces=faces,
+        cells=cells,
+        points=DEFAULT_RUNTIME.tensor(points),
+        cell_nodes=DEFAULT_RUNTIME.tensor(np.ascontiguousarray(cell_nodes, dtype=np.int64)),
+        face_nodes=DEFAULT_RUNTIME.tensor(topo.nodes),
+        face_node_count=DEFAULT_RUNTIME.tensor(topo.sizes),
+    )
+
+
+def _sorted_volumes(mesh: StructuredMesh | UnstructuredMesh) -> np.ndarray:
+    """按节点坐标排序后的逐点体积（两条构造路径的节点编号不同，只能按坐标对齐）。"""
+    center = mesh.cells.center.detach().cpu().numpy()
+    volume = mesh.cells.volume.detach().cpu().numpy()
+    order = np.lexsort((center[:, 2], center[:, 1], center[:, 0]))
+    return volume[order]
+
+
+def _closure_error(faces: Faces, n_cells: int) -> float:
+    """每个控制体的 ``Σ A_f n_f`` 最大值（闭合性）。"""
+    flux = faces.area.unsqueeze(-1) * faces.normal
+    acc = torch.zeros((n_cells, 3), dtype=flux.dtype)
+    acc.index_add_(0, faces.owner, flux)
+    interior = ~faces.is_boundary
+    acc.index_add_(0, faces.neighbor[interior], -flux[interior])
+    return float(acc.abs().max())
+
+
+def test_median_dual_matches_structured_dual() -> None:
+    """**核心交叉验证**：同一张长方体网格走两条构造路径，必须给出同一个对偶网格。
+
+    路径 A：``build_dual_mesh``（张量积解析构造）
+    路径 B：结构化 → ``UnstructuredMesh`` → ``build_dual_mesh_unstructured``（按边聚合）
+
+    对均匀长方体网格，median-dual 的每个顶点恰好分到 ``V_cell / 8``，与张量积构造
+    逐位相同 —— 所以体积序列可以按坐标排序后直接比对。任一处子面方向、边配对或
+    边界半面算错，这条就会炸。
+    """
+    shape, bounds = (3, 3), ((0.0, 1.0), (0.0, 2.0))
+    structured = build_structured(shape, bounds, DEFAULT_RUNTIME)
+
+    dual_a = build_dual_mesh(structured)
+    dual_b = build_dual_mesh_unstructured(_unstructured_hex(shape, bounds))
+
+    assert len(dual_a.cells) == len(dual_b.cells)
+    assert abs(float(dual_a.cells.volume.sum()) - float(dual_b.cells.volume.sum())) < _TOL
+
+    volumes_a = _sorted_volumes(dual_a)
+    volumes_b = _sorted_volumes(dual_b)
+    assert float(np.abs(volumes_a - volumes_b).max()) < _TOL
+
+    # 两条路径的对偶网格都必须闭合
+    assert _closure_error(dual_a.faces, len(dual_a.cells)) < _TOL
+    assert _closure_error(dual_b.faces, len(dual_b.cells)) < _TOL
+
+
+def test_median_dual_preserves_total_volume() -> None:
+    """median-dual 是原域的**分割**：总体积必须守恒（非结构没有张量积解析式可依）。"""
+    mesh = _unstructured_hex((4, 3), ((0.0, 1.0), (0.0, 1.0)))
+    dual = build_dual_mesh_unstructured(mesh)
+
+    assert abs(float(dual.cells.volume.sum()) - float(mesh.cells.volume.sum())) < _TOL
+    assert bool((dual.cells.volume > 0).all())
+
+
+def test_median_dual_single_tetrahedron() -> None:
+    """单个四面体也要能对偶化（4 个节点、6 条内部边）。
+
+    四面体是最小的非平凡情形：4 个面、6 条边，每条边恰好被 2 个面共享 —— 边配对
+    的边界条件全在这里。体积和必须等于 ``1/6``（单位直角四面体）。
+    """
+    points = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    cell_nodes = np.array([[0, 1, 2, 3]])
+    kinds = np.array(["tetra"], dtype="<U16")
+    faces, cells, topo = build_faces_with_topology(points, cell_nodes, kinds, DEFAULT_RUNTIME)
+    mesh = UnstructuredMesh(
+        faces=faces,
+        cells=cells,
+        points=DEFAULT_RUNTIME.tensor(points),
+        face_nodes=DEFAULT_RUNTIME.tensor(topo.nodes),
+        face_node_count=DEFAULT_RUNTIME.tensor(topo.sizes),
+    )
+
+    dual = build_dual_mesh_unstructured(mesh)
+
+    assert len(dual.cells) == 4
+    assert abs(float(dual.cells.volume.sum()) - 1.0 / 6.0) < _TOL
+    # 4 个节点的控制体把四面体分成 4 份，每份体积 = 1/24
+    assert bool((dual.cells.volume - 1.0 / 24.0).abs().max() < 1e-12)
+    assert dual.faces.n_interior > 0
+    assert _closure_error(dual.faces, 4) < _TOL
+
+
+def test_median_dual_requires_face_topology() -> None:
+    """缺 ``face_nodes`` / ``face_node_count`` 时必须报错，而不是猜。"""
+    mesh = _unstructured_hex((2, 2), ((0.0, 1.0), (0.0, 1.0)))
+    stripped = UnstructuredMesh(
+        faces=mesh.faces, cells=mesh.cells, points=mesh.points, cell_nodes=mesh.cell_nodes
+    )
+
+    assert stripped.face_nodes is None
+    with pytest.raises(ValueError, match="face_nodes"):
+        build_dual_mesh_unstructured(stripped)
+
+
+def test_median_dual_boundary_faces_cover_physical_boundary() -> None:
+    """对偶边界面的总面积必须等于原边界面的总面积。
+
+    这是「边界半面有没有漏算/重复」的直接判据：一块边界面被它的各顶点分摊之后，
+    面积之和必须还原。
+    """
+    mesh = _unstructured_hex((3, 3), ((0.0, 1.0), (0.0, 1.0)))
+    dual = build_dual_mesh_unstructured(mesh)
+
+    primal_boundary = float(mesh.faces.area[mesh.faces.is_boundary].sum())
+    dual_boundary = float(dual.faces.area[dual.faces.is_boundary].sum())
+
+    assert abs(primal_boundary - dual_boundary) < 1e-12
+
+
+def test_median_dual_patches_remap_to_dual_faces() -> None:
+    """原 patch 的面号在对偶化后失效，必须按「来源面」重新分组。"""
+    mesh = _unstructured_hex((3, 3), ((0.0, 1.0), (0.0, 1.0)))
+    # 给 y = 1 那一层边界打一个 patch（按原网格几何挑面）
+    centers = mesh.faces.center
+    on_top = torch.nonzero((centers[:, 1] > 1.0 - 1e-12) & mesh.faces.is_boundary, as_tuple=False)[
+        :, 0
+    ]
+    tagged = UnstructuredMesh(
+        faces=mesh.faces,
+        cells=mesh.cells,
+        patches=(BoundaryPatch(name="y_max", kind=BoundaryKind.WALL, face_index=on_top),),
+        points=mesh.points,
+        cell_nodes=mesh.cell_nodes,
+        face_nodes=mesh.face_nodes,
+        face_node_count=mesh.face_node_count,
+    )
+
+    dual = build_dual_mesh_unstructured(tagged)
+
+    assert [p.name for p in dual.patches] == ["y_max"]
+    selected = dual.patches[0].face_index
+    # 选中的对偶面必须都在 y = 1 平面上
+    assert bool((dual.faces.center[selected, 1] > 1.0 - 1e-12).all())
+    # 且都落在对偶网格的边界面区段
+    assert bool(dual.faces.is_boundary[selected].all())

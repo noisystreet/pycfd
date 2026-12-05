@@ -44,6 +44,17 @@ class UnstructuredMesh:
     #: 每个单元的 VTK 类型码 ``(n_cells,)``（10=tetra, 12=hexahedron,
     #: 13=wedge, 14=pyramid）。混合单元网格必须逐单元存，不能用一个全局类型。
     cell_types: torch.Tensor | None = None
+    #: 面 → 顶点连接，``(n_faces, max_nodes_per_face)`` int64，短面用**该面首顶点**
+    #: 补齐（与 ``loaders._expand_face_nodes`` 的补齐规则一致：重复首顶点在扇形
+    #: 三角化里产生零面积三角形，对面积/法向/面心无影响；用 ``-1`` 补会让
+    #: ``points[-1]`` 静默取到末点）。绕序按 ``Faces`` 的 owner 侧。
+    #:
+    #: median-dual 对偶（``mesh/dual.py::build_dual_mesh_unstructured``）必需：
+    #: 它要按「边」聚合子面，而边只能由面的顶点绕序得到。为 ``None`` 时该函数
+    #: 明确报错，而不是猜。
+    face_nodes: torch.Tensor | None = None
+    #: 每张面的**真实**顶点数 ``(n_faces,)`` int64（去掉补齐位），与 ``face_nodes`` 配套。
+    face_node_count: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         validate_patches(self.patches, n_faces=len(self.faces))

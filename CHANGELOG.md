@@ -7,6 +7,26 @@
 
 ## [Unreleased]
 
+### Added（非结构 median-dual：`UnstructuredMesh` 的格点型对偶）
+
+`build_dual_mesh_unstructured` 补上非结构网格（CGNS 任意多面体）的格点型对偶构造，
+产出语义与结构化版一致（`faces` 是对偶面、`cells.volume` 是对偶体积、`cells.center`
+是节点坐标），所以下游同样一行不改。
+
+- 非结构没有轴，对偶面**按边**聚合：一条边由各相邻单元贡献一块子面（边中点 + 两个
+  面心 + 单元形心围成的四边形）。**每块子面先统一方向再相加** —— 方向不一致会互相
+  抵消，面积偏小但仍为正，几何自检与守恒都看不出来。
+- `UnstructuredMesh` 新增 `face_nodes` / `face_node_count`（边只能由面的顶点绕序得到，
+  而 `Faces` 不存顶点）。`load_cgns` 与新的 `build_faces_with_topology` 都会填充；
+  `FaceTopology` 的字段名用 `sizes` 而非 `count` —— 后者会覆盖 `tuple.count`。
+- 边界半面**不按节点归并**：棱/角点上的节点同属多个 patch，混并会让 patch 归属失真。
+  `patches` 按「对偶半面来自哪张原边界面」重新分组。
+- 自检：对偶体积总和必须等于原网格体积总和（分割而非重采样）。
+
+**验证方式**（`tests/test_dual.py`，6 条）：把规则六面体网格同时喂给两条路径
+（张量积构造 vs 按边聚合），对偶体积逐位一致；另有单四面体、总体积守恒、边界面积
+守恒、patch 重映射、缺拓扑时报错。
+
 ### Added（`mesh/dual.py`：格点型对偶网格构造 `build_dual_mesh`）
 
 把格心型 `StructuredMesh` 转成格点型（node-centered）对偶网格：未知量落到节点，控制体

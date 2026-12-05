@@ -140,6 +140,8 @@ class UnstructuredMesh:
     points: Tensor | None = None        # (n_points, 3) 顶点坐标
     cell_nodes: Tensor | None = None    # (n_cells, max_nodes) 顶点编号，短单元用 -1 补齐
     cell_types: Tensor | None = None    # (n_cells,) VTK 类型码（10=tetra 12=hex 13=wedge 14=pyr）
+    face_nodes: Tensor | None = None    # (n_faces, max_nodes) 面→顶点，短面用首顶点补齐，见 §4.7
+    face_node_count: Tensor | None = None  # (n_faces,) 每面真实顶点数
 
 @dataclass(frozen=True, slots=True)
 class StructuredMesh:
@@ -207,8 +209,32 @@ class StructuredMesh:
 容差随坐标量级缩放（`64·eps·|x|/h`）：散度定理单项 `|x_f|·A_f` 比合成体积大 `|x|/h`
 倍（§4.2 的相消），固定容差会把远离原点的**合法**网格误判成几何错误。
 
-**局限（明确报错，不静默降级）**：只支持**直角张量积**结构化网格。曲线坐标或非结构
-网格（CGNS）需要 median-dual 构造，`build_dual_mesh` 直接 `raise`。
+**局限（明确报错，不静默降级）**：本节的 `build_dual_mesh` 只支持**直角张量积**结构化
+网格（曲线坐标直接报错）。非结构网格走另一个入口 `build_dual_mesh_unstructured`
+（median-dual），见 §4.7。
+
+### 4.7 非结构 median-dual 网格
+
+`mesh/dual.py::build_dual_mesh_unstructured` 处理非结构网格（CGNS 读出的任意多面体）。
+产出语义与 §4.6 完全一致（`faces` 是对偶面、`cells.volume` 是对偶体积、`cells.center`
+是节点坐标），区别只在构造方式：
+
+- 非结构没有「轴」，对偶面只能**按边**聚合：一条边被若干单元共享，每个单元贡献一块
+  子面（边中点 + 两个面心 + 单元形心围成的四边形），加起来才是完整的对偶面。
+- **每块子面都先统一方向再相加**。子面方向若不一致会互相抵消 —— 面积偏小但仍为正，
+  几何自检与守恒性都看不出来，属于最难回溯的一类缺陷。
+- 需要 `UnstructuredMesh.face_nodes` / `face_node_count`（§4.5）：边只能由面的顶点
+  绕序得到，而 `Faces` 不存顶点。缺任一项直接报错，不猜。
+- **边界半面不按节点归并**：棱／角点上的节点同属多个 patch，混并会让 patch 归属失真。
+  因此对偶边界面的条数是 `Σ 每个边界面的顶点数`，比格心型多一些。
+- `patches` 按「对偶半面来自哪张原边界面」重新分组，不靠几何猜测。
+
+**自检**：对偶体积的**总和**必须等于原网格体积总和（median-dual 是原域的分割而非
+重采样，总量必须逐位守恒）。面积算错、方向抵消、边界半面漏算都会让总和偏。
+容差与 §4.6 同口径，随坐标量级缩放。
+
+**验证方式**：把规则六面体网格同时喂给两条路径（§4.6 的张量积构造 vs 本节的按边聚合），
+对偶体积必须逐位一致 —— 见 `tests/test_dual.py::test_median_dual_matches_structured_dual`。
 
 ## 5. 求解器容器（`solver/`）
 

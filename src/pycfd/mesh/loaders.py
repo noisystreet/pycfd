@@ -100,8 +100,33 @@ def build_faces(
     Raises:
         MeshError: 单元类型未知、存在重复单元、或面出现 3 次以上（非流形）。
     """
-    faces, cells, _cell_local = _build_faces_with_map(points, cell_nodes, cell_kinds, runtime)
+    faces, cells, _index, _topology = _build_faces_with_map(points, cell_nodes, cell_kinds, runtime)
     return faces, cells
+
+
+def build_faces_with_topology(
+    points: np.ndarray,
+    cell_nodes: np.ndarray,
+    cell_kinds: np.ndarray,
+    runtime: Runtime,
+) -> tuple[Faces, Cells, FaceTopology]:
+    """同 :func:`build_faces`，额外返回面 → 顶点连接。
+
+    面 → 顶点是 median-dual 对偶（``mesh/dual.py::build_dual_mesh_unstructured``）
+    的必要输入，而 ``Faces`` 不存它 —— 构造期算完就丢了。这里把它带出来，供需要
+    按「边」聚合的消费者使用。
+
+    Args:
+        points: ``(n_points, 3)`` 点坐标。
+        cell_nodes: ``(n_cells, max_vertices)`` 单元→节点连接。
+        cell_kinds: ``(n_cells,)`` 单元类型名。
+        runtime: 决定输出张量的 dtype/device。
+
+    Returns:
+        ``(faces, cells, topology)``。
+    """
+    faces, cells, _index, topology = _build_faces_with_map(points, cell_nodes, cell_kinds, runtime)
+    return faces, cells, topology
 
 
 def _build_faces_with_map(
@@ -109,8 +134,8 @@ def _build_faces_with_map(
     cell_nodes: np.ndarray,
     cell_kinds: np.ndarray,
     runtime: Runtime,
-) -> tuple[Faces, Cells, FaceIndex]:
-    """``build_faces`` 的实现，额外返回「(单元, 局部面号) → 全局面号」映射。
+) -> tuple[Faces, Cells, FaceIndex, FaceTopology]:
+    """``build_faces`` 的实现，额外返回「(单元, 局部面号) → 全局面号」映射与面拓扑。
 
     为什么需要它：CGNS 的边界条件给的是「单元 + 该单元的哪个局部面」
     （结构化用 PointRange 顶点范围，非结构用 ParentElementsPosition），
@@ -168,7 +193,13 @@ def _build_faces_with_map(
         cell_local=_build_cell_local_map(n_cells, raw_owner, raw_local, match),
         boundary_by_vertices=_boundary_vertex_lookup(flat_nodes, real_len, match),
     )
-    return faces, cells, index
+    # 面 → 顶点：取 owner 侧绕序（`first` 已保证来自 owner 那侧），再按 `perm`
+    # 重排成「内部面在前」，行序因此与 `faces` 逐行对应。
+    topology = FaceTopology(
+        nodes=np.ascontiguousarray(flat_nodes[first][perm]),
+        sizes=np.ascontiguousarray(real_len[first][perm]),
+    )
+    return faces, cells, index, topology
 
 
 def _validate_cells(cell_nodes: np.ndarray, cell_kinds: np.ndarray) -> int:
@@ -411,6 +442,25 @@ def _assemble(
     return faces, Cells(volume=runtime.tensor(volume), center=runtime.tensor(centroid)), perm
 
 
+class FaceTopology(NamedTuple):
+    """面 → 顶点连接。
+
+    ``Faces`` 只存 ``owner`` / ``neighbor``（单元级关系），没有顶点信息 —— 那是
+    网格构造期的中间量。但 **median-dual 对偶**（格点型非结构）必须按「边」聚合
+    子面，而边只能由面的顶点绕序得到，所以这里把它显式带出来。
+
+    Attributes:
+        nodes: ``(n_faces, widest)`` int64，每张面的顶点编号；短面用**该面首顶点**
+            补齐（重复首顶点在扇形三角化里产生零面积三角形，对面积/法向/面心无影响；
+            用 ``-1`` 补会让 ``points[-1]`` 静默取到末点）。绕序为 ``Faces`` 的
+            owner 侧，且行序与 ``Faces`` 一致（内部面在前）。
+        sizes: ``(n_faces,)`` int64，每张面的**真实**顶点数（去掉补齐位）。
+    """
+
+    nodes: np.ndarray
+    sizes: np.ndarray
+
+
 class _FaceMatch(NamedTuple):
     """``_match_faces`` 的去重结果与重排索引。
 
@@ -520,7 +570,7 @@ def load_cgns(
         raise IoError(f"网格文件不存在：{file_path}")
 
     points, cell_nodes, cell_kinds, zone_name, cell_dims = _read_zone_via_vtk(file_path)
-    faces, cells, index = _build_faces_with_map(points, cell_nodes, cell_kinds, runtime)
+    faces, cells, index, topology = _build_faces_with_map(points, cell_nodes, cell_kinds, runtime)
 
     patches: tuple[BoundaryPatch, ...] = ()
     if read_boundary:
@@ -541,6 +591,8 @@ def load_cgns(
         points=runtime.tensor(points),
         cell_nodes=runtime.tensor(np.ascontiguousarray(cell_nodes, dtype=np.int64)),
         cell_types=runtime.tensor(_cell_type_codes(cell_kinds)),
+        face_nodes=runtime.tensor(topology.nodes),
+        face_node_count=runtime.tensor(topology.sizes),
     )
 
 
@@ -776,7 +828,7 @@ def build_structured(
 
     points, cell_nodes = _uniform_hex_grid(cell_counts, extents)
     kinds = np.full(cell_nodes.shape[0], "hexahedron", dtype="<U16")
-    faces, cells, index = _build_faces_with_map(points, cell_nodes, kinds, runtime)
+    faces, cells, index, _topology = _build_faces_with_map(points, cell_nodes, kinds, runtime)
     patches = _directional_patches(cell_counts, index.cell_local, default_kind, runtime)
 
     # 顶点坐标随网格带走：格点型（node-centered）的对偶网格构造要以顶点为锚
