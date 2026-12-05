@@ -193,7 +193,7 @@ def lsq_gradient(
     faces: Faces,
     cells: Cells,
     *,
-    exponent: float = 3.0,
+    exponent: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """逆距离加权最小二乘梯度（WLSQ），形状 ``(n_cells, 3, n_vars)``。
 
@@ -218,9 +218,14 @@ def lsq_gradient(
         q: 单元平均值，``(n_cells, n_vars)``。
         faces: 面拓扑，须满足「内部面在前」。
         cells: 单元几何，提供中心。
-        exponent: 距离权重指数 ``q``。该文的结论是**结构化/四边形网格上 q = 3 最优**，
-            且 q = 3 时相反两侧邻居的长度差异在误差里自动抵消，**边界单元也能保持二阶**；
-            三角/四面体网格上最优偏 q ≈ 2，且 q 过大在高长宽比网格上会数值不稳定。
+        exponent: 距离权重指数 ``q``。**默认 1.0**（实测口径，不是文献默认值）：
+            Syrakos 等（arXiv:2111.02182）给出 q = 3 在**结构化/四边形、形状比接近 1**
+            的网格上最优；但同一文献也指出 q 过大在高长宽比网格上会数值不稳定。
+            双椭球 Ma=10 算例的贴壁薄片长宽比 82~118、邻居距离跨 320~390 倍，
+            ``|d|^{-3}`` 下近邻权重比远邻大 ~5e7 ⇒ 法方程实质由一条近邻约束主宰，
+            贴壁单元的梯度方向失真。改 q = 1 后同一算例的崩溃步从 53 推到 870、
+            残差降 131 倍（archive §26.19）；二次场精度对比（`_probe_lsq_q_accuracy.py`）
+            显示 q=1 与 q=3 同量级，无精度代价。
 
     Returns:
         ``(grad, resolved)``：``grad`` 为梯度；``resolved`` 是 ``(n_cells,)`` 布尔，
@@ -273,7 +278,7 @@ def cell_gradient(
     cells: Cells,
     *,
     method: str = "green_gauss",
-    exponent: float = 3.0,
+    exponent: float = 1.0,
     ghost: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """按名字取梯度：``green_gauss`` 或 ``lsq``，返回 ``(n_cells, 3, n_vars)``。
