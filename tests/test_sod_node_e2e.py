@@ -36,6 +36,11 @@ from sod_exact import sod_exact
 
 SOD_TOML = Path(__file__).resolve().parent / "data" / "sod.toml"
 
+#: 整个模块标 ``slow``：单跑约 23s，且求解器切到格点型之后，``test_sod_e2e.py``
+#: 跑的**就是同一条**格点型 Sod —— 本地 ``just check``（默认 ``-m "not slow"``）
+#: 没必要付两遍。CI 的 ``slow`` job（``just test-slow``）会跑到它。
+pytestmark = pytest.mark.slow
+
 
 @dataclass(frozen=True, slots=True)
 class _SodRun:
