@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import torch
+
 from pycfd.mesh.boundary import BoundaryPatch, validate_patches
 from pycfd.mesh.cells import Cells
 from pycfd.mesh.topology import Faces
@@ -39,6 +41,15 @@ class StructuredMesh:
     cells: Cells
     shape: tuple[int, ...]
     patches: tuple[BoundaryPatch, ...] = ()
+    #: 顶点坐标 ``(n_points, 3)``。只有「自己生成顶点」的构造器
+    #: （:func:`pycfd.mesh.loaders.build_structured`）才会填；从文件读结构化网格时
+    #: 也可以为空。
+    #:
+    #: 格点型（node-centered）对偶网格**必须有它**：对偶控制体的几何以顶点为锚，
+    #: 而顶点位置无法由 ``cells.center`` 反推（``center`` 是体积一阶矩算出的形心，
+    #: 不是顶点平均，见 :class:`pycfd.mesh.cells.Cells`）。为 ``None`` 时
+    #: :func:`pycfd.mesh.dual.build_dual_mesh` 会明确拒绝，而不是猜一个出来。
+    points: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         dim = len(self.shape)

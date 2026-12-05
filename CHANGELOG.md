@@ -7,6 +7,33 @@
 
 ## [Unreleased]
 
+### Added（`mesh/dual.py`：格点型对偶网格构造 `build_dual_mesh`）
+
+把格心型 `StructuredMesh` 转成格点型（node-centered）对偶网格：未知量落到节点，控制体
+是以节点为中心的对偶体积。产出的**仍是 `StructuredMesh`** —— `faces` / `cells` 装对偶
+拓扑与几何，于是 `assemble` / `viscous` / `cfl` / `jacobian` / `linalg` 一行不改（它们只认
+`Faces` 契约，不认「单元」这个词）。
+
+- 对偶面：相邻两节点之间的内界面 + 物理边界上的半面片；内部面在前、边界面
+  `neighbor == -1`，契约与格心型一致。
+- 对偶体积由面几何**用散度定理反算**，再与张量积解析值比对，不一致即报错。容差随坐标
+  量级缩放（`64·eps·|x|/h`）：固定 `1e-12` 会把远离原点的**合法**网格误判成几何错误
+  （实测 1D 40 单元：`x∈[1e6,1e6+1]` 相对误差 4.7e-09）。
+- `StructuredMesh` 新增可选字段 `points`（顶点坐标）；`build_structured` 现在一并带出 ——
+  原来算完就丢，而对偶构造必须以顶点为锚（`cells.center` 是形心，反推不出顶点）。
+- **只支持直角张量积网格**；曲线坐标 / 非结构需要 median-dual，直接报错而非静默降级。
+
+新增 `tests/test_dual.py`（22 条）：解析体积值、`Faces` 契约、端到端均匀流零残差、
+远离原点网格、拒绝非法输入。
+
+集成时的两点已探明（实测）：`check_mesh` 全套自检对偶网格全绿（含
+`strict_geometric=True` —— `check_face_orientation` 默认不跑且只查内部面）；
+`check_boundaries` 按 `case.mesh.dim` 补退化方向的 `symmetry`，所以 1D/2D 算例的 6 个
+patch 能直接匹配，**无需改代码**。
+
+已知代价：1D 对偶化后节点数是 `4(nx+1)`（退化方向各 2 层），2D 是 `2(nx+1)(ny+1)`，
+属「1D 展开成 `(nx,1,1)` 六面体」的直接后果。文档见 `docs/DATA_MODEL.md` §4.6。
+
 ### Added（`[numerics] max_update_fraction`：限制隐式单步解增量，ADR 0006 方案 F）
 
 `scheme = "euler"`（隐式 LU-SGS）新增可选的逐点解增量限幅。给出正数时，每个伪时间步
@@ -55,6 +82,14 @@ max( |Δρ|/ρ , |e_new − e_old|/|e_old| ) ≤ max_update_fraction
 新增 `tests/test_update_limit.py`（4 条）：关闭时逐位一致且计数为 0、宽松阈值不误触发、
 单点打坏时被拦住且 `ρ>0 && p>0`、阈值取 `1e-3` 仍守正性。全量 `pytest` 502 passed。
 文档同步：`docs/CASE_FORMAT.md` §9 / §9.2、`docs/theory/unstructured_fvm.md` §8.5。
+
+### Fixed（`scale_mesh` 漏缩 `StructuredMesh.points`）
+
+`scale_mesh` 原先只对 `UnstructuredMesh` 缩放 `points`。`StructuredMesh` 新增 `points`
+字段后同一处逻辑必须覆盖两种容器：漏缩会让对偶体积错 `factor^3`，而且**对偶构造的自检
+抓不到** —— 它的解析基准也来自同一份未缩的 `points`，会自洽地一起错。实测 factor=1000
+时对偶体积和 0.001（期望 1.0），几何自检全绿。现统一为 `replace(..., points=points)`，
+`tests/test_dual.py::test_scale_mesh_scales_points_of_structured_mesh` 钉住。
 
 ### Fixed（`van_leer` 把亚声速闭式用到单侧超声速状态：Sod 稀疏波尾端的单单元跳变）
 

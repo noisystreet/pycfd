@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pycfd.mesh.boundary import BoundaryKind, BoundaryPatch
 from pycfd.mesh.cells import Cells
+from pycfd.mesh.dual import build_dual_mesh
 from pycfd.mesh.metrics import cell_volume_from_faces, polygon_area_normal_center
 from pycfd.mesh.structured import StructuredMesh
 from pycfd.mesh.topology import Faces
@@ -19,6 +20,7 @@ __all__ = [
     "Faces",
     "StructuredMesh",
     "UnstructuredMesh",
+    "build_dual_mesh",
     "cell_volume_from_faces",
     "polygon_area_normal_center",
 ]

@@ -46,12 +46,13 @@ def scale_mesh(mesh: Mesh, factor: float) -> Mesh:
         volume=mesh.cells.volume * factor**3,
         center=mesh.cells.center * factor,
     )
+    # points 是坐标，要缩放；cell_nodes 是顶点**编号**，不随尺度改变。
+    # 漏缩 points 会让几何与场数据差一个单位量级 —— 拓扑对、数值对，只有坐标是错的，
+    # 看图时才会发现网格比实际大 1000 倍。
+    #
+    # **两种容器都必须缩**：格点型对偶网格（mesh/dual.py）完全以
+    # ``StructuredMesh.points`` 为几何锚点，漏缩会让对偶体积错 ``factor^3``，而且
+    # 对偶构造的自检**抓不到** —— 它的解析基准也来自同一份 points，会自洽地一起错。
+    points = None if mesh.points is None else mesh.points * factor
     # replace 会重新跑容器的 __post_init__，形状与 dtype 校验因此仍然生效
-    if isinstance(mesh, UnstructuredMesh):
-        # points 是坐标，要缩放；cell_nodes 是顶点**编号**，不随尺度改变。
-        # 漏缩 points 会让 .vtu 的几何与场数据差一个单位量级 —— 拓扑对、数值对，
-        # 只有坐标是错的，看图时才会发现网格比实际大 1000 倍。
-        scaled_points = None if mesh.points is None else mesh.points * factor
-        return replace(mesh, faces=faces, cells=cells, points=scaled_points)
-
-    return replace(mesh, faces=faces, cells=cells)
+    return replace(mesh, faces=faces, cells=cells, points=points)

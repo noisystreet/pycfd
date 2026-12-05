@@ -147,6 +147,7 @@ class StructuredMesh:
     cells: Cells
     shape: tuple[int, ...]          # (nx,) / (nx, ny) / (nx, ny, nz)
     patches: tuple[BoundaryPatch, ...] = ()
+    points: Tensor | None = None    # (n_points, 3) 顶点坐标，见 §4.6
 ```
 
 | 容器 | 适用 | 额外能力 |
@@ -164,6 +165,50 @@ class StructuredMesh:
 - `patches` 内 patch 名唯一、面编号落在 `[0, n_faces)`、同一张面不出现在两个 patch
   （否则同一张面会被重复施加边界条件）。三条均由 `boundary.validate_patches`
   在**构造期**校验，而不是等求解时才发现。
+
+### 4.6 对偶（格点型）网格 —— `build_dual_mesh` 的产出
+
+格点型求解下未知量在**节点**上，控制体是以节点为中心的**对偶体积**。
+`mesh/dual.py::build_dual_mesh` 把格心型网格转成对偶网格，产出**仍是 `StructuredMesh`**，
+只是 `faces` / `cells` 的语义整体平移：
+
+| 字段 | 格心型（原网格） | 格点型（对偶网格） |
+|------|------------------|--------------------|
+| `faces.owner` / `neighbor` | 单元编号 | **节点**编号 |
+| `faces.area` / `normal` / `center` | 原面几何 | **对偶面**几何 |
+| `cells.volume` | 单元体积 | **对偶体积** |
+| `cells.center` | 单元形心 | **节点坐标** |
+| `shape` | 单元数 `(nx,ny,nz)` | **节点数** `(nx+1,ny+1,nz+1)` |
+| `points` | 顶点坐标 | `None`（对偶顶点不是节点） |
+
+| 量 | shape | dtype | 单位 | 不变量 |
+|----|-------|-------|------|--------|
+| 对偶体积 | `(n_nodes,)` | real | m³ | `> 0`；`Σ V` = 域体积 |
+| 对偶面 `area` | `(n_faces,)` | real | m² | `> 0` |
+| 对偶面 `normal` | `(n_faces, 3)` | real | — | 单位向量；内部面由 owner 指向 neighbor |
+| 对偶面 `center` | `(n_faces, 3)` | real | m | 内部面在两节点中点；边界面在物理边界上 |
+
+这样设计的目的是**下游一行不改**：残差装配 `dU_i/dt = -(1/V_i)Σ_f (F·n)_f A_f`
+对「单元」与「对偶控制体」是同一个式子。`assemble` / `viscous` / `cfl` / `jacobian` /
+`linalg` 只认 `Faces` 契约（§4.1），不认「单元」这个词。
+
+**与格心型的三处语义差异（易错，逐条记住）**：
+
+1. **边界面 `normal·(c_face − c_owner) = 0`，不是 `> 0`** —— §4.4 的判据在这里不成立。
+   节点本人就在物理边界上，面心与 owner 节点重合。所以该判据在格点型下没有几何意义；
+   「法向朝外」由「对偶体积为正」间接保证。
+2. **退化方向会翻倍**：1D 网格对偶化后是 `4(nx+1)` 个节点（y/z 各 2 层、各占半格），
+   2D 是 `2(nx+1)(ny+1)`。这是「1D 展开成 `(nx,1,1)` 六面体」的直接后果；退化方向的
+   面靠 `symmetry` 零通量化，各层逐位相同演化。答案对，算力浪费。
+3. **节点体积是半格截断**：边界节点只占半格，所以 1D 内部节点体积是 `dx/4` 而不是 `dx`。
+
+**对偶体积由面几何反算**（`mesh.metrics.cell_volume_from_faces`），再与张量积解析值
+比对，不一致直接报错。这是本模块唯一的自检，同时验证面积、法向定向与闭合性。
+容差随坐标量级缩放（`64·eps·|x|/h`）：散度定理单项 `|x_f|·A_f` 比合成体积大 `|x|/h`
+倍（§4.2 的相消），固定容差会把远离原点的**合法**网格误判成几何错误。
+
+**局限（明确报错，不静默降级）**：只支持**直角张量积**结构化网格。曲线坐标或非结构
+网格（CGNS）需要 median-dual 构造，`build_dual_mesh` 直接 `raise`。
 
 ## 5. 求解器容器（`solver/`）
 

@@ -779,7 +779,16 @@ def build_structured(
     faces, cells, index = _build_faces_with_map(points, cell_nodes, kinds, runtime)
     patches = _directional_patches(cell_counts, index.cell_local, default_kind, runtime)
 
-    return StructuredMesh(faces=faces, cells=cells, shape=shape, patches=patches)
+    # 顶点坐标随网格带走：格点型（node-centered）的对偶网格构造要以顶点为锚
+    # （mesh/dual.py），而这一步之后再没有别的机会拿到它 —— `cells.center` 是形心，
+    # 由它反推顶点只在均匀直角网格上才碰巧成立。
+    return StructuredMesh(
+        faces=faces,
+        cells=cells,
+        shape=shape,
+        patches=patches,
+        points=runtime.tensor(points),
+    )
 
 
 def _uniform_hex_grid(
