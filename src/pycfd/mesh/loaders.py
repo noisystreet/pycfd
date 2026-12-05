@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
+import torch
 
 from pycfd.core.errors import IoError, MeshError, MissingOptionalDependency
 from pycfd.core.runtime import Runtime
@@ -333,7 +334,17 @@ def build_faces_from_cells(
 def _face_geometry(
     face_vertices: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """算面积/单位法向/面心（numpy 版本，IO 期一次性计算）。"""
+    """算面积/单位法向/面心（numpy 版本，IO 期一次性计算）。
+
+    几何**一律按 ``float64`` 计算，与目标精度无关**。理由不是「更保险」，而是
+    量级所迫：``cell_centroid_from_faces`` 用「以坐标原点为锥顶」的散度公式，
+    单项 ``|x|·A ≈ 6e-8`` 而合成量 ``V·C ≈ 5e-13``，相消约 5e3 倍。若这步走
+    float32，形心绝对误差可达 ``~1e-4`` —— 与单元尺寸同量级，``|d|``、``d̂``
+    以及全部非正交修正随之失效（见 docs/DATA_MODEL.md §4.2）。
+
+    几何只在建网时算一次、不进时间步，用 f64 的代价是一次性的。
+    """
+    face_vertices = np.asarray(face_vertices, dtype=np.float64)
     fan = face_vertices[:, 0:1, :]
     edge_a = face_vertices[:, 1:-1, :] - fan
     edge_b = face_vertices[:, 2:, :] - fan
@@ -372,6 +383,23 @@ def _assemble(
     perm = np.concatenate([np.nonzero(is_interior)[0], np.nonzero(~is_interior)[0]])
 
     neighbor_sorted = neighbor[perm]
+
+    # 体积/形心必须**在 f64 下算完再降精度**，不能直接用目标精度的 faces：
+    # `cell_*_from_faces` 的散度公式单项 (|x|·A ≈ 6e-8) 比合成量 (V·C ≈ 5e-13)
+    # 大五个数量级，f32 的舍入经此相消放大到 ~1e-4 —— 与单元尺寸同量级，
+    # 形心失真后 |d| / d̂ / 全部非正交修正随之失效（docs/DATA_MODEL.md §4.2）。
+    # 在 CPU 上算：几何本就来自 numpy，且只在建网时执行一次。
+    heavy = Faces(
+        owner=torch.as_tensor(owner[perm], dtype=torch.int64),
+        neighbor=torch.as_tensor(neighbor_sorted, dtype=torch.int64),
+        area=torch.as_tensor(area[perm], dtype=torch.float64),
+        normal=torch.as_tensor(normal[perm], dtype=torch.float64),
+        center=torch.as_tensor(center[perm], dtype=torch.float64),
+        is_boundary=torch.as_tensor(neighbor_sorted < 0),
+    )
+    volume = cell_volume_from_faces(heavy, n_cells)
+    centroid = cell_centroid_from_faces(heavy, volume, n_cells)
+
     faces = Faces(
         owner=runtime.tensor(owner[perm]),
         neighbor=runtime.tensor(neighbor_sorted),
@@ -380,9 +408,7 @@ def _assemble(
         center=runtime.tensor(center[perm]),
         is_boundary=runtime.tensor(neighbor_sorted < 0),
     )
-    volume = cell_volume_from_faces(faces, n_cells)
-    centroid = cell_centroid_from_faces(faces, volume, n_cells)
-    return faces, Cells(volume=volume, center=centroid), perm
+    return faces, Cells(volume=runtime.tensor(volume), center=runtime.tensor(centroid)), perm
 
 
 class _FaceMatch(NamedTuple):

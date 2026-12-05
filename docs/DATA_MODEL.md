@@ -89,6 +89,16 @@ class Faces:
 | `volume` | `(n_cells,)` | real | m³ | `> 0` |
 | `center` | `(n_cells, 3)` | real | m | 单元形心 |
 
+**精度约定（易错，与 dtype 无关）**：`volume` 与 `center` 由散度定理从面几何
+累加得到（`mesh.metrics.cell_centroid_from_faces`）。该公式的单项 `|x_f|·A_f`
+比合成量 `V·C` 大 3～5 个数量级，**存在严重相消**，因此几何一律在 `float64`
+下算完再降到 `runtime.dtype`（`mesh/loaders.py::_assemble`）。
+
+在 `float32` 下累加会让形心绝对误差达到单元尺度的 5%～70%，`|d|` 可以差出
+数倍，`d̂` 的方向随之翻转 —— 非正交修正项与 LSQ 权重全部建立在 `d̂` 上，
+于是整条离散链路失效却**不会报错**。`tests/test_mesh_geometry_precision.py`
+钉住这条；写相关用例时配置需让 `|x| / 单元尺度 ≳ 1e3`，否则复现不出来。
+
 ### 4.3 `BoundaryPatch` —— 边界分组
 
 | 字段 | shape | dtype | 说明 |
