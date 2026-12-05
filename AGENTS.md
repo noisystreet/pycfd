@@ -55,6 +55,22 @@ core 被所有层依赖，且不依赖任何领域模块
 - 可选能力走 `[project.optional-dependencies]`，并在代码中**函数内 import** + 缺失时抛 `MissingOptionalDependency`，给出安装提示。
 - 通用工具优先 `ruff` / `basedpyright` / `pytest`，不要引入新的框架级依赖。
 
+### 2.6 不引用 `agent_space/`
+
+- `agent_space/` 被 `.gitignore` 忽略，**新克隆的工作区里没有它**。
+- 因此 `src/` 的注释与 docstring、`docs/`、`CHANGELOG`、`tests/`、算例 TOML
+  **一律不得**把 `agent_space/` 下的文件当作依据或引用对象 ——
+  那是给读者一个打不开的路径。
+- 需要长期留存的证据必须落进仓库：数值基线进 `tests/data/`（或 golden 数据），
+  口径与推导进 `docs/`，可复跑的算例进 `tests/data/`。
+- 一次性探针脚本可以留在 `agent_space/`，但正文要写**方法、参数、判据**，
+  而不是「见 `agent_space/xxx.py`」。
+- **既有引用不构成豁免**：本条落地时，`docs/adr/0005` 与 `solver/jacobian.py`、
+  `solver/linalg/lusgs.py` 曾引用 `probe_jacrev.py` / `probe_ties_plate.py` /
+  `probe_ties.py` 这些**已不存在**的脚本，已一并换成「结论 + 口径」。
+- `CHANGELOG` 的历史条目按当时事实保留、不改写；本条约束的是**新写**的文字。
+- 本条**暂无自动校验**（与 §2.1 不同，没有对应的测试），改文档时人工核对一遍。
+
 ## 3. 目录职责
 
 | 路径 | 负责 | 不负责 |

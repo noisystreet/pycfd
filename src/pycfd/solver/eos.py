@@ -27,8 +27,7 @@ from pycfd.solver.state import Conserved, Primitive
 #:
 #: 关掉它的唯一理由是性能：``rho()`` / ``primitive()`` 每一步会被调用 ~38 次
 #: （3 个 RK 级 × 各级内的 EOS 调用），而每次 ``(values > 0).all()`` 都是一趟
-#: D2H 读回 + 隐式同步。平板细网格算例实测每步 107 次读回中有 38 次来自这里
-#: （见 ``agent_space/plate/find_host_readbacks.py``）。
+#: D2H 读回 + 隐式同步。平板细网格算例实测每步 107 次读回中有 38 次来自这里。
 #:
 #: **关掉后没有替代网**：非正密度会让 ``T = γp/ρ`` 变成 inf/nan，最终在
 #: ``cfl.cfl_dt_per_cell`` 的非正压力检查处才暴露（那条检查每步都跑，不受本开关

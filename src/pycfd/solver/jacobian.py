@@ -3,7 +3,7 @@
 **为什么不是 ``jacrev(整个 residual)``**：`docs/DATA_MODEL.md` §8 的草图是
 ``jacrev(vmap(residual_fn))`` 返回 ``(nc,5,5)``，但那只覆盖**块对角**。若直接对整个
 残差向量求导，产出的是 ``(5·nc) × (5·nc)`` 的**稠密**矩阵，规模 O(n²)。实测
-（`agent_space/probe_jacrev.py`，f64 CPU，1D 单元链）：
+（f64 CPU，1D 单元链）：
 
 ===========  ==================  ==========
 单元数        稠密矩阵规模         耗时

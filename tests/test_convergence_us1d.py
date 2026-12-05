@@ -121,7 +121,7 @@ def _initial_q(x: np.ndarray) -> np.ndarray:
 
 
 def _build_case(tmp_path: Path, nx: int, recon: str, limiter: str | None) -> Case:
-    """把初场写进 ``.npz`` 并落算例文件；``agent_space/`` 被 git 忽略，测试必须自带。"""
+    """把初场写进 ``.npz`` 并落算例文件；全部落在 ``tmp_path``，测试必须自带。"""
     x = (np.arange(nx) + 0.5) / nx
     np.savez(tmp_path / f"q{nx}.npz", q=_initial_q(x))
     source = tmp_path / f"case_{recon}_{nx}.toml"
