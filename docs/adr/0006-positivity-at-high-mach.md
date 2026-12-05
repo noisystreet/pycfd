@@ -1,6 +1,7 @@
 # ADR 0006 — 高马赫冷流的保正性：解内能方程，而不是事后修补状态
 
-- **状态**：**提议（Proposed）** —— 诊断与文献对照已完成，**实现与数值验证未开始**。
+- **状态**：**提议（Proposed）** —— 诊断、文献对照、与 SU2 / MCFD 的源码级对照已完成；
+  **实现与数值验证未开始**。
 - **影响范围**：若采纳，`solver/`（新增一条内能方程）、`solver/state.py`（新增张量）、
   `case/`（阈值配置）、`docs/DATA_MODEL.md`（登记新张量与不变量）。不改动已收敛的算例。
 - **相关**：[0003](0003-nondimensional-formulation.md)（无量纲口径）·
@@ -125,15 +126,83 @@ E 的截断误差
   降 CFL、**检测到负值局部降一阶** —— 前三条与本仓 `roe.py` 既有实现重合，第四条
   对**一阶算例是无操作**。
 
+### 3.1 `dual-energy` 的实际使用面：工程与天体是分开的
+
+检索方式：`~/deepseek_search.py`（DeepSeek Search API，5 次查询 + 3 次整页抓取），关键词覆盖
+「dual energy formulation compressible flow」「hypersonic aerothermodynamics solver」
+「Enzo / FLASH / Athena dual energy」「negative pressure robustness」。**这是语义检索**，
+结论按「多轮一致 + 与源码核对」采信，单次命中不算证据。
+
+| 圈子 | 地位 | 证据 |
+|---|---|---|
+| 天体物理 / 宇宙学 | **标准配置** | Enzo 论文 §IV.1.1 专节；Enzo-E 有 `dual_energy` |
+| 工程高超声速 CFD | **检索不到** | 8 条命中全是 TT 模型、SST k-ω、DSMC、高温 EOS |
+| 通用开源求解器 | **没有** | SU2 与 MCFD 反编译均 grep 零命中 |
+
+三行证据的细节：Enzo 论文 §IV.1.1 的标题就是「The dual energy formulation for very high
+Mach flows」；Enzo-E 把它做成 `fluid_props:dual_energy`，分 `disabled` / `bryan95` / `modern`
+三档；Quokka 与 AthenaK 内置同类辅助内能场。工程侧那 8 条命中的是 Two-Temperature 模型、
+SST k-ω、DSMC、高温平衡 EOS —— 那是**热化学非平衡**，与 dual-energy 不是同一问题。
+
+分野的根源是量级差：
+
+| 场景 | `Ek/e = ½γ(γ−1)M²` |
+|---|---|
+| 本仓 dual_ellipsoid（M = 10.16） | **28** |
+| Enzo 描述的宇宙学体流 | 可达 **1e8** |
+
+宇宙学里内能占总能量 1e-8，双精度也不够用；**我们这里是 3.4%**，失守的性质是**截断误差**
+（§2）而不是机器精度耗尽。§7.4 那条「迁移性未评估」可以落成一句：**量级差 7 个数量级**。
+
+两条同向的负面证据（不构成否决，但说明它并非银弹）：
+
+- Enzo-E 官方文档把 `dual_energy` 与 `floors` **并列**在 `fluid_props` 下 —— 用 dual-energy
+  就要配 floor，说明它本身不保证 `e > 0`，只是把失准推迟；
+- arXiv 2609.37859（AthenaK）：*"it can become inaccurate and even negative in nearly
+  ballistic stream cells"* —— 近弹道流动下辅助内能自己也会失准。
+
+> Evan Schneider 2015 的实测博客（*"the dual energy formalism is producing such unsatisfactory
+> results on the high mach number shock tube"*）该页已 404，只有检索摘要、**未核全文**，
+> 因此只作旁证，不作为判决依据。
+
+同一批检索里**工程侧反复出现的是另外三条**：保正性保持（PP）格式（Zhang & Shu 2012 /
+Hu et al. 2012，4 条命中，措辞与 §2 几乎同构）、通量点压力限制器、单步更新量限制（下一节）。
+
+### 3.2 方案 F 的工业依据（源码级）
+
+**SU2**（`6c0e5c5`）在 `CompleteImplicitIteration` 里对压缩流**无条件**调用
+`CEulerSolver::ComputeUnderRelaxationFactor`（`CFVMFlowSolverBase.inl`）。每步先算该点：
+
+```
+ratio           = max( |Δρ|/ρ , |Δe|/|e_old| )   # e 的动能项用**新旧两个密度**分别算
+underRelaxation = min( MAX_UPDATE_FLOW / ratio , 1 )
+if (underRelaxation < 1e-10) underRelaxation = 0 # 直接不更新该点
+```
+
+再乘在**解增量**上：`AddSolution(i, v, underRelaxation(i) * LinSysSol(i, v))`。
+默认 `MAX_UPDATE_FLOW = 0.2`（`Common/src/CConfig.cpp`）。**残差与面通量一个字节都没动**，
+所以通量仍成对、不破坏守恒 —— 这正是它与 §4 方案 B（硬冻结丢整个 `ΔU`）的本质区别。
+
+另外两层默认是**关**的，别误以为 SU2 靠它们：CFL 自适应 `CFL_ADAPT = false`
+（`AdaptCFLNumber` 第一行就 `return`），离群点缓解 `OUTLIER_MITIGATION_PARAM` 的
+起始步默认 999999。面状态守卫（`bad_recon` 退回 cell-average）则对一阶重构是 no-op。
+
+**MCFD 14.1**（反编译，dual_ellipsoid HANDOFF §14.2）的 ACAP 是同一族：检测到 `unphys`
+就回退该步、**只降该处** local CFL、ramp 渐变后重做，并把坐标写进 `mcfd.acap`。
+
+对本 ADR 的意义：`p = (γ-1)e`，**限制 `e` 的相对变化就是限制 `p`**，与 §2 的机理链直接
+对接，且不需要新增方程。
+
 ## 4. 备选方案
 
 | # | 方案 | 代价 | 判断 |
 |---|---|---|---|
 | A | 继续加耗散（更耗散通量 / 局部 Rusanov） | 无 | **已证否**：van_leer 更早崩，Rusanov 只多 1 步 |
 | B | 状态后处理（夹值 / 冻结 / 回溯） | 破坏守恒或无效 | **已证否**：三种全部实测失败 |
-| C | 正性锥投影（每步把 `U` 拉回 `ρ>0, p>0`） | 局部不守恒但保结构 | 未试；与 B 区别是作用在整步解上 |
-| D | **辅助内能方程（dual-energy）** | 新增一个场、多一条方程、不严格守恒 | **文献共识**，最对症 |
+| C | 正性锥投影（`U` 拉回 `ρ>0, p>0`） | 局部不守恒但保结构 | 未试；Zhang & Shu 保正格式是其高阶版本 |
+| D | 辅助内能方程（dual-energy） | 新增一个场与一条方程 | **天体物理通行，工程高超未见**（§3.1） |
 | E | 降低 M（真实减小 `Ek/e`） | 改变问题 | 唯一有效；「改归一化」已实证无效（见下） |
+| F | 限制单步解增量（缩放该点 `ΔU`） | 无：通量仍成对 | **建议先试**，SU2 默认 0.2（§3.2） |
 
 > **E 项的证据**（不要照「改归一化」去试，它无效）：`Ek/e = ½γ(γ−1)M²` 只依赖马赫数，
 > 而 M 是相似性不变量，与参考量怎么选无关。取 `γ = 1.4`、`M = 10` 代入：
@@ -165,6 +234,11 @@ E 的截断误差
 1. `reynolds` 降 10 倍：崩溃点显著后移 ⇒ 粘性刚性主导（先动隐式算子而不是方程）；
 2. f64 上跑满设定步数：若仍崩在同一类扁单元 ⇒ 确认与 dtype 无关，D1 必要。
 
+**D5**：**D1 之前先做方案 F**（限制单步解增量）。理由：不改方程、不加张量、默认关闭时
+逐位不变，实现成本远低于 D1；而 `p = (γ-1)e`，限制 `e` 的相对变化就是在限制 `p`。
+`χ` 先按 SU2 的 0.2 起步，并在 `IntegrationReport` 记录「被缩放点数 / 最小缩放因子」
+（与 D2 的「不许静默」同一条要求）。**D1 是否仍然必要，取决于 F 之后是否还有单元 `p < 0`。**
+
 ## 6. 后果
 
 **若采纳 D1**：
@@ -179,15 +253,28 @@ E 的截断误差
 **若采纳 D2**：`integrate` 的 `raise` 改为"先投影、再记账、超限才报错"，需同步
 `docs/theory/unstructured_fvm.md` §8 与 `CASE_FORMAT` §8。
 
+**若采纳 F**：`integrate` 的 `p<=0` 早退改为「先按比例缩放该点 `ΔU`、再记账、降到底才
+报错」；`[numerics]` 新增 `max_update_fraction`（**默认关闭**，关闭时逐位不变）；
+`IntegrationReport` 加「被缩放点数 / 最小缩放因子」；`CASE_FORMAT` §9 与
+`theory/unstructured_fvm.md` §8 同步。测试至少四条：关闭时逐位一致、正常算例缩放因子恒为 1、
+人为把单点 `ρ` 打坏时能被拦住、缩放后 `ρ>0 && p>0` 仍成立。
+
 **不做**：不改 ADR 0003 的归一化口径（`u_ref = a∞` 使 `u* = M`，把 `Ek/e ∝ M²` 直接
 暴露在 O(1) 变量里；改它等于推翻整条无量纲链，成本远大于 D1）。
 
 ## 7. 未验证项（必须与结论一起引用）
 
-1. **D1 与 D2 都没有实现**，本文不含任何新数值结果；
-2. §5 的 D4 两个判别实验**未做**；
+1. **D1 / D2 / F 都没有实现**，本文不含任何新数值结果；
+2. §5 的 D4 两个判别实验**都还没做完**：D4.1（`reynolds` 降 10 倍）未做；D4.2 只跑到
+   f64 第 121 步崩溃（单元 183238，见 dual_ellipsoid HANDOFF §5.1），**没有**跑到设定步数；
 3. §2 的 `δe/e = -(δEk/Ek)·(Ek/e)` 是**解析推论**，未用实测的 `δEk` 反算验证；
-4. 文献中的成功案例多为**可压缩天体物理（极高马赫、无粘主导）**，向 Ma≈10 层流
-   边界层的迁移性未评估；
+4. 文献中的成功案例集中在**可压缩天体物理**。§3.1 已把量级差写出来（`Ek/e`：我们 28
+   vs 宇宙学 ~1e8，差 7 个数量级），但**这不构成迁移性评估** —— 只是把「未知」缩小成
+   「已知差 7 个量级」；
 5. §1 的"崩点跨运行会换"是在 f32/cuda 上观测到的，尚未在 f64 上复现同一现象，
-   因此"分岔"的严格性（是数值混沌还是 dtype 特有）**未确定**。
+   因此"分岔"的严格性（是数值混沌还是 dtype 特有）**未确定**；
+6. **方案 F 的 `χ` 没有标定过**。0.2 只是照搬 SU2 的默认值；本算例崩点单元的 `p` 曾以
+   每步 ×0.83（≈ −17%/步）等比衰减（HANDOFF §11.1），**与这个阈值擦边**，实际可能需要
+   0.1 或更小。第一件事应该是先把 `|Δρ|/ρ` 与 `|Δe|/|e|` 打出来看，而不是先定阈值；
+7. §3.1 的「工程侧检索不到」是**语义检索的弱证据**（没被索引 ≠ 不存在），需与 SU2 源码
+   grep、MCFD 反编译两处**硬证据**合并看；Evan Schneider 那页已 404、未核全文。
