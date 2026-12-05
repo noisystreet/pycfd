@@ -669,7 +669,7 @@ def _parse_numerics(raw: dict[str, Any], source: Path) -> NumericsConfig:
         source,
     )
     gradient = _choice(
-        _get_str(raw, "gradient", where, source, "green_gauss"),
+        _get_str(raw, "gradient", where, source, "lsq"),
         ("green_gauss", "lsq"),
         "gradient",
         where,

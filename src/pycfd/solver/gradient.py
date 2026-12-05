@@ -224,8 +224,8 @@ def lsq_gradient(
             双椭球 Ma=10 算例的贴壁薄片长宽比 82~118、邻居距离跨 320~390 倍，
             ``|d|^{-3}`` 下近邻权重比远邻大 ~5e7 ⇒ 法方程实质由一条近邻约束主宰，
             贴壁单元的梯度方向失真。改 q = 1 后同一算例的崩溃步从 53 推到 870、
-            残差降 131 倍（archive §26.19）；二次场精度对比（`_probe_lsq_q_accuracy.py`）
-            显示 q=1 与 q=3 同量级，无精度代价。
+            残差降 131 倍；二次场（`u = x²`，AR≈50/125）梯度精度对比显示
+            q=1 与 q=3 同量级（内部单元相对 L2 均 < 1e-13），无精度代价。
 
     Returns:
         ``(grad, resolved)``：``grad`` 为梯度；``resolved`` 是 ``(n_cells,)`` 布尔，
@@ -277,7 +277,7 @@ def cell_gradient(
     faces: Faces,
     cells: Cells,
     *,
-    method: str = "green_gauss",
+    method: str = "lsq",
     exponent: float = 1.0,
     ghost: torch.Tensor | None = None,
 ) -> torch.Tensor:

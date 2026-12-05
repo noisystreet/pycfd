@@ -64,7 +64,7 @@ class IntegrateOptions:
     #: 非结构网格的梯度格式：``green_gauss``（默认）或 ``lsq``（逆距离加权最小二乘）。
     #: 结构化网格走逐轴差分，**不看这个字段**（`case/parse.py` 对「结构化 + 显式给
     #: gradient」直接报错，避免「配了但不生效」）。
-    gradient: str = "green_gauss"
+    gradient: str = "lsq"
     #: 粘性模型。``None`` 表示纯 Euler；给出时它**同时**影响残差（粘性通量）与步长
     #: （显式扩散限制）。这两个必须一起生效：只加通量不限步长会在细网格上必炸，
     #: 只限步长不加通量则是在白算慢。

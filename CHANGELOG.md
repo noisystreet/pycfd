@@ -28,8 +28,19 @@
 
 精度代价：二次场（`u = x²`，解析梯度 `2x`）上，AR≈50 与 AR≈125 两种网格的内部单元
 相对 L2 误差，q=1 是 `9.4e-15` / `4.6e-14`，q=3 是 `6.2e-15` / `1.4e-14`
-—— **同量级，都在 f64 舍入级**，无精度代价。复跑见
-`agent_space/dual_ellipsoid/_probe_lsq_q_accuracy.py`。
+—— **同量级，都在 f64 舍入级**，无精度代价。复跑方法：`build_structured` 造
+AR≈50 / AR≈125 两套网格，取二次场 `u = x²`（解析梯度 `2x`），比较内部单元的梯度
+相对 L2 误差。
+
+**同时把 `[numerics] gradient` 的缺省值从 `green_gauss` 改为 `lsq`**（`case/parse.py`、
+`case/schema.py`、`solver/time/integrate.py`、`solver/gradient.py::cell_gradient` 四处）。
+全量 `pytest` 496 passed，**无需改动任何既有断言** —— 不传 `method` 的用例
+（`test_gradient.py` 6 处、`test_viscous.py` 1 处）不依赖 GG 缺省。
+
+`docs/CASE_FORMAT.md` §9.1 的「为什么默认仍是 `green_gauss`」已同步改写：原依据是
+`forestage` 上 **q=3** 的面状态越过正性边界（`p_min` 从 +0.5572 变到 −0.0235），
+该结论**没有用 q=1 复验**，文档中已标为未复验项，不声称已解决。若某算例在 `lsq`
+下反而不稳，显式写 `gradient = "green_gauss"` 可回退。
 
 ### Fixed（f32 下单元形心失真：网格几何改为 f64 算完再降精度）
 
