@@ -23,7 +23,7 @@ import pytest
 import torch
 
 from pycfd.solver.flux._core import physical_flux, side_state
-from pycfd.solver.flux.van_leer import _split_mach, _subsonic_split, van_leer_flux
+from pycfd.solver.flux.van_leer import _split_flux, _split_mach, _subsonic_split, van_leer_flux
 
 GAMMA = 1.4
 
@@ -162,3 +162,82 @@ def test_flux_is_finite_for_extreme_states(rho: float) -> None:
 
     flux = van_leer_flux(q_left, q_right, normal, area, gamma=GAMMA)
     assert torch.isfinite(flux).all()
+
+
+#: x 轴单位法向与单位面积（下面两条测试都在 1D 面上构造，便于手算 M）。
+_UNIT_NORMAL = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64)
+
+
+def _one(rho: float, u: float, p: float) -> torch.Tensor:
+    """单元素原始量 ``(rho, u, p)`` → 守恒量 ``(1, 5)``。"""
+    zeros = torch.zeros(1, dtype=torch.float64)
+    return _q(
+        torch.tensor([rho], dtype=torch.float64),
+        torch.tensor([u], dtype=torch.float64),
+        zeros,
+        zeros,
+        torch.tensor([p], dtype=torch.float64),
+    )
+
+
+def _axial_speed(rho: float, p: float, mach: float) -> float:
+    """给定密度/压力与该侧目标马赫数，返回沿 x 的速度。"""
+    return mach * float(torch.sqrt(torch.tensor(GAMMA * p / rho, dtype=torch.float64)))
+
+
+def test_subsonic_face_with_supersonic_neighbour_drops_downwind_side() -> None:
+    """``Mn < 1`` 但下风侧 ``M_R ≥ 1``：下风贡献必须为 0（式 4.64）。
+
+    ``M_L = 0.9``、``M_R = 1.5`` ⇒ ``Mn = ¼(1.9)² + 0 = 0.9025 < 1``，按 (4.62) 走亚声速
+    分支；但 (4.64) 定义 ``M_R ≥ +1 ⇒ M_R⁻ ≡ 0``，所以通量只能由左侧状态决定。
+
+    判据用**两个不同的下风状态**（都 ``M_R > 1``、密度差 2 倍）：旧实现把 (4.67) 的闭式
+    套到 ``|M_R| ≥ 1`` 的侧上，给出 ``−¼ρ_R c_R (M_R−1)² ≠ 0`` 的下风贡献，两个结果会不同。
+    这正是 Sod 稀疏波尾端（``x ≈ 0.5``）单单元跳变的来源。
+    """
+    left = _one(1.0, _axial_speed(1.0, 1.0, 0.9), 1.0)
+    right_a = _one(1.0, _axial_speed(1.0, 1.0, 1.5), 1.0)
+    right_b = _one(2.0, _axial_speed(2.0, 0.5, 1.7), 0.5)
+
+    # 前置条件：两个下风状态都确实是超声速（否则测不到 |M| ≥ 1 的分支）
+    for right in (right_a, right_b):
+        side = side_state(right, _UNIT_NORMAL, GAMMA)
+        mach_r = float(side.un / side.a)
+        assert mach_r > 1.0, f"构造错误：下风侧 M_R={mach_r} 不是超声速"
+
+    area = torch.ones(1, dtype=torch.float64)
+    flux_a = van_leer_flux(left, right_a, _UNIT_NORMAL, area, gamma=GAMMA)
+    flux_b = van_leer_flux(left, right_b, _UNIT_NORMAL, area, gamma=GAMMA)
+    assert torch.allclose(flux_a, flux_b, rtol=1e-12, atol=1e-13), (
+        "下风侧 M_R ≥ 1 时仍混入了它的贡献："
+        f"两个下风状态给出不同的通量 {flux_a.tolist()} vs {flux_b.tolist()}"
+    )
+
+
+def test_side_split_is_consistent_for_supersonic_state() -> None:
+    """``f⁺(U) + f⁻(U) = F(U)`` 在 ``|M| ≥ 1`` 的**同一**状态上也必须成立。
+
+    式 (4.66)/(4.67) 的闭式只对 ``|M| < 1`` 成立，所以这条不能靠它验证：超声速一侧
+    必须整块取物理通量、另一侧取零，两者相加才等于 ``F(U)``。
+    """
+    area = torch.ones(1, dtype=torch.float64)
+    for mach in (1.5, 2.54, -1.5, -2.54):
+        rho, p = 1.0, 1.0
+        q = _one(rho, _axial_speed(rho, p, mach), p)
+        side = side_state(q, _UNIT_NORMAL, GAMMA)
+
+        total = _split_flux(side, _UNIT_NORMAL, GAMMA, 1.0) + _split_flux(
+            side, _UNIT_NORMAL, GAMMA, -1.0
+        )
+        expected = physical_flux(side, _UNIT_NORMAL)
+        assert torch.allclose(total, expected, rtol=1e-12, atol=1e-13), (
+            f"M={mach} 时 f⁺+f⁻ ≠ F：{total.tolist()} vs {expected.tolist()}"
+        )
+
+    # 同一 M 下整条通量应与物理通量一致（两侧同状态、面积单位）
+    for mach in (1.5, -1.5):
+        rho, p = 1.0, 1.0
+        q = _one(rho, _axial_speed(rho, p, mach), p)
+        flux = van_leer_flux(q, q, _UNIT_NORMAL, area, gamma=GAMMA)
+        expected = physical_flux(side_state(q, _UNIT_NORMAL, GAMMA), _UNIT_NORMAL)
+        assert torch.allclose(flux, expected, rtol=1e-12, atol=1e-13), f"M={mach} 时均匀场通量 ≠ F"
