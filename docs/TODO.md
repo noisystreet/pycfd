@@ -131,6 +131,30 @@ ghost 温度取 `T_ghost = 2 T_wall - T_owner`，使面心温度恰为 `T_wall`�
 上的选项：`[numerics].gradient` 在结构化网格被禁用（正交网格上 GG 已足够），所以那边固定
 GG。若将来有强歪斜的结构化网格需求，要么放开该键，要么给 GG 加梯度修正。
 
+## 待办：格点型的 Dirichlet 边界节点（`wall_no_slip` 在格点型下未实现）
+
+求解器已切到**格点型**（`case/build.py::build_mesh` 返回对偶网格，`docs/DATA_MODEL.md`
+§4.6 / §4.7）。Euler 算例全部正常，但 **`wall_no_slip` 在格点型下没有正确实现**：
+
+- 粘性壁面剪切来自「法向差商」，而格点型的边界节点**就落在壁面上** ——
+  `faces.center` 与 `cells.center[owner]` 重合，`viscous.py` 里
+  `to_ghost = 2*(x_face - x_owner)` 变成 0，「ghost 按面镜像」的前提不成立。
+- 照跑的结果是**壁面摩擦恒为 0**：不报错、不崩、残差照降，只有「贴壁速度不减」这一条
+  能抓到它（`test_fixture_cases.py::test_couette_decay_fixture_decays_and_shears`
+  就是靠这句断言抓到的，实测贴壁均值 1.0000 vs 期望 < 0.9）。
+- 现状：`case/build.py::_reject_no_slip_on_node_centered` **明确拒绝**该组合
+  （「不静默降级」），Couette 夹具与对应断言暂时 `skip`。
+
+**要做的**：Dirichlet 边界节点机制 —— 把壁面节点的速度钉成给定值（无滑移即 0，移动壁
+即壁速），壁面剪切改由「内部节点 ↔ 壁面节点」之间的**常规两点差商**给出（那条边是
+内部对偶面，`Δ` 不为 0）。连带要定：
+
+1. 等温壁 / 绝热壁在节点上如何施加（温度或内能钉值）；
+2. 壁面节点是否参与正性修正与 `max_update_fraction`（钉值后不该被缩放）；
+3. 隐式路径的 Jacobian：钉住的节点应表现为「该行的对角占优」，否则 LU-SGS 会把
+   BC 抹掉；
+4. 恢复 `couette_decay.toml` 的夹具与 `test_fixture_cases.py` 的两处 `skip`。
+
 ## 待办：MUSCL 路径的边界梯度还没接 ghost
 
 `solver/viscous.py` 的梯度重构已经能拿到 ghost（`cell_gradient(..., ghost=...)`，边界面

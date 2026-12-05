@@ -180,7 +180,16 @@ SI 与写成无量纲，`build_initial` 的 `q` 必须一致」把这套口径�
 |--------|----------|------|
 | `uniform` | `[initial.state]` | 全场同一状态 |
 | `piecewise` | `split` + `[initial.left]` + `[initial.right]` | 沿 x 分割的两段初值（激波管用） |
-| `file` | `path` | 从 `.npz` 读取 `q`，形状须为 `(n_cells, 5)` |
+| `file` | `path` | 从 `.npz` 读取 `q`，形状须为 `(n_nodes, 5)`（见下方说明） |
+
+**`file` 的 `q` 按「节点」给，不是「单元」**（求解器已切到格点型，见
+[DATA_MODEL.md](DATA_MODEL.md) §4.6）。`n_nodes` 是**对偶网格**的节点数：
+
+- 三维 `(nx+1)(ny+1)(nz+1)`；二维再乘 2（z 退化后仍有 2 层）；**一维 `4(nx+1)`**
+  （y、z 各 2 层 —— 1D 网格被展开成 `(nx,1,1)` 六面体的直接后果）。
+
+节点编号 **k 最快**（`id = k + nk·(j + nj·i)`），所以同一个 `i` 的退化方向层是**连续**的：
+1D 剖面用 `np.repeat(q_1d, 4, axis=0)` 即可对上，见 `tests/test_convergence_us1d.py`。
 
 状态表 `[initial.state]` / `[initial.left]` / `[initial.right]` 的键：
 
@@ -553,7 +562,7 @@ q=1 的精度代价为零（二次场上内部单元相对 L2 与 q=3 同量级�
 
 | 键 | 类型 | 默认 | 说明 |
 |----|------|------|------|
-| `path` | str | — | 从 `.npz` 读取 `q`，形状须匹配当前网格 |
+| `path` | str | — | 从 `.npz` 读取 `q`，形状须匹配当前网格的**节点数** |
 
 给 `restart.path` 时，`[initial]` 被忽略（不报错，记日志说明）。
 

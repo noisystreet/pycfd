@@ -122,8 +122,12 @@ def _initial_q(x: np.ndarray) -> np.ndarray:
 
 def _build_case(tmp_path: Path, nx: int, recon: str, limiter: str | None) -> Case:
     """把初场写进 ``.npz`` 并落算例文件；全部落在 ``tmp_path``，测试必须自带。"""
-    x = (np.arange(nx) + 0.5) / nx
-    np.savez(tmp_path / f"q{nx}.npz", q=_initial_q(x))
+    # 初场按**节点**给：求解器已切到格点型，``mesh`` 是 ``(nx+1, 2, 2)``，节点数
+    # ``4(nx+1)``。1D 剖面在退化方向（y/z 各 2 层）重复 —— 与节点编号 ``k 最快``
+    # （``id = k + 2*(j + 2*i)``）一致，所以同一个 ``i`` 的 4 个节点连续排列，
+    # 用 ``np.repeat`` 即可对上。
+    x = np.arange(nx + 1) / nx
+    np.savez(tmp_path / f"q{nx}.npz", q=np.repeat(_initial_q(x), 4, axis=0))
     source = tmp_path / f"case_{recon}_{nx}.toml"
     source.write_text(
         _CASE.format(

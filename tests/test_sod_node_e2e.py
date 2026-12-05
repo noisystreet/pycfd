@@ -28,7 +28,6 @@ import torch
 
 from pycfd.case import build_boundary_regions, build_initial, build_mesh, load_case
 from pycfd.core.runtime import Runtime
-from pycfd.mesh.dual import build_dual_mesh
 from pycfd.mesh.structured import StructuredMesh
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.state import Primitive
@@ -54,11 +53,11 @@ def node_sod() -> _SodRun:
     case = load_case(SOD_TOML)
     runtime = Runtime.from_spec(case.compute.dtype, case.compute.device)
 
-    centered = build_mesh(case, runtime)
-    assert isinstance(centered, StructuredMesh), "sod 算例必须是结构化网格"
-    node_mesh = build_dual_mesh(centered)
-    # 1D 网格补到三维：401×2×2 —— 退化方向的两层必须存在，否则不是六面体
-    assert node_mesh.shape == (401, 2, 2)
+    node_mesh = build_mesh(case, runtime)
+    assert isinstance(node_mesh, StructuredMesh), "sod 算例必须是结构化网格"
+    # **这就是切换的验收点**：build_mesh 现在直接返回格点型对偶网格。
+    assert node_mesh.shape == (401, 2, 2), "build_mesh 必须返回节点数形状，而不是单元数"
+    assert node_mesh.points is None, "对偶网格的顶点不是节点，不该带 points"
 
     regions = build_boundary_regions(case, node_mesh)
     conserved = build_initial(case, node_mesh, runtime)

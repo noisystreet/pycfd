@@ -23,6 +23,7 @@ from pycfd.case.schema import BoundarySpec, Case, StateSpec
 from pycfd.core.errors import CaseError
 from pycfd.core.runtime import Runtime
 from pycfd.mesh.boundary import BoundaryKind, BoundaryPatch, match_periodic_faces
+from pycfd.mesh.dual import build_dual_mesh, build_dual_mesh_unstructured
 from pycfd.mesh.loaders import build_structured, load_cgns
 from pycfd.mesh.structured import StructuredMesh
 from pycfd.mesh.transform import scale_mesh
@@ -61,28 +62,41 @@ def _is_degenerate(patch_name: str, dim: int) -> bool:
 
 
 def build_mesh(case: Case, runtime: Runtime) -> StructuredMesh | UnstructuredMesh:
-    """按 ``[mesh]`` 构建网格。
+    """按 ``[mesh]`` 构建网格，并转成**格点型**（node-centered）对偶网格。
+
+    求解器要的是「控制体 + 面」，而格点型的控制体是以节点为中心的对偶体积。这里
+    在读完原始网格后**立刻**对偶化，于是下游拿到的 ``faces`` / ``cells`` 就是节点
+    语义的（``docs/DATA_MODEL.md`` §4.6 / §4.7）。下游一行未改 —— 它们只认 ``Faces``
+    契约，不认「单元」这个词。
 
     Args:
         case: 已校验的算例。
         runtime: 决定 dtype/device。
 
     Returns:
-        ``kind = "structured"`` 时是 :class:`StructuredMesh`（patch 名为 ``x_min`` …）；
-        ``kind = "file"`` 时是 :class:`UnstructuredMesh`（patch 名来自 CGNS 的 family）。
+        ``kind = "structured"`` 时是 :class:`StructuredMesh`（``shape`` 为**节点数**，
+        patch 名仍为 ``x_min`` …）；``kind = "file"`` 时是 :class:`UnstructuredMesh`
+        （patch 名来自 CGNS 的 family）。两者装的都是对偶拓扑与几何。
 
     Raises:
         CaseError: ``kind`` 未知，或 ``file`` 缺 ``path``。
         IoError: 网格文件读不出（格式不支持、容器不是 HDF5 等）。
+        ValueError: 网格不支持对偶化（曲线坐标 / 缺顶点或面拓扑）。
+
+    Note:
+        单位换算（``[mesh].scale``）**必须在对偶化之前**：对偶几何完全以顶点坐标为
+        锚，漏缩会让对偶体积错 ``factor^3``。
     """
     if case.mesh.kind == "structured":
-        return build_structured(case.mesh.shape, case.mesh.bounds, runtime)
+        centered = build_structured(case.mesh.shape, case.mesh.bounds, runtime)
+        return build_dual_mesh(centered)
     if case.mesh.kind == "file":
         if case.mesh.path is None:
             raise CaseError(f'{case.source}: [mesh] kind = "file" 缺少 path')
-        loaded = load_cgns(case.mesh.path, runtime)
-        # 建模单位不是米时换算（mm → m 用 scale = 0.001）
-        return scale_mesh(loaded, case.mesh.scale)
+        loaded = scale_mesh(load_cgns(case.mesh.path, runtime), case.mesh.scale)
+        # scale_mesh 的返回类型是 Mesh（两种容器），这里窄化：load_cgns 只产非结构。
+        assert isinstance(loaded, UnstructuredMesh)
+        return build_dual_mesh_unstructured(loaded)
     raise CaseError(f"{case.source}: [mesh] 未知的 kind = {case.mesh.kind!r}")
 
 
@@ -248,6 +262,48 @@ def _initial_from_file(
     return out
 
 
+def _is_node_centered(mesh: StructuredMesh | UnstructuredMesh) -> bool:
+    """格点型判据：边界面面心与该面 owner 的中心重合。
+
+    格心型下两者相隔半个格子，恒不为 0；格点型下边界节点本人就在物理边界上，
+    距离恰为 0。这是几何事实，不依赖任何标记字段 —— 标记会与网格漂移，几何不会。
+    """
+    faces = mesh.faces
+    n_interior = faces.n_interior
+    if n_interior >= len(faces):
+        return False
+    offset = faces.center[n_interior:] - mesh.cells.center[faces.owner[n_interior:]]
+    return bool((offset.abs().sum(dim=-1) == 0.0).all())
+
+
+def _reject_no_slip_on_node_centered(
+    specs: tuple[BoundarySpec, ...], mesh: StructuredMesh | UnstructuredMesh
+) -> None:
+    """格点型下 ``wall_no_slip`` 目前没有正确实现，**直接拒绝**而不是照跑。
+
+    为什么必须拒绝：粘性壁面剪切来自「法向差商」，而格点型的边界节点就落在壁面上 ——
+    面心到节点中心的距离为 0，「ghost 按面镜像、距离取两倍」的前提不成立。照跑的结果
+    是壁面摩擦恒为 0：流场不崩、残差照降、Couette 的贴壁速度一点不减。这是最难回溯的
+    一类错误（``tests/test_fixture_cases.py`` 里「贴壁三层必须减速」就是抓到它的判据）。
+
+    正确实现需要 **Dirichlet 边界节点**（把壁面节点的速度钉成给定值，剪切改由
+    「内部节点 ↔ 壁面节点」之间的常规两点差商给出），尚未实现。
+
+    Raises:
+        CaseError: 网格是格点型且算例用了 ``wall_no_slip``。
+    """
+    if not any(spec.kind is BoundaryKind.WALL_NO_SLIP for spec in specs):
+        return
+    if not _is_node_centered(mesh):
+        return
+    raise CaseError(
+        "格点型网格暂不支持 wall_no_slip：边界节点就在壁面上，"
+        "「面心到 owner 中心」的距离为 0，壁面剪切的法向差商无从构造。"
+        "照跑会静默得到「壁面无摩擦」的错解（不报错、不崩、残差照降）。"
+        "正确实现需要 Dirichlet 边界节点机制，尚未完成。"
+    )
+
+
 def build_boundary_regions(
     case: Case, mesh: StructuredMesh | UnstructuredMesh
 ) -> tuple[BoundaryRegion, ...]:
@@ -262,9 +318,11 @@ def build_boundary_regions(
 
     Raises:
         CaseError: patch 名不匹配，或使用了未实现的边界类型（由
-            :func:`check_boundaries` 抛出）。
+            :func:`check_boundaries` 抛出）；或格点型网格上用了 ``wall_no_slip``
+            （由 :func:`_reject_no_slip_on_node_centered` 抛出）。
     """
     specs = check_boundaries(case, mesh)
+    _reject_no_slip_on_node_centered(specs, mesh)
     patches = {patch.name: patch for patch in mesh.patches}
     tolerance = _periodic_tolerance(mesh)
 

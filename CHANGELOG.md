@@ -7,6 +7,41 @@
 
 ## [Unreleased]
 
+### Changed（求解器切换到格点型：`build_mesh` 直接产出对偶网格）
+
+`case/build.py::build_mesh` 现在在读完原始网格后**立刻**对偶化：
+`kind="structured"` → `build_dual_mesh`，`kind="file"` → `build_dual_mesh_unstructured`。
+下游一行未改（它们只认 `Faces` 契约），但语义整体从「单元」变成「节点」：
+`Conserved.q` / `volume` / `cells.center` / `shape` 全部是节点口径。
+
+**Euler 算例全部正常**（实测）：
+
+- Sod：密度 L1 `0.00248`（格心基线 `0.00254`），`ρ_min` / `p_min` / `max‖u‖` 逐位一致。
+- 收敛阶：`test_convergence_us1d` 的「MUSCL 优于一阶」「细化后误差下降」两条**照旧通过**，
+  观测阶没有退化。
+- 隐式（LU-SGS）、局部时间步长、正性修正、CLI、`case` 解析与缩放测试全绿。
+
+**功能缺口（明确拒绝，不静默降级）**：`wall_no_slip` 在格点型下没有正确实现 ——
+边界节点就落在壁面上，`viscous.py` 里 `to_ghost = 2*(x_face - x_owner)` 变成 0，
+「ghost 按面镜像」的前提不成立，照跑会静默得到**壁面摩擦恒为 0** 的错解。
+
+- 新增 `case/build.py::_reject_no_slip_on_node_centered`：格点型 + `wall_no_slip`
+  在 `build_boundary_regions` 里**直接报错**，并说明需要 Dirichlet 边界节点。
+  「是不是格点型」用几何判据判定（边界面心与 owner 中心重合），不靠标记字段。
+- Couette：`test_fixture_cases.py` 的 `test_fixture_builds_end_to_end[couette_decay]`
+  与 `test_couette_decay_fixture_decays_and_shears` 暂时 `skip`，理由写在代码里。
+  这个缺口正是靠「贴壁三层必须减速」抓到的（实测贴壁均值 `1.0000` vs 期望 `< 0.9`），
+  不是靠 golden 漂移 —— 所以**没有放宽任何断言**。
+- 待办：`docs/TODO.md`「格点型的 Dirichlet 边界节点」列出要做的事与其连带的四个决策点。
+
+**算例契约变化**：`[initial] kind = "file"` 的 `.npz` 里 `q` 从 `(n_cells, 5)` 改为
+`(n_nodes, 5)`（1D 是 `4(nx+1)`）。`tests/test_convergence_us1d.py` 的初场生成已改为
+按节点给（`np.repeat(q_1d, 4, axis=0)`，与「k 最快」编号一致）。文档见
+`docs/CASE_FORMAT.md` §「`[initial]`」。
+
+**性能**：1D 的 DOF 变 `4(nx+1)`（退化方向各 2 层），每步成本约 4 倍；步数只多 9%
+（Sod 762 vs 701）。全量 `pytest` 耗时从 ~164s 涨到 ~350s，主要来自这条 Sod 回归。
+
 ### Added（非结构 median-dual：`UnstructuredMesh` 的格点型对偶）
 
 `build_dual_mesh_unstructured` 补上非结构网格（CGNS 任意多面体）的格点型对偶构造，
