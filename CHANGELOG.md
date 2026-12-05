@@ -7,6 +7,49 @@
 
 ## [Unreleased]
 
+### Changed（本地 `just check` 的 `type` 改为不阻塞；新增 `just type-changed`）
+
+全仓 basedpyright 要 60–100s，改一两个文件时是纯等待。本地 `check` 里 `type` 改为
+**不阻塞**（`-just type`：仍会跑、失败会打印，但不中断后续步骤）；CI 的 `ci` 配方**仍阻塞**
+——`.github/workflows/ci.yml` 的 `check` job 调的是 `just ci`，不受此改动影响。
+
+新增 `just type-changed`：只查相对 `origin/main` 的改动 `.py`，实测 6 个文件 **1.2s**
+（全量约 90s）；没有改动时**退回全量**，避免「什么都不查」。
+
+**代价（写清楚，别让人误以为门禁变松）**：本地 `just check` 在 type 有错时仍可能返回 0；
+改动了容器形状 / 协议 / 公共签名这类**跨文件影响**时，提交前应再跑一次完整 `just type`。
+
+**注意：降级不加速**。`-just type` 只改变「失败是否中断」，全量分析该跑多久还是跑多久；
+真正的加速来自 `type-changed`（少查文件）。同步：`AGENTS.md` §5、`docs/TESTING.md` §10。
+
+### Added（格点型的 Dirichlet 边界节点：`wall_no_slip` 恢复可用）
+
+格点型的边界节点**就在壁面上**，`faces.center` 与 `cells.center[owner]` 重合 ——
+`viscous.py` 里 `to_ghost = 2*(x_face - x_owner)` 恒为 0，「ghost 按面镜像」的前提
+不成立，照跑会静默得到**壁面摩擦恒为 0** 的错解（不报错、不崩、残差照降）。
+
+新增 `bc.DirichletNodes` + `bc.apply_dirichlet`：把壁面节点的速度钉成壁面速度，剪切改由
+「内部节点 ↔ 壁面节点」之间的**内部**对偶面给出（那条边 `Δ ≠ 0`）。由
+`case.build_dirichlet_nodes` 从 `wall_no_slip` 的 patch 构造，经
+`IntegrateOptions.dirichlet` 传给 `integrate`，每步推进后复位。
+
+**必须同时扣动能**：只把动量置 0 而 `E` 不动，等于凭空增加内能 → 壁面升温 → 虚假压力波
+扫过全场。实测中心速度会被从 `1.00` 冲到 `0.19`；按
+`E ← E − ½|m|²/ρ + ½ρ|u_wall|²` 调整后，压力范围从 `[0.56, 1.31]` 收窄到 `[0.77, 1.05]`。
+
+**验证**（Couette，`tests/data/couette_decay.toml`，22 步到 `t_end`）：
+
+| 配置 | near_wall | core |
+|------|-----------|------|
+| 无 pin（壁面节点自由） | 1.000 | 1.000 |
+| **有 pin** | **0.688** | **1.000** |
+
+`test_fixture_cases.py::test_couette_decay_fixture_decays_and_shears` 的三条断言
+（`near_wall < 0.9`、`core > 0.99`、`near_wall < core`）全部满足 —— **没有放宽任何
+断言**，两处 `skip` 已恢复。内部面剪应力另有独立核对：线性剖面 `u=y` 下 x 向 264 个
+内部面 `τ` 处处 `5.000e-03 = 1/Re`（min = max = mean）。全量 `pytest` 520 passed、
+0 skipped。
+
 ### Changed（求解器切换到格点型：`build_mesh` 直接产出对偶网格）
 
 `case/build.py::build_mesh` 现在在读完原始网格后**立刻**对偶化：
@@ -21,18 +64,14 @@
   观测阶没有退化。
 - 隐式（LU-SGS）、局部时间步长、正性修正、CLI、`case` 解析与缩放测试全绿。
 
-**功能缺口（明确拒绝，不静默降级）**：`wall_no_slip` 在格点型下没有正确实现 ——
-边界节点就落在壁面上，`viscous.py` 里 `to_ghost = 2*(x_face - x_owner)` 变成 0，
-「ghost 按面镜像」的前提不成立，照跑会静默得到**壁面摩擦恒为 0** 的错解。
+**`wall_no_slip` 当时被明确拒绝**（不静默降级）：边界节点就落在壁面上，
+`viscous.py` 里 `to_ghost = 2*(x_face - x_owner)` 变成 0，「ghost 按面镜像」的前提
+不成立，照跑会静默得到**壁面摩擦恒为 0** 的错解。当时的处理是 `case/build.py`
+直接报错 + 两处 Couette 用例 `skip`；这个缺口正是靠「贴壁三层必须减速」抓到的
+（实测贴壁均值 `1.0000` vs 期望 `< 0.9`），不是靠 golden 漂移。
 
-- 新增 `case/build.py::_reject_no_slip_on_node_centered`：格点型 + `wall_no_slip`
-  在 `build_boundary_regions` 里**直接报错**，并说明需要 Dirichlet 边界节点。
-  「是不是格点型」用几何判据判定（边界面心与 owner 中心重合），不靠标记字段。
-- Couette：`test_fixture_cases.py` 的 `test_fixture_builds_end_to_end[couette_decay]`
-  与 `test_couette_decay_fixture_decays_and_shears` 暂时 `skip`，理由写在代码里。
-  这个缺口正是靠「贴壁三层必须减速」抓到的（实测贴壁均值 `1.0000` vs 期望 `< 0.9`），
-  不是靠 golden 漂移 —— 所以**没有放宽任何断言**。
-- 待办：`docs/TODO.md`「格点型的 Dirichlet 边界节点」列出要做的事与其连带的四个决策点。
+**该缺口已由上面的「格点型的 Dirichlet 边界节点」条目补齐** —— 拒绝逻辑与两处
+`skip` 均已移除，无需再单独跟踪。
 
 **算例契约变化**：`[initial] kind = "file"` 的 `.npz` 里 `q` 从 `(n_cells, 5)` 改为
 `(n_nodes, 5)`（1D 是 `4(nx+1)`）。`tests/test_convergence_us1d.py` 的初场生成已改为

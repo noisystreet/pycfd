@@ -120,6 +120,70 @@ def _pack(rho: torch.Tensor, vel: torch.Tensor, p: torch.Tensor, gamma: float) -
     return torch.cat([rho.unsqueeze(-1), momentum, energy.unsqueeze(-1)], dim=1)
 
 
+@dataclass(frozen=True, slots=True)
+class DirichletNodes:
+    """钉住的节点（格点型的 Dirichlet 边界节点）。
+
+    **为什么格点型需要它**：无滑移壁的剪切来自「法向差商」，而格点型的边界节点
+    **就在壁面上** —— ``faces.center`` 与 ``cells.center[owner]`` 重合，距离为 0，
+    「ghost 按面镜像、距离取两倍」的前提不成立。照跑会静默得到**壁面摩擦恒为 0**
+    的错解（不报错、不崩、残差照降）。
+
+    正确做法：把这个节点的速度**钉成壁面速度**，剪切改由「内部节点 ↔ 壁面节点」
+    之间的常规两点差商给出 —— 那条边是**内部**对偶面，``Δ ≠ 0``。
+
+    Attributes:
+        nodes: ``(n,)`` int64，节点编号（对偶网格 ``cells`` 的下标）。
+        velocity: ``(n, 3)``，无量纲壁面速度；静止壁全为 0。
+
+    Note:
+        棱/角点上的节点可能同属两个 patch（例如立方体的棱），构造方应**去重**；
+        重复编号会让 :func:`apply_dirichlet` 做两次相同的赋值（结果仍对，但白算）。
+    """
+
+    nodes: torch.Tensor
+    velocity: torch.Tensor
+
+    def __post_init__(self) -> None:
+        if self.nodes.ndim != 1:
+            raise ValueError(f"nodes 必须是一维，收到 {tuple(self.nodes.shape)}")
+        if self.nodes.dtype != torch.int64:
+            raise ValueError(f"nodes 必须是 int64，收到 {self.nodes.dtype}")
+        if tuple(self.velocity.shape) != (self.nodes.numel(), 3):
+            raise ValueError(
+                f"velocity 期望 shape=({self.nodes.numel()}, 3)，收到 {tuple(self.velocity.shape)}"
+            )
+
+
+def apply_dirichlet(state: Conserved, pinned: DirichletNodes) -> Conserved:
+    """把钉住节点的动量改回壁面速度，并保持**内能**不变。
+
+    **为什么必须扣动能**：直接把动量置 0 而 ``E`` 不动，等于凭空增加内能 —— 壁面节点
+    升温会造出虚假压力波扫过全场。实测（Couette，400 步）：不扣动能时中心速度被
+    冲到 ``0.19``（应保持 ``1.00``），扣掉动能后压力范围也从 ``[0.56, 1.31]`` 收窄到
+    ``[0.77, 1.05]``。
+
+    按 ``E ← E − ½|m|²/ρ + ½ρ|u_wall|²`` 调整：只有动能项变化，温度不动。
+
+    Args:
+        state: 当前守恒量。
+        pinned: 钉住的节点与壁面速度。
+
+    Returns:
+        新的 :class:`Conserved`；``pinned.nodes`` 为空时**原样返回**（零开销）。
+    """
+    if pinned.nodes.numel() == 0:
+        return state
+    q = state.q.clone()
+    rho = q[pinned.nodes, 0]
+    old_momentum = q[pinned.nodes, 1:4]
+    old_kinetic = 0.5 * (old_momentum * old_momentum).sum(dim=-1) / rho
+    new_kinetic = 0.5 * rho * (pinned.velocity * pinned.velocity).sum(dim=-1)
+    q[pinned.nodes, 1:4] = rho.unsqueeze(-1) * pinned.velocity
+    q[pinned.nodes, 4] = q[pinned.nodes, 4] - old_kinetic + new_kinetic
+    return Conserved(q=q, volume=state.volume)
+
+
 def _reflective(
     conserved: Conserved, eos: IdealGas, owner: torch.Tensor, normal: torch.Tensor
 ) -> torch.Tensor:

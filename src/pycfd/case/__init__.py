@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pycfd.case.build import (
     build_boundary_regions,
+    build_dirichlet_nodes,
     build_initial,
     build_mesh,
     build_viscous_model,
@@ -15,6 +16,7 @@ from pycfd.case.schema import Case
 __all__ = [
     "Case",
     "build_boundary_regions",
+    "build_dirichlet_nodes",
     "build_initial",
     "build_mesh",
     "build_viscous_model",

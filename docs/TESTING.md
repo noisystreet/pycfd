@@ -267,11 +267,21 @@ just test            # pytest -q（跳过 slow/gpu）
 just test-all        # pytest -m ""      全量
 just test-slow       # 只跑 slow 标记
 just test-gpu        # 只跑 gpu 标记（需 CUDA）
-just check           # fmt + lint + complexity + type + secrets + lint-docs + test
-just ci              # 同 check 但**不跑 fmt**（只读，CI 调用这个）
+just type-changed    # 只查改动文件（相对 origin/main），秒级；无改动时退回全量
+just check           # fmt + lint + complexity + secrets + lint-docs + test + type（不阻塞）
+just ci              # 同 check 但**不跑 fmt**（只读，CI 调用这个）+ type **阻塞**
 ```
 
-**提交前必跑 `just check`**。CI 与本地命令必须同源（`justfile` 是唯一真源，CI 调用 `just`），避免「本地过 CI 不过」。
+**提交前必跑 `just check`**。CI 与本地命令必须同源（`justfile` 是唯一真源，CI 调用 `just`），
+避免「本地过 CI 不过」。
+
+**唯一的不对称是 `type`**：全仓 basedpyright 要 60–100s，改一两个文件时性价比太低，所以
+`check` 里它**不阻塞**（失败会打印，但不中断）；`ci` 里仍然阻塞。代价与补偿：
+
+- 代价：本地一次 `just check` 可能在 type 有错时仍返回 0。真正的门禁在 CI（`.github/
+  workflows/ci.yml` 的 `check` job 调 `just ci`）。
+- 补偿：改完一两个文件先跑 `just type-changed`（实测 6 个文件 1.2s，全量约 90s）；
+  动了容器形状、协议或公共签名这类**跨文件影响**时，提交前应再跑一次完整的 `just type`。
 
 ## 11. 性能测试（M4）
 

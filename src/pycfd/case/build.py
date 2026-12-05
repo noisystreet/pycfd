@@ -28,7 +28,7 @@ from pycfd.mesh.loaders import build_structured, load_cgns
 from pycfd.mesh.structured import StructuredMesh
 from pycfd.mesh.transform import scale_mesh
 from pycfd.mesh.unstructured import UnstructuredMesh
-from pycfd.solver.bc import BoundaryRegion
+from pycfd.solver.bc import BoundaryRegion, DirichletNodes
 from pycfd.solver.eos import IdealGas
 from pycfd.solver.state import N_VARS, Conserved, Primitive
 from pycfd.solver.viscosity import Sutherland
@@ -262,46 +262,44 @@ def _initial_from_file(
     return out
 
 
-def _is_node_centered(mesh: StructuredMesh | UnstructuredMesh) -> bool:
-    """格点型判据：边界面面心与该面 owner 的中心重合。
+def build_dirichlet_nodes(
+    case: Case, mesh: StructuredMesh | UnstructuredMesh
+) -> DirichletNodes | None:
+    """把 ``wall_no_slip`` 的边界节点钉成壁面速度（格点型的 Dirichlet 条件）。
 
-    格心型下两者相隔半个格子，恒不为 0；格点型下边界节点本人就在物理边界上，
-    距离恰为 0。这是几何事实，不依赖任何标记字段 —— 标记会与网格漂移，几何不会。
+    **为什么需要它**：格点型的边界节点就落在壁面上 —— ``faces.center`` 与
+    ``cells.center[owner]`` 重合，法向差商的距离为 0，「ghost 按面镜像」的前提不成立。
+    照跑会静默得到**壁面摩擦恒为 0** 的错解。钉住这些节点的速度后，剪切自然由
+    「内部节点 ↔ 壁面节点」之间的**内部**对偶面给出（那条边 ``Δ ≠ 0``）。
+
+    Args:
+        case: 已校验的算例。
+        mesh: 与算例匹配的网格（**对偶网格**，边界面的 owner 即边界节点）。
+
+    Returns:
+        ``None``（没有 ``wall_no_slip``）/ 空的节点集不产生对象；
+        否则 :class:`DirichletNodes`，壁面速度为 0（静止壁）。
+
+    Note:
+        ``x_min`` 与 ``y_min`` 在角点共享节点时会重复 —— 这里 ``torch.unique`` 去重，
+        否则 :func:`pycfd.solver.bc.apply_dirichlet` 会对同一节点赋值两次（结果对但白算）。
     """
-    faces = mesh.faces
-    n_interior = faces.n_interior
-    if n_interior >= len(faces):
-        return False
-    offset = faces.center[n_interior:] - mesh.cells.center[faces.owner[n_interior:]]
-    return bool((offset.abs().sum(dim=-1) == 0.0).all())
+    specs = check_boundaries(case, mesh)
+    by_name = {patch.name: patch for patch in mesh.patches}
+    walls: list[torch.Tensor] = []
+    for spec in specs:
+        if spec.kind is not BoundaryKind.WALL_NO_SLIP:
+            continue
+        patch = by_name[spec.name]
+        walls.append(mesh.faces.owner[patch.face_index])
+    if not walls:
+        return None
 
-
-def _reject_no_slip_on_node_centered(
-    specs: tuple[BoundarySpec, ...], mesh: StructuredMesh | UnstructuredMesh
-) -> None:
-    """格点型下 ``wall_no_slip`` 目前没有正确实现，**直接拒绝**而不是照跑。
-
-    为什么必须拒绝：粘性壁面剪切来自「法向差商」，而格点型的边界节点就落在壁面上 ——
-    面心到节点中心的距离为 0，「ghost 按面镜像、距离取两倍」的前提不成立。照跑的结果
-    是壁面摩擦恒为 0：流场不崩、残差照降、Couette 的贴壁速度一点不减。这是最难回溯的
-    一类错误（``tests/test_fixture_cases.py`` 里「贴壁三层必须减速」就是抓到它的判据）。
-
-    正确实现需要 **Dirichlet 边界节点**（把壁面节点的速度钉成给定值，剪切改由
-    「内部节点 ↔ 壁面节点」之间的常规两点差商给出），尚未实现。
-
-    Raises:
-        CaseError: 网格是格点型且算例用了 ``wall_no_slip``。
-    """
-    if not any(spec.kind is BoundaryKind.WALL_NO_SLIP for spec in specs):
-        return
-    if not _is_node_centered(mesh):
-        return
-    raise CaseError(
-        "格点型网格暂不支持 wall_no_slip：边界节点就在壁面上，"
-        "「面心到 owner 中心」的距离为 0，壁面剪切的法向差商无从构造。"
-        "照跑会静默得到「壁面无摩擦」的错解（不报错、不崩、残差照降）。"
-        "正确实现需要 Dirichlet 边界节点机制，尚未完成。"
-    )
+    nodes = torch.unique(torch.cat(walls))
+    if nodes.numel() == 0:
+        return None
+    velocity = torch.zeros((nodes.numel(), 3), dtype=mesh.cells.center.dtype, device=nodes.device)
+    return DirichletNodes(nodes=nodes, velocity=velocity)
 
 
 def build_boundary_regions(
@@ -318,11 +316,13 @@ def build_boundary_regions(
 
     Raises:
         CaseError: patch 名不匹配，或使用了未实现的边界类型（由
-            :func:`check_boundaries` 抛出）；或格点型网格上用了 ``wall_no_slip``
-            （由 :func:`_reject_no_slip_on_node_centered` 抛出）。
+            :func:`check_boundaries` 抛出）。
+
+    Note:
+        ``wall_no_slip`` 在格点型下还需要配套的 ``integrate(dirichlet=...)`` ——
+        由 :func:`build_dirichlet_nodes` 产出。只给 ghost 不钉节点的话壁面没有摩擦。
     """
     specs = check_boundaries(case, mesh)
-    _reject_no_slip_on_node_centered(specs, mesh)
     patches = {patch.name: patch for patch in mesh.patches}
     tolerance = _periodic_tolerance(mesh)
 

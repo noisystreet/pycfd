@@ -21,8 +21,10 @@ from pycfd.mesh.unstructured import UnstructuredMesh
 from pycfd.solver.assemble import FaceStates, FaceStatesFn
 from pycfd.solver.bc import (
     BoundaryRegion,
+    DirichletNodes,
     GhostJacobianFn,
     GhostStatesFn,
+    apply_dirichlet,
     make_ghost_jacobian_fn,
     make_ghost_states_fn,
 )
@@ -114,6 +116,12 @@ class IntegrateOptions:
     #: 方案 F（ADR 0006 §5 D5）：单步解增量的相对变化上限。``None`` = 关闭。
     #: 只在隐式（``scheme="euler"``）生效 —— 显式路径没有 ``ΔU`` 可缩放。
     max_update_fraction: float | None = None
+    #: 钉住的节点（格点型的 Dirichlet 边界节点）。``None`` = 不钉。
+    #:
+    #: 格点型的无滑移壁**必须**用它：边界节点就在壁面上，法向差商的距离为 0，
+    #: 壁面剪切不能靠 ghost 镜像提供（见 :class:`pycfd.solver.bc.DirichletNodes`）。
+    #: 每步推进后把它们的动量改回壁面速度、同时扣掉对应动能（保持内能不变）。
+    dirichlet: DirichletNodes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +310,15 @@ def _ramp_cfl(options: IntegrateOptions, step: int, implicit: bool) -> float | N
     return options.cfl_ramp_start * ratio ** (step / steps)
 
 
+def _pin(state: Conserved, pinned: DirichletNodes | None) -> Conserved:
+    """把 Dirichlet 节点的动量复位；``None`` 时原样返回（零开销）。
+
+    放在 ``stepper`` 之后而不是残差里，是为了不动 ``assemble`` 与各 stepper 的契约 ——
+    钉住的节点本来就不该演化，等价于把它们的 ``dU/dt`` 置零。
+    """
+    return state if pinned is None else apply_dirichlet(state, pinned)
+
+
 def _step_sizes(
     options: IntegrateOptions,
     state: Conserved,
@@ -430,9 +447,8 @@ def integrate(
         ``(末态, 报告)``。
 
     Note:
-        循环用 ``remaining = t_end - t`` 而非 ``t < t_end`` 收尾：浮点累加会让
-        ``t`` 略小于 ``t_end`` 而永不退出。末步的 ``dt`` 被夹到 ``remaining``，
-        因此不会越过终点。
+        收尾用 ``remaining = t_end - t`` 而不是 ``t < t_end``：浮点累加会让 ``t`` 略小
+        于 ``t_end`` 而永不退出；末步 ``dt`` 被夹到 ``remaining``，不会越过终点。
     """
     face_states = _build_face_states(options, mesh, faces, boundary_regions)
     # 边界面 Jacobian 按真 ghost 线性化：把 ghost 状态与它对自己 owner 的逐面偏导
@@ -481,6 +497,7 @@ def integrate(
             break
 
         state, residual = stepper(state, operator, dt=dt_step)
+        state = _pin(state, options.dirichlet)
         t += dt_advance
         steps += 1
         current_rms = _rms(residual.dudt)

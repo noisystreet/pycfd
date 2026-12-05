@@ -457,6 +457,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     """
     from pycfd.case import (
         build_boundary_regions,
+        build_dirichlet_nodes,
         build_initial,
         build_mesh,
         build_viscous_model,
@@ -497,8 +498,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         cfl_ramp_start=case.time.cfl_ramp_start,
         cfl_ramp_end=case.time.cfl_ramp_end,
         cfl_ramp_steps=case.time.cfl_ramp_steps,
-        # 方案 F（ADR 0006 §5 D5）：限制隐式单步解增量。None = 关闭，逐位不变。
         max_update_fraction=case.numerics.max_update_fraction,
+        dirichlet=build_dirichlet_nodes(case, mesh),  # 钉住无滑移壁的节点速度
     )
     # 格式与网格类型不匹配时**在推进前**报错：跑完几千步才发现写不出场太浪费。
     _resolve_output_format(case, mesh)

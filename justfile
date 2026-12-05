@@ -63,9 +63,30 @@ lint-docs:
 docs-baseline:
     {{PYTHON}} tools/check_markdown_width.py --write-baseline .
 
-# 提交前必跑（含 fmt，会就地改写工作区文件）
-check: fmt lint complexity type secrets lint-docs test
+# 提交前必跑（含 fmt，会就地改写工作区文件）。
+#
+# 类型检查在这里**不阻塞**：全仓 basedpyright 要 60–100s，改一两个文件时性价比太低。
+# 「不阻塞」不等于「不跑」—— 失败会打印出来，只是不中断后续步骤。真正的门禁在 CI：
+# `ci` 配方里的 `type` 仍然阻塞。想只查本次改动，用 `just type-changed`（秒级）。
+check: fmt lint complexity secrets lint-docs test
+    -just type
 
-# CI 专用：与 check 同源，但只做只读校验（不跑 fmt）
+# 只对本次改动（相对 origin/main）的 .py 做类型检查 —— 秒级反馈。
+# 没有改动时**退回全量**：否则「什么都不查」等于没有门禁。
+# 注意它只查改动文件，**看不到跨文件影响**（改了容器形状、别处类型漂移）；
+# 提交前若不放心，跑一次完整的 `just type`。
+type-changed:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    changed=$(git diff --name-only --diff-filter=d origin/main -- '*.py' || true)
+    if [ -z "$changed" ]; then
+        echo "无改动文件，退回全量类型检查"
+        {{PYTHON}} -m basedpyright --pythonpath {{PYTHON}} src tests
+    else
+        echo "只查改动：$(echo "$changed" | tr '\n' ' ')"
+        {{PYTHON}} -m basedpyright --pythonpath {{PYTHON}} $changed
+    fi
+
+# CI 专用：与 check 同源，但只做只读校验（不跑 fmt）；type **阻塞**
 ci: lint complexity type secrets lint-docs test
 

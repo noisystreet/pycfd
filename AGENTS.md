@@ -104,8 +104,9 @@ just type       # basedpyright
 just secrets    # detect-secrets 密钥扫描
 just lint-docs  # Markdown 行宽
 just test       # pytest -q（跳过 slow / gpu）
-just check      # 以上 7 步（含 fmt）—— 提交前必跑
-just ci         # 同 check 但不跑 fmt —— CI 与其它只读场景用这个
+just type-changed  # 只查相对 origin/main 的改动文件（秒级；无改动时退回全量）
+just check      # 以上 7 步（含 fmt）—— 提交前必跑。**type 在这里不阻塞**
+just ci         # 同 check 但不跑 fmt —— CI 与其它只读场景用这个。**type 阻塞**
 ```
 
 **`just ci` 不是可选项。** `check` 的第一步 `fmt` 会就地重写文件；在 CI 里跑 `check`
